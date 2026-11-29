@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -33,6 +34,8 @@ TASK_CATEGORIES = (
     "ui_enhancement",
 )
 TASK_DIFFICULTIES = ("easy", "medium", "hard")
+TASK_GAP_ANALYSIS_TIMEOUT_SECONDS = 30.0
+TASK_VERIFICATION_TIMEOUT_SECONDS = 30.0
 
 
 class EvidenceReference(BaseModel):
@@ -64,7 +67,7 @@ class TaskCandidate(BaseModel):
     test_scenarios: list[str] = Field(default_factory=list, max_length=12)
     out_of_scope_changes: list[str] = Field(default_factory=list, max_length=10)
     requirements: list[str] = Field(min_length=2, max_length=10)
-    acceptance_criteria: list[str] = Field(min_length=2, max_length=10)
+    acceptance_criteria: list[str] = Field(min_length=1, max_length=10)
     constraints: list[str] = Field(default_factory=list, max_length=10)
     affected_modules: list[str] = Field(min_length=1, max_length=10)
     evidence: list[EvidenceReference] = Field(min_length=1, max_length=10)
@@ -97,6 +100,7 @@ class RepositoryContextInput(BaseModel):
     repository_path: str
     summary: dict[str, Any]
     report: dict[str, Any]
+    context_markdown: str | None = None
     vector_chunks: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -330,6 +334,22 @@ def _normalize_candidate_dict(value: Any) -> Any:
         normalized["acceptance_criteria"] = normalized.pop("acceptanceCriteria")
     if "affected_modules" not in normalized and "affectedModules" in normalized:
         normalized["affected_modules"] = normalized.pop("affectedModules")
+    list_limits = {
+        "edge_cases": 12,
+        "regression_requirements": 10,
+        "test_scenarios": 12,
+        "out_of_scope_changes": 10,
+        "requirements": 10,
+        "acceptance_criteria": 10,
+        "constraints": 10,
+        "affected_modules": 10,
+        "evidence": 10,
+    }
+    for field, limit in list_limits.items():
+        items = normalized.get(field)
+        if isinstance(items, list) and len(items) > limit:
+            logger.warning("Task candidate field %s exceeded %s items; trimming excess.", field, limit)
+            normalized[field] = items[:limit]
     return normalized
 
 
@@ -451,6 +471,7 @@ async def _request_chat_completions(
     api_key: str | None = None,
     response_schema: dict[str, Any] | None = None,
     timeout_seconds: float = 300.0,
+    initial_reasoning: dict[str, Any] | None = None,
 ) -> str:
     headers = {"content-type": "application/json"}
     if provider == "openrouter":
@@ -488,8 +509,10 @@ async def _request_chat_completions(
         }
         if provider == "openrouter" and use_schema and response_schema is not None:
             request_body["provider"] = {"require_parameters": True}
-        if provider == "openrouter" and reasoning_override is not None:
-            request_body["reasoning"] = reasoning_override
+        if provider == "openrouter":
+            request_body["reasoning"] = (
+                reasoning_override if reasoning_override is not None else {"enabled": False}
+            )
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds, connect=10.0),
         ) as client:
@@ -501,7 +524,10 @@ async def _request_chat_completions(
 
     used_schema = response_schema is not None
     try:
-        response = await _post_completion(use_schema=used_schema)
+        response = await _post_completion(
+            use_schema=used_schema,
+            reasoning_override=initial_reasoning,
+        )
         if (
             provider == "openrouter"
             and used_schema
@@ -535,7 +561,8 @@ async def _request_chat_completions(
         raise HTTPException(
             status_code=503,
             detail=(
-                "OpenRouter rate limit or usage quota reached. Check the OpenRouter account."
+                "OpenRouter free-tier quota is exhausted or the selected model is rate-limited. "
+                "Wait for the quota reset, add credits, or configure a provider key."
                 if provider == "openrouter"
                 else "Ollama is busy or rate limited. Retry after the local server is ready."
             ),
@@ -673,9 +700,12 @@ async def _request_chat_completions(
     return content
 
 
-async def generate_task_suggestions(request: TaskGenerationRequest) -> TaskGenerationResponse:
+async def generate_task_suggestions(
+    request: TaskGenerationRequest,
+    api_key_override: str | None = None,
+) -> TaskGenerationResponse:
     if request.provider == "openrouter":
-        api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        api_key = (api_key_override or os.getenv("OPENROUTER_API_KEY", "")).strip()
         if not api_key:
             raise HTTPException(
                 status_code=503,
@@ -712,29 +742,32 @@ async def generate_task_suggestions(request: TaskGenerationRequest) -> TaskGener
         from app.gap_analyzer import GapAnalysisRequest, analyze_gaps
 
         first_repo = context["repositories"][0]
-        gap_result = await analyze_gaps(
-            GapAnalysisRequest(
-                repository_name=first_repo.get("repository", ""),
-                provider=request.provider,
-                task_category=request.category,
-                scope_filter=request.scope_filter,
-                user_idea=request.user_idea,
-                feature_inventory=[
-                    item
-                    for repo in context["repositories"]
-                    for item in (repo["summary"].get("ai_feature_inventory") or [])
-                ],
-                existing_features=[
-                    item
-                    for repo in context["repositories"]
-                    for item in (repo["summary"].get("ai_existing_features") or [])
-                ],
-                modules=[
-                    mod
-                    for repo in context["repositories"]
-                    for mod in repo["modules"]
-                ],
-            )
+        gap_result = await asyncio.wait_for(
+            analyze_gaps(
+                GapAnalysisRequest(
+                    repository_name=first_repo.get("repository", ""),
+                    provider=request.provider,
+                    task_category=request.category,
+                    scope_filter=request.scope_filter,
+                    user_idea=request.user_idea,
+                    feature_inventory=[
+                        item
+                        for repo in context["repositories"]
+                        for item in (repo["summary"].get("ai_feature_inventory") or [])
+                    ],
+                    existing_features=[
+                        item
+                        for repo in context["repositories"]
+                        for item in (repo["summary"].get("ai_existing_features") or [])
+                    ],
+                    modules=[
+                        mod
+                        for repo in context["repositories"]
+                        for mod in repo["modules"]
+                    ],
+                )
+            ),
+            timeout=TASK_GAP_ANALYSIS_TIMEOUT_SECONDS,
         )
         gap_analysis = gap_result.get("gap_analysis", [])
     except Exception as gap_err:
@@ -762,7 +795,8 @@ async def generate_task_suggestions(request: TaskGenerationRequest) -> TaskGener
         "8. `evidence` entries must copy repository_id, snapshot_id, commit_sha, file_path, start_line, end_line, and symbol "
         "EXACTLY from supplied `chunks`.\n"
         "9. `affected_modules` must use only the supplied module names/paths.\n"
-        "10. Requirements, acceptance criteria, and test scenarios must be concrete and measurable.\n\n"
+        "10. Include at least two concrete requirements and at least one measurable acceptance criterion. "
+        "Keep test scenarios concise.\n\n"
         "Return ONLY a JSON object with a 'tasks' array matching this shape:\n"
         '{"tasks": [{"title": "...", "description": "...", "category": "...", "difficulty": "...", '
         '"problem_statement": "...", "existing_behavior": "...", "proposed_behavior": "...", '
@@ -816,16 +850,19 @@ async def generate_task_suggestions(request: TaskGenerationRequest) -> TaskGener
         ]
         for candidate in candidates:
             try:
-                ver = await verify_task_candidate(
-                    TaskVerificationRequest(
-                        provider=request.provider,
-                        task=candidate.model_dump(exclude={"verification"}),
-                        scope_filter=request.scope_filter,
-                        task_categories=request.task_categories or [request.category],
-                        feature_inventory=all_inventory,
-                        core_public_apis=all_public_apis,
-                        vector_chunks=all_chunks,
-                    )
+                ver = await asyncio.wait_for(
+                    verify_task_candidate(
+                        TaskVerificationRequest(
+                            provider=request.provider,
+                            task=candidate.model_dump(exclude={"verification"}),
+                            scope_filter=request.scope_filter,
+                            task_categories=request.task_categories or [request.category],
+                            feature_inventory=all_inventory,
+                            core_public_apis=all_public_apis,
+                            vector_chunks=all_chunks,
+                        )
+                    ),
+                    timeout=TASK_VERIFICATION_TIMEOUT_SECONDS,
                 )
                 candidate.verification = {
                     "decision": ver["decision"],

@@ -19,6 +19,8 @@ import { AgentExecutions1795280600000 } from './database/migrations/179528060000
 import { VectorAndGraphContext1795280700000 } from './database/migrations/1795280700000-VectorAndGraphContext';
 import { CreateTaskFactoryTables1710000000002 } from './database/migrations/1710000000002-CreateTaskFactoryTables';
 import { ReferenceSolutions1795280500000 } from './database/migrations/1795280500000-ReferenceSolutions';
+import { AddContextToRepositoryAnalyses1795280800000 } from './database/migrations/1795280800000-AddContextToRepositoryAnalyses';
+import { ReferenceSolutionModificationsAndSolveScript1795280900000 } from './database/migrations/1795280900000-ReferenceSolutionModificationsAndSolveScript';
 
 @Module({
   imports: [
@@ -50,6 +52,8 @@ import { ReferenceSolutions1795280500000 } from './database/migrations/179528050
           ReferenceSolutions1795280500000,
           AgentExecutions1795280600000,
           VectorAndGraphContext1795280700000,
+          AddContextToRepositoryAnalyses1795280800000,
+          ReferenceSolutionModificationsAndSolveScript1795280900000,
         ],
         migrationsRun: true,
         synchronize: true,

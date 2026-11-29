@@ -4,7 +4,6 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -17,7 +16,6 @@ import * as path from 'path';
 import { request as undiciRequest } from 'undici';
 import { promisify } from 'util';
 import { Repository } from 'typeorm';
-import { VectorContextService } from '../analysis/vector-context.service';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
 import { RepositoryEntity } from '../repositories/entities/repository.entity';
 import { RepositorySnapshotEntity } from '../repositories/entities/repository-snapshot.entity';
@@ -29,7 +27,7 @@ import { TaskVersionEntity } from './entities/task-version.entity';
 type Provider = 'openrouter' | 'ollama';
 type BuildOrTestStatus = 'not_run' | 'passed' | 'failed' | 'blocked' | 'not_configured';
 const execFileAsync = promisify(execFile);
-const MAX_PATCH_REPAIR_CHARS = 60_000;
+const MAX_PATCH_REPAIR_CHARS = 30_000;
 const MAX_PATCH_REPAIR_ERROR_CHARS = 2_000;
 const MAX_VALIDATION_RUNS = 5;
 
@@ -43,11 +41,22 @@ interface ReferenceGenerationResponse {
   provider: string;
   model: string;
   prompt_version: string;
+  target_files?: string[];
   implementation_plan?: Record<string, unknown>[];
+  modifications?: Record<string, unknown>[];
+  file_changes?: Array<{
+    repository_id: string;
+    file_path: string;
+    operation: string;
+    original_content: string;
+    modified_content: string;
+  }>;
   patches?: GeneratedRepositoryPatch[];
+  solve_script?: string;
   tests?: Record<string, unknown>[];
   context_manifest?: Record<string, unknown>;
   validation?: Record<string, unknown>;
+  error_message?: string;
 }
 
 interface GeneratedRepositoryPatch {
@@ -102,8 +111,6 @@ export class ReferenceSolutionsService {
     private readonly snapshots: Repository<RepositorySnapshotEntity>,
     @InjectRepository(RepositoryEntity)
     private readonly repositories: Repository<RepositoryEntity>,
-    @Optional()
-    private readonly vectorContext?: VectorContextService,
   ) {}
 
   async generate(taskId: string, input: GenerateReferenceInput = {}) {
@@ -182,15 +189,34 @@ export class ReferenceSolutionsService {
 
   async listForTask(taskId: string) {
     await this.findTask(taskId);
-    return this.references.find({
+    const items = await this.references.find({
       where: { taskId },
       order: { version: 'DESC' },
       take: 50,
     });
+    return items.map((item) => ({ ...item, fileChanges: null }));
   }
 
   async get(referenceId: string) {
     return this.findReference(referenceId);
+  }
+
+  async getArtifacts(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    return {
+      id: reference.id,
+      taskId: reference.taskId,
+      taskVersion: reference.taskVersion,
+      version: reference.version,
+      status: reference.status,
+      errorMessage: reference.errorMessage,
+      targetFiles: reference.targetFiles ?? [],
+      modifications: reference.modifications ?? [],
+      fileChanges: reference.fileChanges ?? [],
+      patches: reference.patches ?? [],
+      solveScript: reference.solveScript ?? null,
+      validation: reference.validation ?? {},
+    };
   }
 
   async applyPatches(referenceId: string) {
@@ -238,6 +264,9 @@ export class ReferenceSolutionsService {
       reference.validation = {
         ...reference.validation,
         patch_preflight: 'passed',
+        build: 'not_run',
+        tests: 'not_run',
+        execution_mode: 'not_run',
         workspace: {
           ...workspaceData,
           status: 'applied',
@@ -328,9 +357,18 @@ export class ReferenceSolutionsService {
             throw new BadRequestException('A generated test file is outside its review workspace.');
           }
           const content = test.content as string;
+          const patchedInRepo = Boolean(
+            patch && (patch.includes(`+++ b/${relativePath}\n`) || patch.includes(`--- a/${relativePath}\n`)),
+          );
           if (fs.existsSync(destination)) {
             const existing = await fs.promises.readFile(destination, 'utf8');
             if (existing !== content) {
+              if (patchedInRepo) {
+                this.logger.log(
+                  `Skipping generated test write for ${relativePath}; already updated by applied patch.`,
+                );
+                continue;
+              }
               throw new BadRequestException(
                 `Generated test ${relativePath} would overwrite an existing file in the review workspace.`,
               );
@@ -428,10 +466,32 @@ export class ReferenceSolutionsService {
     }
     const workspace = reference.validation.workspace as {
       status?: string;
-      repositories?: Array<{ repository_id?: string }>;
+      repositories?: Array<Record<string, unknown> & { repository_id?: string }>;
     } | undefined;
     if (workspace?.status !== 'applied' || !workspace.repositories?.length) {
       throw new BadRequestException('The applied review workspace is unavailable for execution.');
+    }
+    const workspaceRoot = this.storagePath ? this.workspacePath(reference.id) : null;
+    if (workspaceRoot && fs.existsSync(workspaceRoot)) {
+      workspace.repositories = workspace.repositories.map((repository) => {
+        const repositoryId = repository.repository_id;
+        if (typeof repositoryId !== 'string') {
+          return repository;
+        }
+        const repositoryPath = path.join(workspaceRoot, 'repositories', repositoryId);
+        if (!fs.existsSync(repositoryPath)) {
+          return repository;
+        }
+        const commands = this.suggestBuildAndTestCommands(repositoryPath);
+        return {
+          ...repository,
+          build_commands: commands.build,
+          test_commands: commands.tests,
+          setup_commands: commands.setup,
+          build_command_args: commands.buildArgs,
+          test_command_args: commands.testArgs,
+        };
+      });
     }
     const runs = Array.isArray(reference.validation.execution_runs)
       ? reference.validation.execution_runs as Array<Record<string, unknown>>
@@ -524,8 +584,8 @@ export class ReferenceSolutionsService {
             test_commands: (repository.test_command_args ?? []).map((args) => ({ args })),
           })),
         }),
-        headersTimeout: 1_800_000,
-        bodyTimeout: 1_800_000,
+        headersTimeout: 3_600_000,
+        bodyTimeout: 3_600_000,
       });
       const result = await response.body.json() as Record<string, unknown>;
       if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -623,30 +683,6 @@ export class ReferenceSolutionsService {
       const request = reference.input;
       const task = request.task as Record<string, unknown>;
       const repositories = await this.resolveBaseline(request.baselineManifest);
-      if (this.vectorContext) {
-        const queryText = [
-          typeof task.title === 'string' ? task.title : '',
-          typeof task.description === 'string' ? task.description : '',
-          typeof task.proposedPublicApi === 'string' ? task.proposedPublicApi : '',
-          typeof task.proposed_public_api === 'string' ? task.proposed_public_api : '',
-          ...(Array.isArray(task.requirements) ? task.requirements.filter((v): v is string => typeof v === 'string') : []),
-          ...(Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria.filter((v): v is string => typeof v === 'string') : []),
-          ...(Array.isArray(task.affectedModules) ? task.affectedModules.filter((v): v is string => typeof v === 'string') : []),
-        ]
-          .filter(Boolean)
-          .join(' ');
-        if (queryText.trim()) {
-          const semanticBySnapshot = await this.vectorContext.retrieveSemanticChunks({
-            snapshotIds: repositories.map((repo) => String(repo.snapshot_id)),
-            queryText,
-            limit: 48,
-          });
-          for (const repository of repositories) {
-            const snapshotId = String(repository.snapshot_id);
-            repository.vector_chunks = semanticBySnapshot[snapshotId] ?? [];
-          }
-        }
-      }
       const repositoryPaths = new Map<string, string>();
       for (const repository of repositories) {
         if (typeof repository.repository_id === 'string'
@@ -684,6 +720,23 @@ export class ReferenceSolutionsService {
           throw new Error(detail);
         }
         const result = await response.body.json() as ReferenceGenerationResponse;
+        if (result.status === 'failed') {
+          reference.model = result.model ?? reference.model;
+          reference.promptVersion = result.prompt_version ?? reference.promptVersion;
+          reference.targetFiles = result.target_files ?? null;
+          reference.implementationPlan = result.implementation_plan ?? null;
+          reference.modifications = result.modifications ?? null;
+          reference.tests = result.tests ?? null;
+          reference.contextManifest = result.context_manifest ?? null;
+          reference.status = 'failed';
+          reference.errorMessage = result.error_message || 'Reference solution failed patch validation.';
+          reference.validation = {
+            ...reference.validation,
+            ...(result.validation ?? {}),
+          };
+          await this.references.save(reference);
+          return;
+        }
         if (
           result.status !== 'pending_review'
           || result.provider !== reference.provider
@@ -722,7 +775,11 @@ export class ReferenceSolutionsService {
           if (!result.implementation_plan || !result.tests || !result.context_manifest) {
             throw new Error('AI service returned an incomplete reference solution.');
           }
+          reference.targetFiles = result.target_files ?? null;
           reference.implementationPlan = result.implementation_plan;
+          reference.modifications = result.modifications ?? null;
+          reference.fileChanges = result.file_changes ?? null;
+          reference.solveScript = result.solve_script ?? null;
           reference.tests = result.tests;
           reference.contextManifest = result.context_manifest;
         }
@@ -831,6 +888,7 @@ export class ReferenceSolutionsService {
         repository_path: snapshot.checkoutPath,
         summary: analysis.summary,
         report: analysis.report,
+        context_markdown: analysis.contextMarkdown ?? null,
       });
     }
     return resolved;
@@ -872,7 +930,7 @@ export class ReferenceSolutionsService {
   }
 
   private async applyGitPatch(repositoryPath: string, patchPath: string, checkOnly: boolean) {
-    const args = ['apply', '--recount', '--allow-binary-replacement', '--whitespace=nowarn'];
+    const args = ['apply', '--recount', '--whitespace=nowarn'];
     if (checkOnly) {
       args.push('--check');
     }
@@ -999,26 +1057,9 @@ export class ReferenceSolutionsService {
           }
         }
         if (validHunk && oldCount + newCount > 0) {
-          let oldStart = Number(hunkHeader[1]);
-          if (pinnedLines) {
-            const expectedOldLines = section.slice(hunkIndex + 1);
-            const expected: string[] = [];
-            for (const hunkLine of expectedOldLines) {
-              if (hunkLine.startsWith('@@ ') || hunkLine.startsWith('diff --git ')) {
-                break;
-              }
-              if (hunkLine.startsWith(' ') || hunkLine.startsWith('-')) {
-                expected.push(hunkLine.slice(1));
-              }
-            }
-            const anchored = this.findUniqueLineAnchor(pinnedLines, expected, oldStart);
-            if (anchored !== undefined) {
-              oldStart = anchored;
-            }
-          }
-          oldStart = previousOldEnd === undefined
-            ? oldStart
-            : Math.max(oldStart, previousOldEnd + 1);
+          const oldStart = previousOldEnd === undefined
+            ? Number(hunkHeader[1])
+            : Math.max(Number(hunkHeader[1]), previousOldEnd + 1);
           const newStart = previousNewEnd === undefined
             ? Number(hunkHeader[2])
             : Math.max(Number(hunkHeader[2]), previousNewEnd + 1);
@@ -1050,29 +1091,6 @@ export class ReferenceSolutionsService {
       return undefined;
     }
     return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n').split('\n');
-  }
-
-  private findUniqueLineAnchor(pinnedLines: string[], expectedOld: string[], reportedStart: number): number | undefined {
-    if (expectedOld.length === 0 || expectedOld.length > pinnedLines.length) {
-      return undefined;
-    }
-    const zeroBasedReported = Math.max(0, reportedStart - 1);
-    if (
-      zeroBasedReported + expectedOld.length <= pinnedLines.length
-      && expectedOld.every((line, offset) => pinnedLines[zeroBasedReported + offset] === line)
-    ) {
-      return reportedStart;
-    }
-    const matches: number[] = [];
-    for (let start = 0; start <= pinnedLines.length - expectedOld.length; start += 1) {
-      if (expectedOld.every((line, offset) => pinnedLines[start + offset] === line)) {
-        matches.push(start + 1);
-        if (matches.length > 1) {
-          return undefined;
-        }
-      }
-    }
-    return matches.length === 1 ? matches[0] : undefined;
   }
 
   private hasUniqueAdjacentLines(lines: string[], previous: string, current: string, next: string) {
@@ -1136,8 +1154,6 @@ export class ReferenceSolutionsService {
       'package.json',
       'pyproject.toml',
       'requirements.txt',
-      'CMakeLists.txt',
-      'meson.build',
       'pom.xml',
       'build.gradle',
       'build.gradle.kts',
@@ -1157,8 +1173,6 @@ export class ReferenceSolutionsService {
       '.gradle',
       '.next',
       '.turbo',
-      'examples',
-      'docs',
     ]);
     const found: string[] = [];
     const visit = (directory: string, depth: number) => {
@@ -1190,25 +1204,11 @@ export class ReferenceSolutionsService {
     const buildArgs: string[][] = [];
     const testArgs: string[][] = [];
     const manifestFiles = this.findProjectManifests(repositoryPath);
-    const hasRootPnpmWorkspace = fs.existsSync(path.join(repositoryPath, 'pnpm-workspace.yaml'));
-    const rootPackageJsonPath = path.join(repositoryPath, 'package.json');
-    const rootPackageJson = fs.existsSync(rootPackageJsonPath)
-      ? JSON.parse(fs.readFileSync(rootPackageJsonPath, 'utf8')) as { workspaces?: unknown }
-      : null;
-    const isJsMonorepo = hasRootPnpmWorkspace || Boolean(rootPackageJson?.workspaces);
-    const hasRootCmake = manifestFiles.some(
-      (manifest) => path.basename(manifest) === 'CMakeLists.txt' && path.dirname(manifest) === repositoryPath,
-    );
-    const hasRootMeson = manifestFiles.some(
-      (manifest) => path.basename(manifest) === 'meson.build' && path.dirname(manifest) === repositoryPath,
-    );
-    let rootJsInstalled = false;
 
     for (const manifest of manifestFiles) {
       if (path.basename(manifest) === 'package.json') {
         const packageDirectory = path.dirname(manifest);
         const prefix = path.relative(repositoryPath, packageDirectory).replace(/\\/g, '/');
-        const isRootPackage = !prefix || prefix === '.';
         const packageJson = JSON.parse(fs.readFileSync(manifest, 'utf8')) as {
           packageManager?: string;
           scripts?: Record<string, unknown>;
@@ -1216,109 +1216,74 @@ export class ReferenceSolutionsService {
           devDependencies?: Record<string, unknown>;
         };
         const scripts = packageJson.scripts ?? {};
-        const dependencies = {
-          ...(packageJson.dependencies ?? {}),
-          ...(packageJson.devDependencies ?? {}),
-        };
+        const dependencies = { ...packageJson.dependencies, ...packageJson.devDependencies };
         const declaredPackageManager = typeof packageJson.packageManager === 'string'
           ? packageJson.packageManager.split('@')[0]
           : '';
         const packageManager = ['npm', 'pnpm', 'yarn'].includes(declaredPackageManager)
           ? declaredPackageManager
-          : fs.existsSync(path.join(repositoryPath, 'pnpm-lock.yaml')) || fs.existsSync(path.join(packageDirectory, 'pnpm-lock.yaml'))
+          : fs.existsSync(path.join(packageDirectory, 'package-lock.json'))
+            ? 'npm'
+            : fs.existsSync(path.join(packageDirectory, 'pnpm-lock.yaml'))
             ? 'pnpm'
-            : fs.existsSync(path.join(repositoryPath, 'yarn.lock')) || fs.existsSync(path.join(packageDirectory, 'yarn.lock'))
+            : fs.existsSync(path.join(packageDirectory, 'yarn.lock'))
               ? 'yarn'
-              : fs.existsSync(path.join(packageDirectory, 'package-lock.json'))
-                ? 'npm'
-                : 'npm';
+              : 'npm';
         const prefixArgs = prefix && prefix !== '.'
           ? ['--prefix', prefix]
           : [];
-        if (!isJsMonorepo || isRootPackage) {
-          if (!isJsMonorepo || !rootJsInstalled) {
-            if (packageManager === 'npm') {
-              setup.push([
-                'npm',
-                ...prefixArgs,
-                'install',
-              ]);
-            } else if (packageManager === 'pnpm') {
-              setup.push([
-                'pnpm',
-                '--dir',
-                prefix || '.',
-                'install',
-                fs.existsSync(path.join(packageDirectory, 'pnpm-lock.yaml'))
-                || fs.existsSync(path.join(repositoryPath, 'pnpm-lock.yaml'))
-                  ? '--frozen-lockfile'
-                  : '--no-frozen-lockfile',
-              ]);
-            } else {
-              setup.push([
-                'yarn',
-                '--cwd',
-                prefix || '.',
-                'install',
-                fs.existsSync(path.join(packageDirectory, '.yarnrc.yml')) ? '--immutable' : '--frozen-lockfile',
-              ]);
-            }
-            if (isRootPackage) {
-              rootJsInstalled = true;
-            }
-          }
+        if (packageManager === 'npm') {
+          setup.push([
+            'npm',
+            ...prefixArgs,
+            'install',
+          ]);
+        } else if (packageManager === 'pnpm') {
+          setup.push([
+            'pnpm',
+            '--dir',
+            prefix || '.',
+            'install',
+            fs.existsSync(path.join(packageDirectory, 'pnpm-lock.yaml')) ? '--frozen-lockfile' : '--no-frozen-lockfile',
+          ]);
+        } else {
+          setup.push([
+            'yarn',
+            '--cwd',
+            prefix || '.',
+            'install',
+            fs.existsSync(path.join(packageDirectory, '.yarnrc.yml')) ? '--immutable' : '--frozen-lockfile',
+          ]);
         }
-        const buildScriptName = typeof scripts.build === 'string'
-          ? 'build'
-          : typeof scripts.compile === 'string'
-            ? 'compile'
-            : typeof scripts.typecheck === 'string'
-              ? 'typecheck'
-              : null;
-        if (buildScriptName) {
-          build.push(`${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run ${buildScriptName}`);
+        if (typeof scripts.build === 'string') {
+          build.push(`${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run build`);
           buildArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'run', buildScriptName]
+            ? ['npm', ...prefixArgs, 'run', 'build']
             : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'run', buildScriptName]
-              : ['--cwd', prefix || '.', 'run', buildScriptName])]);
+              ? ['--dir', prefix || '.', 'run', 'build']
+              : ['--cwd', prefix || '.', 'run', 'build'])]);
         }
         if (typeof scripts.test === 'string') {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} test`;
+          const isJest = /\bjest\b/i.test(scripts.test);
+          const jestFlags = isJest
+            ? (packageManager === 'yarn' ? ['--forceExit', '--runInBand'] : ['--', '--forceExit', '--runInBand'])
+            : [];
+          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} test${jestFlags.length ? ` ${jestFlags.join(' ')}` : ''}`;
           tests.push(testCommand);
           testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'test']
+            ? ['npm', ...prefixArgs, 'test', ...jestFlags]
             : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'test']
-              : ['--cwd', prefix || '.', 'test'])]);
-        } else if (typeof scripts['test:unit'] === 'string') {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run test:unit`;
-          tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'run', 'test:unit']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'run', 'test:unit']
-              : ['--cwd', prefix || '.', 'run', 'test:unit'])]);
-        } else if (typeof dependencies.vitest === 'string'
-          || fs.existsSync(path.join(packageDirectory, 'vitest.config.ts'))
-          || fs.existsSync(path.join(packageDirectory, 'vitest.config.js'))) {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec vitest -- run`;
-          tests.push(testCommand);
+              ? ['--dir', prefix || '.', 'test', ...jestFlags]
+              : ['--cwd', prefix || '.', 'test', ...jestFlags])]);
+        } else if (dependencies.vitest
+          || ['vitest.config.js', 'vitest.config.ts', 'vitest.config.mjs', 'vitest.config.mts']
+            .some((configFile) => fs.existsSync(path.join(packageDirectory, configFile)))) {
+          tests.push(`${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec vitest${packageManager === 'npm' ? ' --' : ''} run`);
           testArgs.push(packageManager === 'npm'
             ? ['npm', ...prefixArgs, 'exec', 'vitest', '--', 'run']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'exec', 'vitest', 'run']
-              : ['--cwd', prefix || '.', 'exec', 'vitest', 'run'])]);
-        } else if (typeof dependencies.jest === 'string'
-          || fs.existsSync(path.join(packageDirectory, 'jest.config.ts'))
-          || fs.existsSync(path.join(packageDirectory, 'jest.config.js'))) {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec jest -- --runInBand`;
-          tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'exec', 'jest', '--', '--runInBand']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'exec', 'jest', '--runInBand']
-              : ['--cwd', prefix || '.', 'exec', 'jest', '--runInBand'])]);
+            : packageManager === 'pnpm'
+              ? ['pnpm', '--dir', prefix || '.', 'exec', 'vitest', 'run']
+              : ['yarn', '--cwd', prefix || '.', 'vitest', 'run']);
         }
         continue;
       }
@@ -1334,49 +1299,14 @@ export class ReferenceSolutionsService {
         if (path.basename(manifest) === 'requirements.txt') {
           setup.push(['python3', '-m', 'pip', 'install', '-r', path.posix.join(prefix || '.', 'requirements.txt')]);
         } else {
-          const pyprojectText = fs.readFileSync(manifest, 'utf8');
-          const hasTestExtra = /\[project\.optional-dependencies\][\s\S]*?^\s*(test|tests|dev)\s*=/im.test(pyprojectText);
-          const extraMatch = pyprojectText.match(/\[project\.optional-dependencies\][\s\S]*?^\s*(test|tests|dev)\s*=/im);
-          const target = hasTestExtra && extraMatch
-            ? `${prefix || '.'}[${extraMatch[1].toLowerCase()}]`
-            : (prefix || '.');
-          setup.push(['python3', '-m', 'pip', 'install', '-e', target]);
+          setup.push(['python3', '-m', 'pip', 'install', '-e', prefix || '.']);
         }
         build.push(`python -m compileall -q ${prefix || '.'}`);
         buildArgs.push(['python', '-m', 'compileall', '-q', prefix || '.']);
-        // Always suggest pytest — the reference solution will create new test files
-        tests.push(`python -m pytest ${prefix || '.'}`);
-        testArgs.push(['python', '-m', 'pytest', prefix || '.']);
-      } else if (path.basename(manifest) === 'CMakeLists.txt') {
-        if (hasRootCmake && projectDirectory !== repositoryPath) {
-          continue;
-        }
-        const sourceDir = prefix || '.';
-        const buildDir = prefix && prefix !== '.' ? path.posix.join(prefix, 'build') : 'build';
-        const cmakeText = fs.readFileSync(manifest, 'utf8');
-        build.push(`cmake -S ${sourceDir} -B ${buildDir} -DCMAKE_BUILD_TYPE=Release`);
-        build.push(`cmake --build ${buildDir} -j2`);
-        buildArgs.push(['cmake', '-S', sourceDir, '-B', buildDir, '-DCMAKE_BUILD_TYPE=Release']);
-        buildArgs.push(['cmake', '--build', buildDir, '-j2']);
-        if (/\b(enable_testing|add_test|BUILD_TESTING)\b/i.test(cmakeText)
-          || fs.existsSync(path.join(projectDirectory, 'test'))
-          || fs.existsSync(path.join(projectDirectory, 'tests'))) {
-          tests.push(`ctest --test-dir ${buildDir} --output-on-failure`);
-          testArgs.push(['ctest', '--test-dir', buildDir, '--output-on-failure']);
-        }
-      } else if (path.basename(manifest) === 'meson.build') {
-        if (hasRootCmake || (hasRootMeson && projectDirectory !== repositoryPath)) {
-          continue;
-        }
-        const buildDir = prefix && prefix !== '.' ? path.posix.join(prefix, 'build') : 'build';
-        const mesonText = fs.readFileSync(manifest, 'utf8');
-        build.push(`meson setup ${buildDir}`);
-        build.push(`meson compile -C ${buildDir}`);
-        buildArgs.push(['meson', 'setup', buildDir]);
-        buildArgs.push(['meson', 'compile', '-C', buildDir]);
-        if (/\btest\s*\(/.test(mesonText)) {
-          tests.push(`meson test -C ${buildDir}`);
-          testArgs.push(['meson', 'test', '-C', buildDir]);
+        if (fs.existsSync(path.join(projectDirectory, 'tests'))
+          || fs.existsSync(path.join(projectDirectory, 'test'))) {
+          tests.push(`python -m pytest ${prefix || '.'}`);
+          testArgs.push(['python', '-m', 'pytest', prefix || '.']);
         }
       } else if (path.basename(manifest) === 'go.mod') {
         build.push(`go build ${prefix || '.'}`);
@@ -1401,9 +1331,6 @@ export class ReferenceSolutionsService {
         tests.push(`gradle${gradlePrefix.length ? ` ${gradlePrefix.join(' ')}` : ''} test`);
         testArgs.push(['gradle', ...gradlePrefix, 'test']);
       } else if (path.basename(manifest) === 'Makefile') {
-        if (hasRootCmake || hasRootMeson) {
-          continue;
-        }
         const makePrefix = prefix && prefix !== '.' ? ['-C', prefix] : [];
         build.push(`make${makePrefix.length ? ` ${makePrefix.join(' ')}` : ''} build`);
         buildArgs.push(['make', ...makePrefix, 'build']);
@@ -1424,6 +1351,7 @@ export class ReferenceSolutionsService {
       acceptance_criteria: task.acceptanceCriteria ?? task.acceptance_criteria,
       constraints: task.constraints,
       affected_modules: task.affectedModules ?? task.affected_modules,
+      target_files: task.targetFiles ?? task.target_files ?? [],
       task_version: taskVersion,
     };
   }

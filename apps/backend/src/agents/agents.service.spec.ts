@@ -80,6 +80,11 @@ describe('AgentsService', () => {
       name: 'Unsafe Gemini',
       credentialReference: `AIza${'A'.repeat(30)}`,
     })).rejects.toThrow(BadRequestException);
+
+    await expect(service.create({
+      name: 'Unsafe Gemini',
+      settings: { apiKey: `AIza${'A'.repeat(30)}` },
+    })).rejects.toThrow(BadRequestException);
   });
 
   it('rejects API keys embedded in an agent command', async () => {
@@ -94,14 +99,16 @@ describe('AgentsService', () => {
       id: 'agent-123',
       name: 'Legacy Agent',
       credentialReference: `AIza${'A'.repeat(30)}`,
-      settings: { command: ['gemini', '--api-key', `AIza${'A'.repeat(30)}`] },
+      settings: {
+        apiKey: `AIza${'A'.repeat(30)}`,
+        command: ['gemini', '--api-key', `AIza${'A'.repeat(30)}`],
+      },
       configs: [],
     });
 
-    await expect(service.get('agent-123')).resolves.toMatchObject({
-      credentialReference: null,
-      settings: { command: [] },
-    });
+    const response = await service.get('agent-123');
+    expect(response).toMatchObject({ credentialReference: null, settings: { command: [] } });
+    expect(response.settings).not.toHaveProperty('apiKey');
   });
 
   it('lists all agents ordered by createdAt DESC', async () => {

@@ -63,6 +63,7 @@ interface SaveTaskInput {
   acceptanceCriteria?: unknown;
   constraints?: unknown;
   affectedModules?: unknown;
+  targetFiles?: unknown;
 }
 
 interface TaskSuggestionResponse {
@@ -218,25 +219,39 @@ export class TasksService {
     try {
       const serviceUrl = this.config.get<string>('AI_SERVICE_URL', 'http://localhost:8000')
         .replace(/\/+$/, '');
-      const response = await fetch(`${serviceUrl}/api/v1/tasks/suggest`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          operation_id: generation.id,
-          project_id: projectId,
-          provider: validated.provider,
-          user_idea: validated.userIdea,
-          category: validated.category,
-          difficulty: validated.difficulty,
-          constraints: validated.constraints,
-          count: validated.count,
-          scope_filter: validated.scopeFilter,
-          task_categories: validated.taskCategories,
-          verify_tasks: validated.verifyTasks,
-          repositories,
-        }),
-        signal: AbortSignal.timeout(310_000),
-      });
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const openRouterApiKey = this.config.get<string>('OPENROUTER_API_KEY')?.trim();
+      if (validated.provider === 'openrouter' && openRouterApiKey) {
+        headers.authorization = `Bearer ${openRouterApiKey}`;
+      }
+      const aiRequestTimeout = AbortSignal.timeout(420_000);
+      let response: Response;
+      try {
+        response = await fetch(`${serviceUrl}/api/v1/tasks/suggest`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            operation_id: generation.id,
+            project_id: projectId,
+            provider: validated.provider,
+            user_idea: validated.userIdea,
+            category: validated.category,
+            difficulty: validated.difficulty,
+            constraints: validated.constraints,
+            count: validated.count,
+            scope_filter: validated.scopeFilter,
+            task_categories: validated.taskCategories,
+            verify_tasks: validated.verifyTasks,
+            repositories,
+          }),
+          signal: aiRequestTimeout,
+        });
+      } catch (error) {
+        if (aiRequestTimeout.aborted) {
+          throw new GatewayTimeoutException('Task generation timed out while waiting for the AI service.');
+        }
+        throw error;
+      }
       if (!response.ok) {
         const detail = await this.readProviderError(response);
         generation.status = 'failed';
@@ -318,6 +333,7 @@ export class TasksService {
       acceptance_criteria: input.acceptanceCriteria ?? original.acceptance_criteria,
       constraints: input.constraints ?? original.constraints,
       affected_modules: input.affectedModules ?? original.affected_modules,
+      target_files: input.targetFiles ?? original.target_files ?? [],
     };
     const content = this.normalizeTask(candidate);
     const baselineManifest = this.getBaselineManifest(generation.contextManifest);
@@ -361,6 +377,7 @@ export class TasksService {
       acceptance_criteria: input.acceptanceCriteria ?? current.acceptanceCriteria,
       constraints: input.constraints ?? current.constraints,
       affected_modules: input.affectedModules ?? current.affectedModules,
+      target_files: input.targetFiles ?? current.targetFiles ?? [],
     };
     const content = this.normalizeTask(changes);
     Object.assign(task, content);
@@ -419,6 +436,7 @@ export class TasksService {
         repository_path: snapshot.checkoutPath,
         summary: analysis.summary,
         report: analysis.report,
+        context_markdown: analysis.contextMarkdown ?? null,
       });
     }
     return resolved;
@@ -512,6 +530,12 @@ export class TasksService {
       1,
       10,
     );
+    const targetFiles = this.requireStringList(
+      candidate.target_files ?? candidate.targetFiles ?? [],
+      'Invalid target files.',
+      0,
+      20,
+    );
     const evidence = Array.isArray(candidate.evidence) ? candidate.evidence : [];
     if (!evidence.length) {
       throw new BadRequestException('Task evidence is required.');
@@ -525,6 +549,7 @@ export class TasksService {
       acceptanceCriteria,
       constraints,
       affectedModules,
+      targetFiles,
       evidence: evidence as Record<string, unknown>[],
     };
   }
@@ -571,6 +596,7 @@ export class TasksService {
       acceptanceCriteria: task.acceptanceCriteria,
       constraints: task.constraints,
       affectedModules: task.affectedModules,
+      targetFiles: task.targetFiles ?? [],
       baselineManifest: task.baselineManifest,
       contextManifest: task.contextManifest,
       evidence: task.evidence,

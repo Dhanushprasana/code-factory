@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 from pathlib import Path
+import asyncio
 import json
 import tempfile
 
@@ -379,14 +380,22 @@ def test_task_suggestion_uses_selected_provider_and_returns_provenance(
         "def find_order(order_id):\n    return None\n",
         encoding="utf-8",
     )
+    from app import gap_analyzer, task_verifier
+
     monkeypatch.setenv("OPENROUTER_BASE_URL", "https://openrouter.test/api/v1")
     monkeypatch.setenv("OPENROUTER_MODEL", "test/router-model")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test:11434/v1")
     monkeypatch.setenv("OLLAMA_MODEL", "test-local-model")
-    if api_key:
-        monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
-    else:
-        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    monkeypatch.setattr(task_factory, "TASK_GAP_ANALYSIS_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(task_factory, "TASK_VERIFICATION_TIMEOUT_SECONDS", 0.001)
+
+    async def slow_optional_check(*args, **kwargs):
+        await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(gap_analyzer, "analyze_gaps", slow_optional_check)
+    monkeypatch.setattr(task_verifier, "verify_task_candidate", slow_optional_check)
 
     async def fake_provider(
         selected_provider,
@@ -423,8 +432,8 @@ def test_task_suggestion_uses_selected_provider_and_returns_provenance(
                 ],
                 "acceptance_criteria": [
                     "The first cancellation changes the order state.",
-                    "A repeated cancellation leaves the final order state unchanged.",
                 ],
+                "test_scenarios": [f"Test scenario {index}" for index in range(13)],
                 "constraints": ["Keep cancellation idempotent"],
                 "affected_modules": ["orders"],
                 "evidence": [{
@@ -442,6 +451,7 @@ def test_task_suggestion_uses_selected_provider_and_returns_provenance(
     monkeypatch.setattr(task_factory, "_request_chat_completions", fake_provider)
     response = client.post(
         "/api/v1/tasks/suggest",
+        headers=headers,
         json=_task_suggestion_request(str(tmp_path), provider),
     )
 
@@ -451,6 +461,11 @@ def test_task_suggestion_uses_selected_provider_and_returns_provenance(
     assert payload["model"] == model
     assert payload["tasks"][0]["affected_modules"] == ["orders"]
     assert payload["tasks"][0]["evidence"][0]["commit_sha"] == "abc1234"
+    assert payload["tasks"][0]["acceptance_criteria"] == [
+        "The first cancellation changes the order state.",
+    ]
+    assert len(payload["tasks"][0]["test_scenarios"]) == 12
+    assert payload["tasks"][0]["verification"]["decision"] == "NEEDS_REVISION"
     assert payload["context_manifest"]["retrieval_strategies"] == [
         "keyword",
         "structure",
@@ -545,19 +560,16 @@ def test_reference_generation_uses_task_provider_and_pinned_context(
             assert '"status": "excluded-sensitive"' in prompt
             assert "repair-source-secret" not in prompt
         else:
-            assert "diff --git a/<path> b/<path>" in prompt
-            assert "must begin in column 1" in prompt
-            assert "ordered and non-overlapping" in prompt
-            assert "even a blank context line must contain its leading space" in prompt
-            assert "Do not include placeholder changes" in prompt
+            assert "Target source files (complete exact contents)" in prompt
+            assert "Pinned repository context" in prompt
         assert timeout_seconds == (1200.0 if provider == "ollama" else 180.0)
         if repair_context:
             assert response_schema == reference_factory._patch_repair_response_schema({
                 "src/orders/service.py",
             })
         else:
-            assert response_schema == reference_factory._reference_response_schema({"repository-task-test"})
-            assert response_schema["properties"]["patches"]["items"]["properties"]["repository_id"]["enum"] == [
+            assert response_schema == reference_factory._structured_reference_response_schema({"repository-task-test"})
+            assert response_schema["properties"]["modifications"]["items"]["properties"]["repository_id"]["enum"] == [
                 "repository-task-test",
             ]
         if provider == "ollama":
@@ -585,20 +597,30 @@ def test_reference_generation_uses_task_provider_and_pinned_context(
                 "rationale": "Add explicit validation for order creation.",
                 "steps": ["Validate required fields before storing."],
             }],
-            "patches": [{
+            "modifications": [{
                 "repository_id": "repository-task-test",
-                "patch_diff": (
-                    "diff --git a/src/orders/service.py b/src/orders/service.py\n"
-                    "--- a/src/orders/service.py\n+++ b/src/orders/service.py\n"
-                    "@@ -1,2 +1,3 @@\n def create_order(order):\n+    if not order: raise ValueError('order is required')\n     return order\n"
+                "file_path": "src/orders/service.py",
+                "operation": "replace",
+                "description": "Reject missing order data before returning the order.",
+                "search": "def create_order(order):\n    return order\n",
+                "replace": (
+                    "def create_order(order):\n"
+                    "    if not order:\n"
+                    "        raise ValueError('order is required')\n"
+                    "    return order\n"
                 ),
+                "position": "after",
             }],
             "tests": [{
                 "repository_id": "repository-task-test",
                 "file_path": "tests/test_order_service.py",
                 "test_type": "feature",
                 "purpose": "Verify invalid order input is rejected.",
-                "content": "def test_rejects_empty_order():\n    ...\n",
+                "content": (
+                    "def test_rejects_empty_order():\n"
+                    "    with pytest.raises(ValueError):\n"
+                    "        create_order(None)\n"
+                ),
             }],
         })
 
@@ -667,7 +689,7 @@ def test_reference_generation_uses_task_provider_and_pinned_context(
     assert result["model"] == model
     assert result["status"] == "pending_review"
     assert result["patches"][0]["repository_id"] == "repository-task-test"
-    assert result["prompt_version"] == "reference-factory-v8"
+    assert result["prompt_version"] == ("reference-factory-v8" if repair_context else "reference-factory-v9")
     if repair_context:
         assert "diff --git a/src/orders/service.py b/src/orders/service.py" in result["patches"][0]["patch_diff"]
         assert "+    if not order:" in result["patches"][0]["patch_diff"]
@@ -874,6 +896,10 @@ async def test_chat_completions_request_uses_provider_endpoint_and_auth(
         assert captured["payload"]["provider"] == {"require_parameters": True}
     else:
         assert "provider" not in captured["payload"]
+    if provider == "openrouter":
+        assert captured["payload"]["reasoning"] == {"enabled": False}
+    else:
+        assert "reasoning" not in captured["payload"]
     assert captured["headers"].get("authorization") == (
         f"Bearer {api_key}" if api_key else None
     )
@@ -1071,12 +1097,48 @@ async def test_chat_completion_reports_json_truncation(monkeypatch):
 def test_analysis_features_endpoint_uses_vector_chunks(monkeypatch):
     from app import feature_extractor
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_MODEL", "legacy-model")
+    monkeypatch.setenv("OPENROUTER_FEATURE_MODEL", "nvidia/nemotron-3.5-super-vl:free")
+    call_count = 0
 
-    async def fake_chat(provider, base_url, model, prompt, max_tokens, api_key, response_schema):
+    async def fake_chat(
+        provider,
+        base_url,
+        model,
+        prompt,
+        max_tokens,
+        api_key,
+        response_schema,
+        initial_reasoning=None,
+    ):
+        nonlocal call_count
+        call_count += 1
         assert provider == "openrouter"
-        assert "Vector-retrieved code chunks" in prompt
-        assert "parse_value" in prompt
+        assert model == "nvidia/nemotron-3.5-super-vl:free"
+        assert initial_reasoning == {"enabled": False}
+        assert api_key == "test-key"
+        assert max_tokens == 4500
+        assert "$defs" not in response_schema
+        assert response_schema["properties"]["features"]["items"]["type"] == "object"
+        if call_count == 1:
+            assert "Vector-retrieved code chunks" in prompt
+            assert "parse_value" in prompt
+            return json.dumps({
+                "repository_overview": "A lightweight parser library for structured configuration values.",
+                "features": [
+                    {
+                        "name": "Value Parsing",
+                        "category": "Validation & Parsing",
+                        "description": "Too short.",
+                        "evidence_files": ["src/parser.py"],
+                        "key_symbols": ["parse_value"],
+                    }
+                ],
+            })
+
+        assert "Validation errors:" in prompt
+        assert "description" in prompt
         return json.dumps({
             "repository_overview": "A lightweight parser library for structured configuration values.",
             "features": [
@@ -1084,8 +1146,8 @@ def test_analysis_features_endpoint_uses_vector_chunks(monkeypatch):
                     "name": "Value Parsing",
                     "category": "Validation & Parsing",
                     "description": "Parses raw text inputs into typed Value objects with line-accurate error reporting.",
-                    "evidence_files": ["src/parser.py"],
-                    "key_symbols": ["parse_value"],
+                    "evidence_files": [f"src/file_{index}.py" for index in range(10)],
+                    "key_symbols": [f"symbol_{index}" for index in range(13)],
                 }
             ],
         })
@@ -1094,6 +1156,7 @@ def test_analysis_features_endpoint_uses_vector_chunks(monkeypatch):
 
     response = client.post(
         "/api/v1/analysis/features",
+        headers={"Authorization": "Bearer test-key"},
         json={
             "repository_id": "repo-1",
             "snapshot_id": "snap-1",
@@ -1118,6 +1181,50 @@ def test_analysis_features_endpoint_uses_vector_chunks(monkeypatch):
     assert payload["status"] == "completed"
     assert payload["features"][0]["name"] == "Value Parsing"
     assert "Parses raw text inputs" in payload["features"][0]["description"]
+    assert len(payload["features"][0]["evidence_files"]) == 8
+    assert len(payload["features"][0]["key_symbols"]) == 10
+    assert call_count == 2
+
+
+def test_feature_inventory_schema_inlines_item_definitions():
+    from app.feature_extractor import _inventory_response_schema
+
+    schema = _inventory_response_schema()
+
+    assert "$defs" not in schema
+    assert schema["properties"]["inventory"]["items"]["type"] == "object"
+
+
+def test_ollama_feature_extraction_uses_dedicated_model_and_bounded_chunks(monkeypatch):
+    from app.feature_extractor import (
+        FeatureExtractionRequest,
+        _prepare_feature_inputs,
+        _resolve_provider_config,
+    )
+
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:7b")
+    monkeypatch.setenv("OLLAMA_FEATURE_MODEL", "qwen2.5:1.5b")
+    request = FeatureExtractionRequest(
+        repository_id="repo-1",
+        snapshot_id="snap-1",
+        commit_sha="abc123",
+        repository_name="org/sample",
+        provider="ollama",
+        vector_chunks=[
+            {
+                "file_path": f"src/module_{index}.py",
+                "content": "x" * 1100,
+            }
+            for index in range(50)
+        ],
+    )
+
+    _, model, _ = _resolve_provider_config("ollama", feature_extraction=True)
+    _, chunks = _prepare_feature_inputs(request)
+
+    assert model == "qwen2.5:1.5b"
+    assert len(chunks) <= 40
+    assert sum(len(chunk["content"]) for chunk in chunks) <= 24_000
 
 
 @pytest.mark.anyio
@@ -1196,13 +1303,14 @@ def test_reference_generation_orders_vector_context_before_requirements(monkeypa
                 "rationale": "Add length check to validator.",
                 "steps": ["Update validate function."],
             }],
-            "patches": [{
+            "modifications": [{
                 "repository_id": "repo-vec-1",
-                "patch_diff": (
-                    "diff --git a/src/validator.py b/src/validator.py\n"
-                    "--- a/src/validator.py\n+++ b/src/validator.py\n"
-                    "@@ -1,2 +1,3 @@\n def validate(value):\n+    if not value: return False\n     return True\n"
-                ),
+                "file_path": "src/validator.py",
+                "operation": "replace",
+                "description": "Reject empty input before validation succeeds.",
+                "search": "def validate(value):\n    return True\n",
+                "replace": "def validate(value):\n    if not value:\n        return False\n    return True\n",
+                "position": "after",
             }],
             "tests": [{
                 "repository_id": "repo-vec-1",
@@ -1237,6 +1345,7 @@ def test_reference_generation_orders_vector_context_before_requirements(monkeypa
             "analysis_id": "analysis-1",
             "commit_sha": "deadbeef",
             "repository_path": str(tmp_path),
+            "context_markdown": "# Vector context marker",
             "summary": {"modules": [{"name": "src", "path": "src"}], "language": ["Python"]},
             "report": {
                 "directory_tree": [{"path": "src/validator.py", "type": "file"}],
@@ -1259,11 +1368,9 @@ def test_reference_generation_orders_vector_context_before_requirements(monkeypa
 
     assert response.status_code == 200
     prompt = captured_prompt["text"]
-    step1_idx = prompt.index("STEP 1 — CODEBASE VECTOR & PINNED SOURCE CONTEXT")
-    vec_idx = prompt.index("Codebase vector context")
-    step2_idx = prompt.index("STEP 2 — NEW FEATURE REQUIREMENT")
-    step3_idx = prompt.index("STEP 3 — GENERATE REFERENCE SOLUTION AND TESTS")
-    assert step1_idx < vec_idx < step2_idx < step3_idx
+    assert "Vector context marker" in prompt
+    assert "Task version 1" in prompt
+    assert "def validate(value):" in prompt
 
 
 @pytest.mark.anyio
@@ -1323,100 +1430,5 @@ async def test_request_chat_completions_disables_reasoning_when_reasoning_exhaus
     assert len(calls) == 2
     assert calls[1]["reasoning"] == {"enabled": False}
     assert calls[1]["response_format"] == {"type": "json_object"}
-
-
-def test_normalize_reference_output_maps_common_llm_field_aliases():
-    normalized = reference_factory._normalize_reference_output(
-        {
-            "implementation_plan": [{
-                "file_path": "src/orders/service.py",
-                "action": "update",
-                "description": "Add validation for empty orders before persistence.",
-            }],
-            "patches": [{
-                "diff": (
-                    "diff --git a/src/orders/service.py b/src/orders/service.py\n"
-                    "--- a/src/orders/service.py\n+++ b/src/orders/service.py\n"
-                    "@@ -1,2 +1,3 @@\n def create_order(order):\n+    if not order: raise ValueError('empty')\n     return order\n"
-                ),
-                "patch_diff_note": "extra commentary field should be stripped",
-            }],
-            "tests": [{
-                "file_path": "tests/test_orders.py",
-                "type": "unit",
-                "description": "Verify empty order raises ValueError.",
-                "code": "def test_empty():\n    assert True\n",
-            }],
-        },
-        {"repo-1"},
-    )
-    validated = reference_factory._validate_reference_output(normalized, {"repo-1"})
-    assert validated.implementation_plan[0].repository_id == "repo-1"
-    assert validated.implementation_plan[0].action == "modify"
-    assert validated.implementation_plan[0].rationale.startswith("Add validation")
-    assert validated.implementation_plan[0].steps
-    assert validated.tests[0].test_type == "feature"
-    assert validated.tests[0].purpose.startswith("Verify empty order")
-
-
-def test_normalize_patch_repair_output_handles_dict_and_single_file():
-    normalized = reference_factory._normalize_patch_repair_output(
-        {"file_path": "src/orders/service.py", "action": "modify", "content": "def create_order(o):\n    return o\n"},
-        {"src/orders/service.py"},
-    )
-    validated = reference_factory._validate_patch_repair_output(normalized, {"src/orders/service.py"})
-    assert validated.files[0].file_path == "src/orders/service.py"
-    assert validated.files[0].action == "modify"
-
-
-def test_normalize_patch_repair_strips_diff_prefixes_and_accepts_subset():
-    normalized = reference_factory._normalize_patch_repair_output(
-        {"files": [{"file_path": "b/src/orders/service.py", "action": "modify", "content": "def create_order(o):\n    return o\n"}]},
-        {"src/orders/service.py", "src/orders/types.py"},
-    )
-    validated = reference_factory._validate_patch_repair_output(
-        normalized,
-        {"src/orders/service.py", "src/orders/types.py"},
-    )
-    assert validated.files[0].file_path == "src/orders/service.py"
-
-
-def test_normalize_reference_output_merges_multiple_patches_for_same_repository():
-    normalized = reference_factory._normalize_reference_output(
-        {
-            "implementation_plan": [{
-                "file_path": "src/a.py",
-                "action": "modify",
-                "rationale": "Update both modules consistently.",
-                "steps": ["Update a.py and b.py."],
-            }],
-            "patches": [
-                {
-                    "repository_id": "repo-1",
-                    "patch_diff": "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n",
-                },
-                {
-                    "repository_id": "repo-1",
-                    "patch_diff": "diff --git a/src/b.py b/src/b.py\n--- a/src/b.py\n+++ b/src/b.py\n@@ -1 +1 @@\n-b = 1\n+b = 2\n",
-                },
-            ],
-            "tests": [{
-                "file_path": "tests/test_ab.py",
-                "test_type": "feature",
-                "purpose": "Verify updated values.",
-                "content": "def test_ab():\n    assert True\n",
-            }],
-        },
-        {"repo-1"},
-    )
-    validated = reference_factory._validate_reference_output(normalized, {"repo-1"})
-    assert len(validated.patches) == 1
-    assert "diff --git a/src/a.py b/src/a.py" in validated.patches[0].patch_diff
-    assert "diff --git a/src/b.py b/src/b.py" in validated.patches[0].patch_diff
-
-
-
-
-
 
 

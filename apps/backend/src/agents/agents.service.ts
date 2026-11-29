@@ -11,6 +11,7 @@ const AGENT_CREDENTIAL_REFERENCES = new Set([
   'GOOGLE_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
 ]);
 
 @Injectable()
@@ -31,6 +32,10 @@ export class AgentsService {
   }
 
   async get(id: string): Promise<AgentEntity> {
+    return this.sanitizeAgent(await this.getEntity(id));
+  }
+
+  private async getEntity(id: string): Promise<AgentEntity> {
     const agent = await this.agentRepo.findOne({
       where: { id },
       relations: ['configs'],
@@ -38,13 +43,22 @@ export class AgentsService {
     if (!agent) {
       throw new NotFoundException(`Agent with id "${id}" was not found.`);
     }
-    return this.sanitizeAgent(agent);
+    return agent;
   }
 
   async create(input: CreateAgentDto): Promise<AgentEntity> {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (!name) {
       throw new BadRequestException('Agent name is required.');
+    }
+
+    const settings = this.normalizeSettings(input.settings || {});
+    if (
+      typeof settings.harborAgent === 'string'
+      && settings.harborAgent.trim()
+      && !/^[a-z0-9][a-z0-9-]*$/.test(settings.harborAgent.trim())
+    ) {
+      throw new BadRequestException('Invalid Harbor agent identifier.');
     }
 
     const agent = this.agentRepo.create({
@@ -54,7 +68,7 @@ export class AgentsService {
       description: input.description?.trim() || '',
       status: input.status?.trim() || 'ready',
       modelName: input.modelName?.trim() || '',
-      settings: this.normalizeSettings(input.settings || {}),
+      settings,
       credentialReference: this.normalizeCredentialReference(input.credentialReference),
     });
 
@@ -76,6 +90,12 @@ export class AgentsService {
   }
 
   async update(id: string, input: UpdateAgentDto): Promise<AgentEntity> {
+    const normalizedSettings = input.settings === undefined
+      ? undefined
+      : this.normalizeSettings(input.settings);
+    const normalizedCredentialReference = input.credentialReference === undefined
+      ? undefined
+      : this.normalizeCredentialReference(input.credentialReference);
     const agent = await this.get(id);
 
     if (input.name !== undefined) {
@@ -108,12 +128,12 @@ export class AgentsService {
     }
 
     if (input.settings !== undefined) {
-      agent.settings = this.normalizeSettings(input.settings);
+      agent.settings = normalizedSettings ?? {};
       configUpdated = true;
     }
 
     if (input.credentialReference !== undefined) {
-      agent.credentialReference = this.normalizeCredentialReference(input.credentialReference);
+      agent.credentialReference = normalizedCredentialReference ?? null;
       configUpdated = true;
     }
 
@@ -140,10 +160,7 @@ export class AgentsService {
   }
 
   async delete(id: string): Promise<{ deleted: boolean; id: string }> {
-    const agent = await this.agentRepo.findOne({ where: { id }, relations: ['configs'] });
-    if (!agent) {
-      throw new NotFoundException(`Agent with id "${id}" was not found.`);
-    }
+    const agent = await this.getEntity(id);
     await this.agentRepo.remove(agent);
     return { deleted: true, id };
   }
@@ -158,12 +175,7 @@ export class AgentsService {
         description: 'OpenAI Codex executed by Harbor; requires OPENAI_API_KEY.',
         status: 'offline',
         credentialReference: 'OPENAI_API_KEY',
-        settings: {
-          executionMode: 'harbor-bridge',
-          harborAgent: 'codex',
-          timeoutMinutes: 25,
-          allowNetwork: true,
-        },
+        settings: { executionMode: 'harbor-bridge', harborAgent: 'codex', timeoutMinutes: 25, allowNetwork: true },
       },
       {
         name: 'Claude Code',
@@ -173,12 +185,7 @@ export class AgentsService {
         description: 'Claude Code executed by Harbor; requires ANTHROPIC_API_KEY.',
         status: 'offline',
         credentialReference: 'ANTHROPIC_API_KEY',
-        settings: {
-          executionMode: 'harbor-bridge',
-          harborAgent: 'claude-code',
-          timeoutMinutes: 25,
-          allowNetwork: true,
-        },
+        settings: { executionMode: 'harbor-bridge', harborAgent: 'claude-code', timeoutMinutes: 25, allowNetwork: true },
       },
       {
         name: 'Antigravity',
@@ -188,12 +195,7 @@ export class AgentsService {
         description: 'Google Antigravity CLI executed by Harbor using the configured Gemini API key.',
         status: 'ready',
         credentialReference: 'GEMINI_API_KEY',
-        settings: {
-          executionMode: 'harbor-bridge',
-          harborAgent: 'antigravity-cli',
-          timeoutMinutes: 25,
-          allowNetwork: true,
-        },
+        settings: { executionMode: 'harbor-bridge', harborAgent: 'antigravity-cli', timeoutMinutes: 25, allowNetwork: true },
       },
       {
         name: 'Gemini CLI',
@@ -203,12 +205,7 @@ export class AgentsService {
         description: 'Gemini CLI executed by Harbor using the runner-injected Gemini API key.',
         status: 'ready',
         credentialReference: 'GEMINI_API_KEY',
-        settings: {
-          executionMode: 'harbor-bridge',
-          harborAgent: 'gemini-cli',
-          timeoutMinutes: 25,
-          allowNetwork: true,
-        },
+        settings: { executionMode: 'harbor-bridge', harborAgent: 'gemini-cli', timeoutMinutes: 25, allowNetwork: true },
       },
       {
         name: 'Harbor Baseline Agent',
@@ -218,12 +215,7 @@ export class AgentsService {
         description: 'Gemini CLI executed and evaluated by the Harbor framework in an isolated task environment.',
         status: 'ready',
         credentialReference: 'GEMINI_API_KEY',
-        settings: {
-          executionMode: 'harbor-bridge',
-          harborAgent: 'gemini-cli',
-          timeoutMinutes: 25,
-          allowNetwork: true,
-        },
+        settings: { executionMode: 'harbor-bridge', harborAgent: 'gemini-cli', timeoutMinutes: 25, allowNetwork: true },
       },
     ];
 
@@ -258,6 +250,11 @@ export class AgentsService {
   }
 
   private normalizeSettings(value: Record<string, any>) {
+    if (typeof value.apiKey === 'string' && value.apiKey.trim()) {
+      throw new BadRequestException(
+        'API keys must be configured through an environment variable reference, not stored in agent settings.',
+      );
+    }
     const command = value.command;
     if (Array.isArray(command) && command.some((argument) =>
       typeof argument === 'string' && this.containsSecretValue(argument))) {
@@ -286,12 +283,14 @@ export class AgentsService {
   }
 
   private sanitizeSettings(value: Record<string, any>) {
-    const command = value?.command;
+    const settings = { ...(value ?? {}) };
+    delete settings.apiKey;
+    const command = settings.command;
     if (Array.isArray(command) && command.some((argument) =>
       typeof argument === 'string' && this.containsSecretValue(argument))) {
-      return { ...value, command: [] };
+      settings.command = [];
     }
-    return value ?? {};
+    return settings;
   }
 
   private containsSecretValue(value: string) {

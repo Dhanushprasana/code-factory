@@ -10,6 +10,8 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { createReadStream, promises as fs } from 'fs';
+import { HarborPackageService } from './harbor-package.service';
+import { HarborRunnerService } from './harbor-runner.service';
 import { ReferenceSolutionsService } from './reference-solutions.service';
 import { TasksService } from './tasks.service';
 
@@ -20,6 +22,8 @@ export class TasksController {
   constructor(
     private readonly tasksService: TasksService,
     private readonly referenceSolutions: ReferenceSolutionsService,
+    private readonly harborPackages: HarborPackageService,
+    private readonly harborRunner: HarborRunnerService,
   ) {}
 
   @Get('projects/:id/task-context')
@@ -82,6 +86,11 @@ export class TasksController {
     return this.referenceSolutions.get(referenceId);
   }
 
+  @Get('references/:id/artifacts')
+  referenceArtifacts(@Param('id') referenceId: string) {
+    return this.referenceSolutions.getArtifacts(referenceId);
+  }
+
   @Post('references/:id/apply')
   applyReference(@Param('id') referenceId: string) {
     return this.referenceSolutions.applyPatches(referenceId);
@@ -113,5 +122,35 @@ export class TasksController {
   @Patch('references/:id/review')
   reviewReference(@Param('id') referenceId: string, @Body() body: Record<string, unknown>) {
     return this.referenceSolutions.review(referenceId, body);
+  }
+
+  @Post('tasks/:id/finalize')
+  finalizeTask(@Param('id') taskId: string, @Body() body: { referenceId?: string } = {}) {
+    return this.harborPackages.finalizeTask(taskId, body?.referenceId);
+  }
+
+  @Get('harbor-packages')
+  listPackages() {
+    return this.harborPackages.listPackages();
+  }
+
+  @Get('harbor-packages/:packageId')
+  getPackage(@Param('packageId') packageId: string) {
+    return this.harborPackages.getPackageDetails(packageId);
+  }
+
+  @Get('harbor/runs')
+  listHarborRuns() {
+    return this.harborRunner.listRuns();
+  }
+
+  @Get('harbor/runs/:jobId/artifacts')
+  getHarborRunArtifacts(@Param('jobId') jobId: string) {
+    return this.harborRunner.getRunArtifacts(jobId);
+  }
+
+  @Post('harbor/run')
+  startHarborRun(@Body() body: { agentId?: string; packageId?: string } = {}) {
+    return this.harborRunner.startRun(body);
   }
 }

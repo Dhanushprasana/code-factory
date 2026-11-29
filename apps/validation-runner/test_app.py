@@ -287,7 +287,12 @@ def test_workspace_archive_rejects_symlinks(tmp_path):
     root.mkdir()
     target = tmp_path / "target.txt"
     target.write_text("outside workspace", encoding="utf-8")
-    (root / "link.txt").symlink_to(target)
+    try:
+        (root / "link.txt").symlink_to(target)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Creating symbolic links requires Windows symlink privileges.")
+        raise
 
     with pytest.raises(HTTPException):
         _archive_workspace(root)

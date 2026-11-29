@@ -222,13 +222,13 @@ export class AgentBenchmarkService {
       }
 
       const runnerUrl = this.config.get<string>(
-        isHarbor ? 'HARBOR_RUNNER_URL' : 'VALIDATION_RUNNER_URL',
+        isHarbor ? 'AGENT_BENCHMARK_HARBOR_RUNNER_URL' : 'VALIDATION_RUNNER_URL',
       );
       const runnerToken = this.config.get<string>('VALIDATION_RUNNER_TOKEN');
       if (!runnerUrl || !runnerToken) {
         throw new ServiceUnavailableException(
           isHarbor
-            ? 'Harbor execution is not configured. Set HARBOR_RUNNER_URL and VALIDATION_RUNNER_TOKEN.'
+            ? 'Harbor benchmark execution is not configured. Set AGENT_BENCHMARK_HARBOR_RUNNER_URL and VALIDATION_RUNNER_TOKEN.'
             : 'Isolated agent execution is not configured. Set VALIDATION_RUNNER_URL and VALIDATION_RUNNER_TOKEN.',
         );
       }

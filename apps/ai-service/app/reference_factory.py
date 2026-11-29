@@ -2,25 +2,35 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
+
+logger = logging.getLogger("ai_service.reference_factory")
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.context_engine import build_task_context
+from app.patch_engine import (
+    FileModification,
+    load_target_sources,
+    validate_and_apply_modifications,
+    validate_target_files,
+)
+from app.solve_compiler import compile_solve_script
 from app.task_factory import (
     RepositoryContextInput,
     _env_setting,
     _extract_json,
     _request_chat_completions,
-    _sanitize_strict_schema,
 )
 
 TaskProvider = Literal["openrouter", "ollama"]
-PATCH_REPAIR_SOURCE_FILE_LIMIT = 256000
-PATCH_REPAIR_SOURCE_TOTAL_LIMIT = 512000
+PATCH_REPAIR_SOURCE_FILE_LIMIT = 12000
+PATCH_REPAIR_SOURCE_TOTAL_LIMIT = 30000
+DEFAULT_MAX_REPAIR_ATTEMPTS = 2
 
 
 class ReferenceTaskInput(BaseModel):
@@ -32,6 +42,7 @@ class ReferenceTaskInput(BaseModel):
     acceptance_criteria: list[str]
     constraints: list[str]
     affected_modules: list[str]
+    target_files: list[str] = Field(default_factory=list)
     task_version: int = Field(ge=1)
 
 
@@ -63,6 +74,7 @@ class ReferenceGenerationRequest(BaseModel):
     provider: TaskProvider
     reviewer_feedback: str | None = Field(default=None, max_length=2000)
     patch_repair: PatchRepairContext | None = None
+    max_repair_attempts: int | None = Field(default=None, ge=0, le=5)
     task: ReferenceTaskInput
     repositories: list[RepositoryContextInput] = Field(min_length=1, max_length=10)
 
@@ -235,7 +247,7 @@ def _patch_repair_paths(repair: PatchRepairContext) -> list[str]:
 
 
 def _patch_repair_response_schema(allowed_paths: set[str]) -> dict[str, Any]:
-    return _sanitize_strict_schema({
+    return {
         "type": "object",
         "additionalProperties": False,
         "required": ["files"],
@@ -256,70 +268,7 @@ def _patch_repair_response_schema(allowed_paths: set[str]) -> dict[str, Any]:
                 },
             },
         },
-    })
-
-
-def _normalize_patch_repair_output(value: Any, allowed_paths: set[str]) -> Any:
-    if not isinstance(value, dict):
-        return value
-    if "files" not in value:
-        for alias in ("repaired_files", "changes", "patches"):
-            if isinstance(value.get(alias), list):
-                value = {"files": value[alias]}
-                break
-        else:
-            if "file_path" in value and "content" in value:
-                value = {"files": [value]}
-    files = value.get("files")
-    if isinstance(files, dict):
-        converted: list[dict[str, Any]] = []
-        for path, item in files.items():
-            if isinstance(item, dict):
-                converted.append({
-                    "file_path": item.get("file_path", path),
-                    "action": item.get("action", "modify"),
-                    "content": item.get("content", ""),
-                })
-            elif isinstance(item, str):
-                converted.append({
-                    "file_path": path,
-                    "action": "modify",
-                    "content": item,
-                })
-        value = {"files": converted}
-    elif isinstance(files, list):
-        default_path = next(iter(allowed_paths)) if len(allowed_paths) == 1 else None
-        fixed_files: list[Any] = []
-        for item in files:
-            if not isinstance(item, dict):
-                fixed_files.append(item)
-                continue
-            entry = dict(item)
-            if not entry.get("file_path"):
-                for alias in ("path", "file"):
-                    if isinstance(entry.get(alias), str) and entry[alias].strip():
-                        entry["file_path"] = entry[alias].strip()
-                        break
-                if not entry.get("file_path") and default_path:
-                    entry["file_path"] = default_path
-            if isinstance(entry.get("file_path"), str):
-                candidate_path = entry["file_path"].strip().lstrip("./")
-                for prefix in ("a/", "b/"):
-                    if candidate_path.startswith(prefix) and candidate_path[len(prefix):] in allowed_paths:
-                        candidate_path = candidate_path[len(prefix):]
-                        break
-                entry["file_path"] = candidate_path
-            if not entry.get("action"):
-                entry["action"] = "modify"
-            for alias in ("path", "file"):
-                entry.pop(alias, None)
-            fixed_files.append({
-                key: entry[key]
-                for key in ("file_path", "action", "content")
-                if key in entry
-            })
-        value = {"files": fixed_files}
-    return {key: value[key] for key in ("files",) if key in value}
+    }
 
 
 def _validate_patch_repair_output(value: Any, allowed_paths: set[str]) -> PatchRepairOutput:
@@ -349,10 +298,10 @@ def _validate_patch_repair_output(value: Any, allowed_paths: set[str]) -> PatchR
             )
         seen_paths.add(file.file_path)
         total_chars += len(file.content)
-    if not seen_paths:
+    if seen_paths != allowed_paths:
         raise HTTPException(
             status_code=502,
-            detail="The AI provider must return at least one full-file repair from the rejected patch.",
+            detail="The AI provider must return a full-file repair for every path in the rejected patch.",
         )
     if total_chars > PATCH_REPAIR_SOURCE_TOTAL_LIMIT:
         raise HTTPException(
@@ -375,21 +324,18 @@ def _build_repaired_patch(
     )
     if repository is None:
         raise HTTPException(status_code=422, detail="The patch repair repository is not in the baseline.")
-    raw_sources = _patch_repair_sources(request)
-    source_statuses = {item["path"]: item.get("status", "unknown") for item in raw_sources if "path" in item}
     sources = {
         item["path"]: item
-        for item in raw_sources
+        for item in _patch_repair_sources(request)
         if item.get("status") in {"available", "not-found"}
     }
     patches: list[str] = []
     for file in output.files:
         source = sources.get(file.file_path)
         if source is None:
-            status = source_statuses.get(file.file_path, "missing")
             raise HTTPException(
                 status_code=502,
-                detail=f"A repaired file is unavailable or excluded from the pinned source context ({file.file_path}: {status}).",
+                detail="A repaired file is unavailable or excluded from the pinned source context.",
             )
         exists = source["status"] == "available"
         if file.action == "modify" and not exists:
@@ -431,12 +377,130 @@ def _build_repaired_patch(
     return "".join(patches)
 
 
+class StructuredReferenceSolutionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    implementation_plan: list[ImplementationPlanItem] = Field(min_length=1, max_length=30)
+    modifications: list[FileModification] = Field(min_length=1, max_length=40)
+    tests: list[GeneratedTestFile] = Field(min_length=1, max_length=30)
+
+
+class ModificationRepairOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    modifications: list[FileModification] = Field(min_length=1, max_length=40)
+
+
+def _modification_item_schema(repository_id_schema: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "repository_id",
+            "file_path",
+            "operation",
+            "description",
+            "search",
+            "replace",
+            "position",
+        ],
+        "properties": {
+            "repository_id": repository_id_schema,
+            "file_path": {"type": "string", "minLength": 1, "maxLength": 500},
+            "operation": {"type": "string", "enum": ["replace", "insert", "create", "delete"]},
+            "description": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "search": {"type": ["string", "null"], "maxLength": 100_000},
+            "replace": {"type": ["string", "null"], "maxLength": 100_000},
+            "position": {"type": "string", "enum": ["before", "after"]},
+        },
+    }
+
+
+def _structured_reference_response_schema(allowed_repository_ids: set[str]) -> dict[str, Any]:
+    repository_id_schema = {
+        "type": "string",
+        "enum": sorted(allowed_repository_ids),
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["implementation_plan", "modifications", "tests"],
+        "properties": {
+            "implementation_plan": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 30,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["repository_id", "file_path", "action", "rationale", "steps"],
+                    "properties": {
+                        "repository_id": repository_id_schema,
+                        "file_path": {"type": "string"},
+                        "action": {"type": "string", "enum": ["create", "modify", "delete", "test"]},
+                        "rationale": {"type": "string", "minLength": 10, "maxLength": 1000},
+                        "steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 10,
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "modifications": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 40,
+                "items": _modification_item_schema(repository_id_schema),
+            },
+            "tests": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 30,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["repository_id", "file_path", "test_type", "purpose", "content"],
+                    "properties": {
+                        "repository_id": repository_id_schema,
+                        "file_path": {"type": "string"},
+                        "test_type": {"type": "string", "enum": ["feature", "regression", "acceptance"]},
+                        "purpose": {"type": "string", "minLength": 10, "maxLength": 500},
+                        "content": {"type": "string", "minLength": 20, "maxLength": 20000},
+                    },
+                },
+            },
+        },
+    }
+
+
+def _modification_repair_response_schema(allowed_repository_ids: set[str]) -> dict[str, Any]:
+    repository_id_schema = {
+        "type": "string",
+        "enum": sorted(allowed_repository_ids),
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["modifications"],
+        "properties": {
+            "modifications": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 40,
+                "items": _modification_item_schema(repository_id_schema),
+            },
+        },
+    }
+
+
 def _reference_response_schema(allowed_repository_ids: set[str]) -> dict[str, Any]:
     repository_id_schema = {
         "type": "string",
         "enum": sorted(allowed_repository_ids),
     }
-    return _sanitize_strict_schema({
+    return {
         "type": "object",
         "additionalProperties": False,
         "required": ["implementation_plan", "patches", "tests"],
@@ -495,118 +559,6 @@ def _reference_response_schema(allowed_repository_ids: set[str]) -> dict[str, An
                 },
             },
         },
-    })
-
-
-def _normalize_reference_output(
-    value: Any,
-    allowed_repository_ids: set[str],
-) -> Any:
-    if not isinstance(value, dict):
-        return value
-    default_repo_id = next(iter(allowed_repository_ids)) if len(allowed_repository_ids) == 1 else None
-    normalized = dict(value)
-
-    plan_items = normalized.get("implementation_plan")
-    if isinstance(plan_items, list):
-        action_map = {"update": "modify", "edit": "modify", "add": "create", "new": "create", "remove": "delete"}
-        fixed_plan: list[Any] = []
-        for item in plan_items:
-            if not isinstance(item, dict):
-                fixed_plan.append(item)
-                continue
-            entry = dict(item)
-            if not entry.get("repository_id") and default_repo_id:
-                entry["repository_id"] = default_repo_id
-            action = str(entry.get("action") or "").strip().lower()
-            if action in action_map:
-                entry["action"] = action_map[action]
-            if not entry.get("rationale"):
-                for alias in ("description", "summary", "reason"):
-                    if isinstance(entry.get(alias), str) and entry[alias].strip():
-                        entry["rationale"] = entry[alias].strip()
-                        break
-            if not entry.get("steps"):
-                raw_steps = entry.get("changes") or entry.get("details")
-                if isinstance(raw_steps, list):
-                    entry["steps"] = [str(s).strip() for s in raw_steps if str(s).strip()][:10]
-                elif isinstance(raw_steps, str) and raw_steps.strip():
-                    entry["steps"] = [raw_steps.strip()]
-                elif isinstance(entry.get("rationale"), str) and entry["rationale"].strip():
-                    entry["steps"] = [entry["rationale"].strip()]
-            fixed_plan.append({
-                key: entry[key]
-                for key in ("repository_id", "file_path", "action", "rationale", "steps")
-                if key in entry
-            })
-        normalized["implementation_plan"] = fixed_plan
-
-    patches = normalized.get("patches")
-    if isinstance(patches, list):
-        merged_patches: dict[str, list[str]] = {}
-        passthrough_patches: list[Any] = []
-        for item in patches:
-            if not isinstance(item, dict):
-                passthrough_patches.append(item)
-                continue
-            entry = dict(item)
-            if not entry.get("repository_id") and default_repo_id:
-                entry["repository_id"] = default_repo_id
-            if not entry.get("patch_diff"):
-                for alias in ("diff", "patch"):
-                    if isinstance(entry.get(alias), str) and entry[alias].strip():
-                        entry["patch_diff"] = entry[alias]
-                        break
-            repo_id = entry.get("repository_id")
-            patch_diff = entry.get("patch_diff")
-            if isinstance(repo_id, str) and repo_id and isinstance(patch_diff, str) and patch_diff.strip():
-                merged_patches.setdefault(repo_id, []).append(patch_diff.rstrip("\n") + "\n")
-            else:
-                passthrough_patches.append({
-                    key: entry[key]
-                    for key in ("repository_id", "patch_diff")
-                    if key in entry
-                })
-        normalized["patches"] = [
-            {"repository_id": repo_id, "patch_diff": "".join(diffs)}
-            for repo_id, diffs in merged_patches.items()
-        ] + passthrough_patches
-
-    tests = normalized.get("tests")
-    if isinstance(tests, list):
-        fixed_tests: list[Any] = []
-        for item in tests:
-            if not isinstance(item, dict):
-                fixed_tests.append(item)
-                continue
-            entry = dict(item)
-            if not entry.get("repository_id") and default_repo_id:
-                entry["repository_id"] = default_repo_id
-            if not entry.get("purpose"):
-                for alias in ("description", "rationale", "summary"):
-                    if isinstance(entry.get(alias), str) and entry[alias].strip():
-                        entry["purpose"] = entry[alias].strip()
-                        break
-            if not entry.get("content"):
-                for alias in ("code", "source"):
-                    if isinstance(entry.get(alias), str) and entry[alias].strip():
-                        entry["content"] = entry[alias]
-                        break
-            if not entry.get("test_type") and isinstance(entry.get("type"), str):
-                entry["test_type"] = entry["type"]
-            if entry.get("test_type") not in {"feature", "regression", "acceptance"}:
-                entry["test_type"] = "feature"
-            fixed_tests.append({
-                key: entry[key]
-                for key in ("repository_id", "file_path", "test_type", "purpose", "content")
-                if key in entry
-            })
-        normalized["tests"] = fixed_tests
-
-    return {
-        key: normalized[key]
-        for key in ("implementation_plan", "patches", "tests")
-        if key in normalized
     }
 
 
@@ -673,59 +625,21 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
                 ),
             )
         base_url = _env_setting("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-        model = _env_setting("OPENROUTER_MODEL", "baidu/ernie-5.5-flash-preview:free")
+        model = _env_setting("OPENROUTER_MODEL", "openai/gpt-4o-mini")
     else:
         api_key = None
         base_url = _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1")
         model = _env_setting("OLLAMA_MODEL", "qwen2.5:7b")
 
-    token_budget = max(
-        int(_env_setting("TASK_CONTEXT_TOKEN_BUDGET", "10000")),
-        int(_env_setting("REFERENCE_CONTEXT_TOKEN_BUDGET", "18000")),
-    )
-    output_token_budget = int(_env_setting("REFERENCE_OUTPUT_TOKEN_BUDGET", "64000"))
-    non_core_categories = {"benchmarking", "documentation", "ui_enhancement"}
-    affected_text = " ".join(request.task.affected_modules).lower()
-    scope_filter = (
-        "all"
-        if request.task.category in non_core_categories
-        or any(marker in affected_text for marker in ("bench", "docs", "website"))
-        else "core_library"
-    )
+    token_budget = int(_env_setting("TASK_CONTEXT_TOKEN_BUDGET", "10000"))
+    output_token_budget = int(_env_setting("REFERENCE_OUTPUT_TOKEN_BUDGET", "16000"))
     context, manifest = build_task_context(
         [repository.model_dump() for repository in request.repositories],
-        " ".join([
-            request.task.title,
-            request.task.description,
-            *request.task.requirements,
-            *request.task.acceptance_criteria,
-            *request.task.affected_modules,
-        ]),
+        request.task.title + " " + request.task.description,
         request.task.category,
         request.task.constraints,
         token_budget,
-        max_files=18,
-        scope_filter=scope_filter,
     )
-    vector_chunks_context = [
-        {
-            "repository_id": repository.repository_id,
-            "chunks": [
-                {
-                    "file_path": vc.get("file_path"),
-                    "symbol_name": vc.get("symbol_name"),
-                    "start_line": vc.get("start_line"),
-                    "end_line": vc.get("end_line"),
-                    "similarity": vc.get("similarity"),
-                    "content": str(vc.get("content", ""))[:1800],
-                }
-                for vc in (repository.vector_chunks or [])[:24]
-                if isinstance(vc, dict) and vc.get("file_path")
-            ],
-        }
-        for repository in request.repositories
-        if repository.vector_chunks
-    ]
     if not any(repository["chunks"] for repository in context["repositories"]):
         raise HTTPException(
             status_code=422,
@@ -751,21 +665,8 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         f"Reviewer feedback: {request.reviewer_feedback or 'None provided.'}. "
     )
     if request.patch_repair:
-        # Build allowed_paths only from paths that are actually loadable (available or not-found).
-        # Symlinks, binary files, oversized files, and sensitive paths are excluded and must not
-        # be listed in the prompt or schema — the model cannot repair what we cannot read.
-        raw_sources = _patch_repair_sources(request)
-        allowed_paths = {
-            item["path"]
-            for item in raw_sources
-            if item.get("status") in {"available", "not-found"}
-        }
-        if not allowed_paths:
-            raise HTTPException(
-                status_code=422,
-                detail="No readable source files were found in the rejected patch for repair.",
-            )
-        if len(allowed_paths) > 10:
+        allowed_paths = set(_patch_repair_paths(request.patch_repair))
+        if not allowed_paths or len(allowed_paths) > 10:
             raise HTTPException(
                 status_code=422,
                 detail="The rejected patch has too many paths for a bounded full-file repair.",
@@ -789,68 +690,19 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
             + f"Pinned repository context: {json.dumps(context, ensure_ascii=False)}"
         )
         response_schema = _patch_repair_response_schema(allowed_paths)
-    else:
-        patch_instructions = (
-            "Return only a JSON object with keys `implementation_plan`, `patches`, and `tests`. "
-            "Each `implementation_plan` item MUST have exact keys: `repository_id`, `file_path`, `action` "
-            "(\"create\" | \"modify\" | \"delete\" | \"test\"), `rationale` (10-1000 chars), and `steps` (non-empty array of strings). "
-            "Each `patches` item MUST have exact keys: `repository_id` and `patch_diff` (complete unified Git diff). "
-            "Each `tests` item MUST have exact keys: `repository_id`, `file_path`, `test_type` "
-            "(\"feature\" | \"regression\" | \"acceptance\"), `purpose` (10-500 chars), and `content` (full test file content). "
-            "Do not output only @@ hunk lines without their file headers. "
-            "Include no more than one patch bundle per repository. "
-            f"Every repository_id must be selected from {json.dumps(sorted(allowed_repository_ids))}. "
-            "\n\nSTRICT UNIFIED DIFF FORMAT RULES:\n"
-            "1. Every `diff --git` header must begin in column 1 with no leading spaces (`diff --git a/<path> b/<path>`), "
-            "followed by `--- a/<path>`, `+++ b/<path>`, and one or more @@ hunks.\n"
-            "2. Every @@ header must follow the format `@@ -<start>,<count> +<start>,<count> @@` and "
-            "the counts must EXACTLY match the lines in each hunk. Hunk ranges must use pinned-file line numbers and be ordered and non-overlapping.\n"
-            "3. Every hunk body line must start with exactly one character: ' ' (context), '+' (add), or '-' (remove); "
-            "even a blank context line must contain its leading space.\n"
-            "4. Use line numbers from the PINNED file content shown in the context. "
-            "Do not guess or invent line numbers.\n"
-            "5. Provide at least 2 lines of context around each change to help `git apply` locate the hunk.\n"
-            "6. Do not output standalone hunks, markdown fences, or Do not include placeholder changes such as `-old line`, `+new line`, `TODO`, or `...`.\n"
-            "\nTEST FILES:\n"
-            "Include public test files as new, dedicated paths that match the repo's test runner conventions "
-            "(e.g., `tests/test_<feature>.py` for pytest, `<feature>.test.ts` for vitest/jest, "
-            "`test/<feature>_test.cpp` for CMake/CTest). "
-            "Do NOT overwrite existing test files. Test paths must be relative and within the repository. "
-            "Test assertions must check observable, deterministic outcomes.\n"
+        response_text = await _request_chat_completions(
+            request.provider,
+            base_url,
+            model,
+            prompt,
+            output_token_budget,
+            api_key,
+            response_schema,
+                timeout_seconds=1200.0 if request.provider == "ollama" else 180.0,
         )
-        vector_section = (
-            f"Codebase vector context (semantic matches from pgvector): {json.dumps(vector_chunks_context, ensure_ascii=False)}\n\n"
-            if vector_chunks_context
-            else ""
-        )
-        prompt = (
-            common_prompt
-            + "\n\nSTEP 1 — CODEBASE VECTOR & PINNED SOURCE CONTEXT:\n"
-            + vector_section
-            + f"Pinned repository context: {json.dumps(context, ensure_ascii=False)}\n\n"
-            + "STEP 2 — NEW FEATURE REQUIREMENT:\n"
-            + task_prompt
-            + "\n\nSTEP 3 — GENERATE REFERENCE SOLUTION AND TESTS:\n"
-            + patch_instructions
-        )
-        response_schema = _reference_response_schema(allowed_repository_ids)
-    response_text = await _request_chat_completions(
-        request.provider,
-        base_url,
-        model,
-        prompt,
-        output_token_budget,
-        api_key,
-        response_schema,
-        timeout_seconds=1200.0 if request.provider == "ollama" else 180.0,
-    )
-    if request.patch_repair:
         repair_output = _validate_patch_repair_output(
-            _normalize_patch_repair_output(
-                _extract_json(response_text),
-                allowed_paths,
-            ),
-            allowed_paths,
+            _extract_json(response_text),
+            set(_patch_repair_paths(request.patch_repair)),
         )
         patch_diff = _build_repaired_patch(request, repair_output)
         return {
@@ -866,23 +718,209 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
             "context_manifest": manifest,
         }
 
-    output = _validate_reference_output(
-        _normalize_reference_output(_extract_json(response_text), allowed_repository_ids),
-        allowed_repository_ids,
+    repo_dicts = [repository.model_dump() for repository in request.repositories]
+    requested_target_files = list(dict.fromkeys(request.task.target_files))
+    if not requested_target_files:
+        requested_target_files = list(dict.fromkeys(
+            chunk["file_path"]
+            for repo_ctx in context["repositories"]
+            for chunk in repo_ctx.get("chunks", [])
+            if isinstance(chunk.get("file_path"), str)
+        ))
+
+    valid_target_files, target_errors = validate_target_files(requested_target_files, repo_dicts)
+    if target_errors:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid target_files: {target_errors[0]['message']}",
+        )
+
+    loaded_sources, excluded_sources = load_target_sources(repo_dicts, valid_target_files)
+    logger.info(
+        "Reference generation %s: loaded %d target files (%d excluded)",
+        request.operation_id,
+        len(loaded_sources),
+        len(excluded_sources),
     )
+    if excluded_sources and not loaded_sources:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Requested target files could not be loaded completely within source size limits: "
+                + ", ".join(f"{item['file_path']} ({item['status']})" for item in excluded_sources)
+            ),
+        )
+
+    context_markdowns = [
+        {
+            "repository_id": repo.repository_id,
+            "repository_name": repo.repository_name,
+            "context_markdown": repo.context_markdown,
+        }
+        for repo in request.repositories
+        if repo.context_markdown
+    ]
+
+    prompt = (
+        common_prompt
+        + "Return only a JSON object with `implementation_plan`, `modifications`, and `tests`. "
+        + "You are provided the COMPLETE, EXACT contents of the target source files below. "
+        + "STRICT FORMATTING RULES: "
+        + "(1) Preserve each file's EXACT quote style (`'` vs `\"`)—NEVER convert double quotes to single quotes or vice versa. "
+        + "(2) Copy `search` character-for-character with exact `\\n` line breaks and leading spaces—NEVER collapse multi-line code onto one line. "
+        + "(3) When adding new code or tests after an existing block, prefer `operation: \"insert\"` (`position: \"after\"`) using a short, unique 1-3 line `search` anchor rather than repeating a large multi-line block in `replace`. "
+        + "Each `search` block must appear exactly once in the target file. "
+        + "Use `replace` to replace an exact block, `insert` to insert `replace` before or after an exact `search` anchor, "
+        + "`create` to create a new file (with `search: null` and full content in `replace`), and `delete` only when explicitly required. "
+        + "Preserve all unrelated existing functionality, do not duplicate existing imports, and register new files in application modules when needed. "
+        + f"Every repository_id must be selected from {json.dumps(sorted(allowed_repository_ids))}. "
+        + "Include public feature, regression, or acceptance test files as text, but do not include hidden tests. "
+        + "Every entry in `tests` MUST use a NEW test file path that does not already exist in the repository; "
+        + "if you need to modify an existing test file, do so in `modifications` and place a new test file in `tests`. "
+        + task_prompt
+        + f"Target source files (complete exact contents): {json.dumps(loaded_sources, ensure_ascii=False)}. "
+        + (f"Excluded oversized files (do not patch blindly): {json.dumps(excluded_sources, ensure_ascii=False)}. " if excluded_sources else "")
+        + (f"Repository context.md: {json.dumps(context_markdowns, ensure_ascii=False)}. " if context_markdowns else "")
+        + f"Pinned repository context: {json.dumps(context, ensure_ascii=False)}"
+    )
+    response_schema = _structured_reference_response_schema(allowed_repository_ids)
+    timeout = 1200.0 if request.provider == "ollama" else 180.0
+    response_text = await _request_chat_completions(
+        request.provider,
+        base_url,
+        model,
+        prompt,
+        output_token_budget,
+        api_key,
+        response_schema,
+        timeout_seconds=timeout,
+    )
+    try:
+        output = StructuredReferenceSolutionOutput.model_validate(_extract_json(response_text))
+    except ValidationError as error:
+        invalid_fields = ", ".join(
+            f"{'.'.join(str(part) for part in issue['loc']) or '<root>'} ({issue['type']})"
+            for issue in error.errors()[:5]
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "The AI provider returned a reference solution that did not match the required schema. "
+                f"Invalid fields: {invalid_fields}."
+            ),
+        ) from error
+
+    if any(
+        item.repository_id not in allowed_repository_ids
+        for item in output.implementation_plan
+    ) or any(
+        test.repository_id not in allowed_repository_ids
+        for test in output.tests
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="The AI provider returned an implementation plan or test with an unknown repository.",
+        )
+
+    current_modifications = output.modifications
+    validation_result = validate_and_apply_modifications(repo_dicts, current_modifications)
+    max_repairs = (
+        request.max_repair_attempts
+        if request.max_repair_attempts is not None
+        else int(_env_setting("REFERENCE_MAX_REPAIR_ATTEMPTS", str(DEFAULT_MAX_REPAIR_ATTEMPTS)))
+    )
+    repair_attempts = 0
+
+    while not validation_result["valid"] and repair_attempts < max_repairs:
+        repair_attempts += 1
+        logger.warning(
+            "Reference %s failed deterministic validation (attempt %d/%d): %s",
+            request.operation_id,
+            repair_attempts,
+            max_repairs,
+            validation_result["errors"],
+        )
+        repair_prompt = (
+            common_prompt
+            + "Your previous modifications failed deterministic patch validation against the actual source files. "
+            + "Return only a JSON object with a corrected `modifications` array. "
+            + "Fix every validation error below using the exact original source files provided. "
+            + "Preserve exact single or double quotes, whitespace, and unrelated existing code. "
+            + task_prompt
+            + f"Validation errors: {json.dumps(validation_result['errors'], ensure_ascii=False)}. "
+            + f"Previous modifications: {json.dumps([m.model_dump() for m in current_modifications], ensure_ascii=False)}. "
+            + f"Actual source files: {json.dumps(loaded_sources, ensure_ascii=False)}"
+        )
+        repair_text = await _request_chat_completions(
+            request.provider,
+            base_url,
+            model,
+            repair_prompt,
+            output_token_budget,
+            api_key,
+            _modification_repair_response_schema(allowed_repository_ids),
+            timeout_seconds=timeout,
+        )
+        try:
+            repair_output = ModificationRepairOutput.model_validate(_extract_json(repair_text))
+        except ValidationError as error:
+            validation_result["errors"].append({
+                "code": "repair_schema_invalid",
+                "message": f"Repair attempt {repair_attempts} returned invalid schema: {error}",
+            })
+            continue
+        current_modifications = repair_output.modifications
+        validation_result = validate_and_apply_modifications(repo_dicts, current_modifications)
+
+    if not validation_result["valid"]:
+        first_err = validation_result["errors"][0]["message"] if validation_result["errors"] else "Patch validation failed."
+        return {
+            "operation_id": request.operation_id,
+            "status": "failed",
+            "provider": request.provider,
+            "model": model,
+            "prompt_version": "reference-factory-v9",
+            "target_files": valid_target_files,
+            "implementation_plan": [item.model_dump() for item in output.implementation_plan],
+            "modifications": [item.model_dump() for item in current_modifications],
+            "tests": [item.model_dump() for item in output.tests],
+            "context_manifest": manifest,
+            "error_message": first_err,
+            "validation": {
+                "patch_validation": "failed",
+                "patch_preflight": "failed",
+                "patch_errors": validation_result["errors"],
+                "patch_repair_attempts": repair_attempts,
+                "excluded_sources": excluded_sources,
+                "build": "not_run",
+                "tests": "not_run",
+                "execution_mode": "not_run",
+            },
+        }
+
+    mod_dicts = validation_result["modifications"]
+    solve_script = compile_solve_script(mod_dicts, repo_dicts)
+
     return {
         "operation_id": request.operation_id,
         "status": "pending_review",
         "provider": request.provider,
         "model": model,
-        "prompt_version": "reference-factory-v8",
+        "prompt_version": "reference-factory-v9",
+        "target_files": valid_target_files,
         "implementation_plan": [item.model_dump() for item in output.implementation_plan],
-        "patches": [item.model_dump() for item in output.patches],
+        "modifications": mod_dicts,
+        "file_changes": validation_result["file_changes"],
+        "patches": validation_result["patches"],
+        "solve_script": solve_script,
         "tests": [item.model_dump() for item in output.tests],
         "context_manifest": manifest,
         "validation": {
+            "patch_validation": "passed",
             "patch_format": "passed",
             "test_files_present": "passed",
+            "patch_repair_attempts": repair_attempts,
+            "excluded_sources": excluded_sources,
             "build": "not_run",
             "tests": "not_run",
             "execution_mode": "not_run",

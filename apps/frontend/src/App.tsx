@@ -2,22 +2,33 @@ import { useEffect, useMemo, useState } from 'react';
 import { Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Boxes,
+  CheckCircle2,
   ClipboardList,
   ChevronRight,
   CircleGauge,
   Edit2,
+  FileCode2,
   FolderKanban,
   GitBranch,
   History,
+  Play,
   Plus,
   Power,
   RefreshCw,
   Settings,
   Sparkles,
   Trash2,
-  X,
   Trophy,
+  X,
 } from 'lucide-react';
+import { LeaderboardPage } from './components/LeaderboardPage';
+import { HARBOR_INSTALLED_AGENTS } from './components/harborAgents';
+import {
+  type ReferenceArtifactsData,
+  type ReferenceFileChange,
+  type ReferenceModification,
+  ReferenceSolutionViewer,
+} from './components/ReferenceSolutionViewer';
 
 const nav = [
   { to: '/', label: 'Overview', icon: CircleGauge },
@@ -25,6 +36,7 @@ const nav = [
   { to: '/tasks/new', label: 'Task generator', icon: Sparkles },
   { to: '/tasks', label: 'Task library', icon: ClipboardList },
   { to: '/benchmarks', label: 'Benchmarks', icon: Trophy },
+  { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
   { to: '/settings', label: 'Settings', icon: Settings },
   { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
 ];
@@ -33,11 +45,20 @@ const apiUrl = 'http://127.0.0.1:4000/api/v1';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
+  const text = await response.text();
   if (!response.ok) {
-    const body = await response.json().catch(() => null);
+    let body: { message?: string } | null = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = null;
+    }
     throw new Error(body?.message ?? `Request failed (${response.status}).`);
   }
-  return response.json();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 type ProjectOption = { id: string; name: string };
@@ -62,6 +83,9 @@ type AnalysisRecord = {
   warnings?: string[];
   summary?: Record<string, any> | null;
   report?: Record<string, any> | null;
+  contextMarkdown?: string | null;
+  contextStatus?: 'pending' | 'queued' | 'running' | 'completed' | 'failed' | null;
+  contextError?: string | null;
 };
 
 type FileTreeNode = {
@@ -281,6 +305,7 @@ function Shell() {
           <Route path="/tasks/:taskId" element={<TaskLibraryPage />} />
           <Route path="/tasks" element={<TaskLibraryPage />} />
           <Route path="/benchmarks" element={<BenchmarksPage />} />
+          <Route path="/leaderboard" element={<LeaderboardPage apiUrl={apiUrl} />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/analysis/:analysisId" element={<AnalysisPage />} />
@@ -453,12 +478,17 @@ function AnalysisPage() {
   const [analysis, setAnalysis] = useState<AnalysisRecord | null>(null);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
-  const [analysisView, setAnalysisView] = useState<'overview' | 'existing_features' | 'features' | 'structure' | 'modules'>('overview');
+  const [analysisView, setAnalysisView] = useState<
+    'overview' | 'existing_features' | 'features' | 'structure' | 'modules' | 'context'
+  >('overview');
+  const [generatingContext, setGeneratingContext] = useState(false);
+  const [contextCopied, setContextCopied] = useState(false);
+  const [rawView, setRawView] = useState(false);
   const [featureQuery, setFeatureQuery] = useState('');
   const [featureLayer, setFeatureLayer] = useState('all');
   const [existingFeatureQuery, setExistingFeatureQuery] = useState('');
   const [existingFeatureCategory, setExistingFeatureCategory] = useState('all');
-  const [featureProvider, setFeatureProvider] = useState<'openrouter' | 'ollama'>('openrouter');
+  const [featureProvider, setFeatureProvider] = useState<'auto' | 'openrouter' | 'ollama'>('openrouter');
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -541,7 +571,12 @@ function AnalysisPage() {
         if (!active) return;
         setAnalysis(result);
         setError('');
-        if (result.status === 'queued' || result.status === 'running') {
+        if (
+          result.status === 'queued' ||
+          result.status === 'running' ||
+          result.contextStatus === 'queued' ||
+          result.contextStatus === 'running'
+        ) {
           timer = window.setTimeout(load, 1500);
         }
       } catch (reason) {
@@ -556,6 +591,43 @@ function AnalysisPage() {
   }, [analysisId]);
 
   const selectedAssociation = associations.find(item => item.repositoryId === repositoryId);
+
+  const triggerContextGeneration = async () => {
+    if (!analysis?.id) return;
+    setGeneratingContext(true);
+    setError('');
+    try {
+      const result = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}/context`, {
+        method: 'POST',
+      });
+      setAnalysis(current => current ? { ...current, ...result, contextStatus: 'running' } : result);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not trigger context generation.');
+    } finally {
+      setGeneratingContext(false);
+    }
+  };
+
+  const copyContextMarkdown = () => {
+    if (!analysis?.contextMarkdown) return;
+    navigator.clipboard.writeText(analysis.contextMarkdown);
+    setContextCopied(true);
+    setTimeout(() => setContextCopied(false), 2000);
+  };
+
+  const downloadContextMarkdown = () => {
+    if (!analysis?.contextMarkdown) return;
+    const blob = new Blob([analysis.contextMarkdown], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const repoName = (selectedAssociation?.repository.fullName || 'repository').replace(/[\/\\]/g, '-');
+    link.download = `${repoName}-CONTEXT.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
   const startAnalysis = async () => {
     if (!selectedAssociation?.selectedCommitSha) return;
     setStarting(true);
@@ -712,7 +784,7 @@ function AnalysisPage() {
       const updated = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}/features`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ provider: featureProvider }),
+        body: JSON.stringify(featureProvider === 'auto' ? {} : { provider: featureProvider }),
       });
       setAnalysis(updated);
     } catch (reason) {
@@ -784,6 +856,7 @@ function AnalysisPage() {
                   ['features', 'Feature map', featureAreas.length],
                   ['structure', 'File structure'],
                   ['modules', 'Module map', featureAreas.length],
+                  ['context', 'Context file'],
                 ] as const).map(([id, label, count]) => <button
                   type="button"
                   key={id}
@@ -792,7 +865,7 @@ function AnalysisPage() {
                   aria-controls={`analysis-panel-${id}`}
                   aria-selected={analysisView === id}
                   className={`analysis-tab ${analysisView === id ? 'active' : ''}`}
-                  onClick={() => setAnalysisView(id)}
+                  onClick={() => setAnalysisView(id as any)}
                 >{label}{typeof count === 'number' && <span>{count}</span>}</button>)}
               </div>
 
@@ -875,9 +948,10 @@ function AnalysisPage() {
                       <option value="all">All categories</option>
                       {existingFeatureCategories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
                     </select>
-                    <select aria-label="Select LLM provider for feature extraction" value={featureProvider} onChange={event => setFeatureProvider(event.target.value as 'openrouter' | 'ollama')}>
-                      <option value="openrouter">OpenRouter</option>
-                      <option value="ollama">Ollama</option>
+                    <select aria-label="Select LLM provider for feature extraction" value={featureProvider} onChange={event => setFeatureProvider(event.target.value as 'auto' | 'openrouter' | 'ollama')}>
+                      <option value="auto">Automatic (OpenRouter by default)</option>
+                      <option value="openrouter">OpenRouter (API key required)</option>
+                      <option value="ollama">Ollama (local)</option>
                     </select>
                     <button type="button" className="secondary-button" onClick={extractAiFeatures} disabled={extractingFeatures}>
                       {extractingFeatures ? 'Extracting…' : aiExistingFeatures.length > 0 ? 'Refresh AI descriptions' : 'Generate AI descriptions'}
@@ -1070,6 +1144,100 @@ function AnalysisPage() {
                     </> : <p>Select a module node to inspect its evidence.</p>}
                   </aside>
                 </div>
+              </section>}
+
+              {analysisView === 'context' && <section id="analysis-panel-context" role="tabpanel" aria-labelledby="analysis-tab-context" className="analysis-context-view">
+                <div className="analysis-view-intro context-view-intro">
+                  <div>
+                    <span className="eyebrow">Repository Blueprint & Knowledge</span>
+                    <h2>Context file (<code>CONTEXT.md</code>)</h2>
+                    <p>Comprehensive architecture, feature inventory, data models, and API interfaces synthesized with NVIDIA Nemotron 3.5 Super VL.</p>
+                  </div>
+                  <div className="context-view-actions">
+                    {analysis.contextStatus === 'completed' && analysis.contextMarkdown && <>
+                      <button type="button" className="secondary-button" onClick={() => setRawView(!rawView)}>
+                        {rawView ? 'Rendered View' : 'Raw Markdown'}
+                      </button>
+                      <button type="button" className="secondary-button" onClick={copyContextMarkdown}>
+                        {contextCopied ? 'Copied!' : 'Copy Markdown'}
+                      </button>
+                      <button type="button" className="secondary-button" onClick={downloadContextMarkdown}>
+                        Download .md
+                      </button>
+                      <button type="button" className="secondary-button" disabled={generatingContext} onClick={triggerContextGeneration}>
+                        Regenerate
+                      </button>
+                    </>}
+                    {(!analysis.contextMarkdown && analysis.contextStatus !== 'running' && analysis.contextStatus !== 'queued') && (
+                      <button type="button" className="primary-button" disabled={generatingContext} onClick={triggerContextGeneration}>
+                        {generatingContext ? 'Requesting...' : 'Generate Context File'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {(analysis.contextStatus === 'running' || analysis.contextStatus === 'queued') && (
+                  <div className="context-status-bar in-progress">
+                    <div className="context-status-bar-info">
+                      <div className="context-spinner" />
+                      <div>
+                        <strong>Synthesizing repository context...</strong>
+                        <p style={{ margin: '3px 0 0', fontSize: '11px', color: '#475467' }}>
+                          Analyzing grounded AST symbols, manifest dependencies, endpoints, and architecture using <code>nvidia/nemotron-3.5-super-vl:free</code>. This view will update automatically.
+                        </p>
+                      </div>
+                    </div>
+                    <span className="status amber" style={{ textTransform: 'uppercase', fontSize: '10px' }}>In Progress</span>
+                  </div>
+                )}
+
+                {analysis.contextStatus === 'failed' && (
+                  <div className="context-status-bar failed">
+                    <div>
+                      <strong>Context generation failed</strong>
+                      <p style={{ margin: '3px 0 0', fontSize: '11px' }}>{analysis.contextError || 'An error occurred while generating repository context.'}</p>
+                    </div>
+                    <button type="button" className="primary-button" onClick={triggerContextGeneration} disabled={generatingContext}>
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {analysis.contextMarkdown ? (
+                  <div className="context-markdown-container">
+                    <div className="context-markdown-toolbar">
+                      <span><strong>CONTEXT.md</strong> &bull; Generated with NVIDIA Nemotron 3.5 Super VL</span>
+                      <span>{analysis.contextMarkdown.length} characters &bull; ~{Math.round(analysis.contextMarkdown.length / 4)} tokens</span>
+                    </div>
+                    {rawView ? (
+                      <textarea
+                        className="context-markdown-raw"
+                        readOnly
+                        value={analysis.contextMarkdown}
+                      />
+                    ) : (
+                      <div className="context-markdown-body">
+                        <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: 0, fontFamily: 'inherit', background: 'transparent', color: 'inherit', padding: 0 }}>
+                          {analysis.contextMarkdown}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  analysis.contextStatus !== 'running' && analysis.contextStatus !== 'queued' && (
+                    <div className="empty-state compact" style={{ padding: '40px 20px', textAlign: 'center' }}>
+                      <p style={{ fontSize: '14px', fontWeight: 600, color: '#344054', marginBottom: '8px' }}>
+                        No context file generated yet for this snapshot.
+                      </p>
+                      <p style={{ fontSize: '12px', color: '#667085', maxWidth: '480px', margin: '0 auto 16px' }}>
+                        Generate a comprehensive, single-file Markdown blueprint containing executive summary, system design, feature matrix, data schemas, and runtime instructions.
+                      </p>
+                      <button type="button" className="primary-button" onClick={triggerContextGeneration} disabled={generatingContext}>
+                        Generate Context File (.md)
+                      </button>
+                    </div>
+                  )
+                )}
               </section>}
             </>}
       </section>}
@@ -1303,21 +1471,53 @@ function SettingsPage() {
   const readyCount = agents.filter(a => a.status === 'ready').length;
   const offlineCount = agents.filter(a => a.status !== 'ready').length;
 
+  const handleRunHarbor = async (targetAgent?: Agent) => {
+    setError('');
+    setNotice('');
+    try {
+      const started = await request<Array<{ agentName: string }>>(`${apiUrl}/harbor/run`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agentId: targetAgent ? targetAgent.id : 'all',
+          packageId: 'all',
+        }),
+      });
+      setNotice(
+        targetAgent
+          ? `Started Harbor evaluation for "${targetAgent.name}". View live status on the Leaderboard.`
+          : `Started Harbor evaluation across ${started.length} ready agent(s). View live status on the Leaderboard.`,
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to start Harbor evaluation.');
+    }
+  };
+
   return (
     <div className="page">
       <PageHeader
         eyebrow="Configuration & Runtime"
         title="Settings & Agent Management"
         action={
-          <button
-            className="primary-button"
-            onClick={() => {
-              setEditingAgent(null);
-              setModalOpen(true);
-            }}
-          >
-            <Plus size={17} /> Register agent
-          </button>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button
+              className="secondary-button"
+              onClick={() => handleRunHarbor()}
+              disabled={readyCount === 0}
+              title="Run Harbor benchmark across all ready agents"
+            >
+              <Play size={15} /> Run Harbor (All Agents)
+            </button>
+            <button
+              className="primary-button"
+              onClick={() => {
+                setEditingAgent(null);
+                setModalOpen(true);
+              }}
+            >
+              <Plus size={17} /> Register agent
+            </button>
+          </div>
         }
       />
 
@@ -1523,7 +1723,7 @@ function AgentModal({
   const [harborAgent, setHarborAgent] = useState(agent?.settings?.harborAgent ?? 'gemini-cli');
   const [status, setStatus] = useState(agent?.status ?? 'ready');
   const [description, setDescription] = useState(agent?.description ?? '');
-  const [executionMode, setExecutionMode] = useState(agent?.settings?.executionMode ?? 'docker-sandbox');
+  const [executionMode, setExecutionMode] = useState(agent?.settings?.executionMode ?? 'harbor-bridge');
   const [timeoutMinutes, setTimeoutMinutes] = useState(agent?.settings?.timeoutMinutes ?? 25);
   const [allowNetwork, setAllowNetwork] = useState(agent?.settings?.allowNetwork ?? false);
   const [commandJson, setCommandJson] = useState(
@@ -1534,6 +1734,18 @@ function AgentModal({
   const [credentialReference, setCredentialReference] = useState(agent?.credentialReference ?? '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const handleHarborAgentSelect = (nextSlug: string) => {
+    setHarborAgent(nextSlug);
+    const spec = HARBOR_INSTALLED_AGENTS.find(item => item.harborName === nextSlug);
+    if (!spec) return;
+    setName(spec.label);
+    setProvider(spec.defaultProvider);
+    setModelName(spec.defaultModel);
+    setAdapterType('harbor');
+    setExecutionMode('harbor-bridge');
+    setCredentialReference(spec.defaultApiKeyEnv);
+  };
 
   const handleSubmit = async () => {
     if (!name.trim()) {
@@ -1570,6 +1782,7 @@ function AgentModal({
       credentialReference: credentialReference.trim() || null,
       settings: {
         ...(agent?.settings || {}),
+        harborAgent: harborAgent.trim() || undefined,
         executionMode,
         timeoutMinutes: Number(timeoutMinutes) || 25,
         allowNetwork,
@@ -1619,6 +1832,21 @@ function AgentModal({
             <X size={18} />
           </button>
         </div>
+
+        <label>
+          Harbor Official Agent (<code>--agent</code>)
+          <select
+            value={harborAgent}
+            onChange={e => handleHarborAgentSelect(e.target.value)}
+          >
+            {HARBOR_INSTALLED_AGENTS.map(item => (
+              <option key={item.harborName} value={item.harborName}>
+                {item.label} ({item.harborName})
+              </option>
+            ))}
+            <option value="custom">Custom / Unlisted</option>
+          </select>
+        </label>
 
         <label>
           Agent Name *
@@ -1880,6 +2108,10 @@ type ReferenceSolution = {
     steps: string[];
   }> | null;
   patches: Array<{ repository_id: string; patch_diff: string }> | null;
+  targetFiles?: string[] | null;
+  modifications?: ReferenceModification[] | null;
+  fileChanges?: ReferenceFileChange[] | null;
+  solveScript?: string | null;
   tests: Array<{
     repository_id: string;
     file_path: string;
@@ -2217,6 +2449,7 @@ function TaskLibraryPage() {
   const [versions, setVersions] = useState<Array<{ id: string; version: number; content: Record<string, any>; createdAt: string }>>([]);
   const [referenceSolutions, setReferenceSolutions] = useState<ReferenceSolution[]>([]);
   const [selectedReferenceId, setSelectedReferenceId] = useState('');
+  const [selectedArtifacts, setSelectedArtifacts] = useState<ReferenceArtifactsData | null>(null);
   const [referenceFeedback, setReferenceFeedback] = useState('');
   const [reviewNote, setReviewNote] = useState('');
   const [referenceBusy, setReferenceBusy] = useState(false);
@@ -2228,6 +2461,28 @@ function TaskLibraryPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
+  const [libraryTab, setLibraryTab] = useState<'drafts' | 'packages'>('drafts');
+  const [packages, setPackages] = useState<Array<{
+    packageId: string;
+    taskId: string;
+    taskVersion: number;
+    title: string;
+    category: string;
+    difficulty: string;
+    status: string;
+    fileCount: number;
+    createdAt: string;
+  }>>([]);
+  const [selectedPackageId, setSelectedPackageId] = useState('');
+  const [selectedPackageDetail, setSelectedPackageDetail] = useState<{
+    packageId: string;
+    title: string;
+    category: string;
+    difficulty: string;
+    files: Array<{ path: string; size: number; content: string }>;
+  } | null>(null);
+  const [selectedPackageFile, setSelectedPackageFile] = useState('');
+  const [finalizing, setFinalizing] = useState(false);
 
   useEffect(() => {
     request<ProjectOption[]>(`${apiUrl}/projects`).then(setProjects)
@@ -2238,6 +2493,36 @@ function TaskLibraryPage() {
     request<SavedTask[]>(url).then(setTasks)
       .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load tasks.'));
   }, [projectId]);
+  const loadPackages = () => {
+    request<typeof packages>(`${apiUrl}/harbor-packages`)
+      .then(items => {
+        setPackages(items);
+        if (items.length && !selectedPackageId) {
+          setSelectedPackageId(items[0].packageId);
+        }
+      })
+      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load Harbor packages.'));
+  };
+  useEffect(() => {
+    loadPackages();
+  }, []);
+  useEffect(() => {
+    if (libraryTab === 'packages') {
+      loadPackages();
+    }
+  }, [libraryTab]);
+  useEffect(() => {
+    if (libraryTab !== 'packages' || !selectedPackageId) {
+      setSelectedPackageDetail(null);
+      return;
+    }
+    request<NonNullable<typeof selectedPackageDetail>>(`${apiUrl}/harbor-packages/${selectedPackageId}`)
+      .then(detail => {
+        setSelectedPackageDetail(detail);
+        setSelectedPackageFile(detail.files[0]?.path ?? '');
+      })
+      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load package files.'));
+  }, [libraryTab, selectedPackageId]);
   useEffect(() => {
     if (!taskId) {
       setTask(null);
@@ -2288,6 +2573,33 @@ function TaskLibraryPage() {
     run => run.status === 'queued' || run.status === 'running',
   );
   const latestValidationRun = selectedReference?.validation.execution_runs?.[0];
+
+  useEffect(() => {
+    if (!selectedReference || selectedReference.status === 'queued' || selectedReference.status === 'running') {
+      setSelectedArtifacts(null);
+      return;
+    }
+    let active = true;
+    request<ReferenceArtifactsData>(`${apiUrl}/references/${selectedReference.id}/artifacts`)
+      .then((data) => {
+        if (active) setSelectedArtifacts(data);
+      })
+      .catch(() => {
+        if (active) {
+          setSelectedArtifacts({
+            id: selectedReference.id,
+            status: selectedReference.status,
+            errorMessage: selectedReference.errorMessage,
+            targetFiles: selectedReference.targetFiles,
+            modifications: selectedReference.modifications,
+            fileChanges: selectedReference.fileChanges,
+            solveScript: selectedReference.solveScript,
+            validation: selectedReference.validation,
+          });
+        }
+      });
+    return () => { active = false; };
+  }, [selectedReference?.id, selectedReference?.status]);
 
   const saveChanges = async () => {
     if (!task) return;
@@ -2393,18 +2705,147 @@ function TaskLibraryPage() {
     }
   };
 
+  const finalizeTaskPackage = async () => {
+    if (!task || !selectedReference || selectedReference.status !== 'approved') return;
+    setFinalizing(true);
+    setError('');
+    setNotice('');
+    try {
+      const pkg = await request<{ packageId: string }>(`${apiUrl}/tasks/${task.id}/finalize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ referenceId: selectedReference.id }),
+      });
+      setTasks(current => current.map(item => (item.id === task.id ? { ...item, status: 'finalized' } : item)));
+      setTask(current => (current ? { ...current, status: 'finalized' } : current));
+      setSelectedPackageId(pkg.packageId);
+      setLibraryTab('packages');
+      loadPackages();
+      setNotice(`Harbor package "${pkg.packageId}" created and stored in the Harbor volume.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not finalize Harbor package.');
+    } finally {
+      setFinalizing(false);
+    }
+  };
+
+  const draftTasks = tasks.filter(item => item.status !== 'finalized');
+
   return <div className="page task-library-page">
-    <PageHeader eyebrow="Task workbench" title={task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
+    <PageHeader eyebrow="Task workbench" title={libraryTab === 'packages' ? 'Harbor packages' : task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
-    <div className="project-picker"><label htmlFor="task-library-project">Project</label><select id="task-library-project" value={projectId} onChange={event => { setProjectId(event.target.value); if (taskId) navigate('/tasks'); }}><option value="">All projects</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div>
+    <div className="filter-bar" style={{ marginBottom: 12 }}>
+      <div className="filter-pills" role="tablist" aria-label="Task library view">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={libraryTab === 'drafts'}
+          className={`pill-button ${libraryTab === 'drafts' ? 'active' : ''}`}
+          onClick={() => setLibraryTab('drafts')}
+        >
+          Drafts ({draftTasks.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={libraryTab === 'packages'}
+          className={`pill-button ${libraryTab === 'packages' ? 'active' : ''}`}
+          onClick={() => setLibraryTab('packages')}
+        >
+          <Boxes size={14} style={{ verticalAlign: 'text-bottom', marginRight: 5 }} />
+          Packages ({packages.length})
+        </button>
+      </div>
+      {libraryTab === 'drafts' && (
+        <div className="project-picker" style={{ margin: 0 }}><label htmlFor="task-library-project">Project</label><select id="task-library-project" value={projectId} onChange={event => { setProjectId(event.target.value); if (taskId) navigate('/tasks'); }}><option value="">All projects</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div>
+      )}
+    </div>
+
+    {libraryTab === 'packages' ? (
+      <div className="task-library-layout">
+        <section className="panel task-list-panel">
+          <div className="panel-head"><div><span className="eyebrow">Finalized Harbor Packages</span><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
+          {packages.length ? packages.map(pkg => (
+            <button
+              type="button"
+              key={pkg.packageId}
+              className={`task-library-row ${selectedPackageId === pkg.packageId ? 'selected' : ''}`}
+              onClick={() => setSelectedPackageId(pkg.packageId)}
+            >
+              <span>
+                <b>{pkg.title}</b>
+                <small>{pkg.packageId} · {(pkg.category ?? 'feature').replaceAll('_', ' ')}</small>
+                <small>{pkg.fileCount} Harbor files</small>
+              </span>
+              <span className="task-row-meta">
+                <span className="status green">finalized</span>
+                <small>v{pkg.taskVersion}</small>
+              </span>
+            </button>
+          )) : (
+            <div className="empty-state compact">
+              No finalized Harbor packages yet. Approve a reference solution in Drafts and click Finalize task.
+            </div>
+          )}
+        </section>
+        <section className="panel task-detail-panel">
+          {!selectedPackageDetail ? (
+            <div className="empty-state"><Boxes size={22} /><h2>Select a package</h2><p>Click a finalized Harbor package on the left to inspect its files.</p></div>
+          ) : (
+            <>
+              <div className="panel-head">
+                <div>
+                  <span className="eyebrow">Harbor Package · {selectedPackageDetail.packageId}</span>
+                  <h2>{selectedPackageDetail.title}</h2>
+                </div>
+                <span className="status green">finalized</span>
+              </div>
+              <div className="package-files-browser">
+                <div className="diff-file-tabs" role="tablist" aria-label="Package files">
+                  {selectedPackageDetail.files.map(file => (
+                    <button
+                      type="button"
+                      role="tab"
+                      key={file.path}
+                      aria-selected={selectedPackageFile === file.path}
+                      className={`diff-file-tab ${selectedPackageFile === file.path ? 'selected' : ''}`}
+                      onClick={() => setSelectedPackageFile(file.path)}
+                    >
+                      <FileCode2 size={13} />
+                      <code>{file.path}</code>
+                    </button>
+                  ))}
+                </div>
+                {(() => {
+                  const activeFile = selectedPackageDetail.files.find(f => f.path === selectedPackageFile) ?? selectedPackageDetail.files[0];
+                  if (!activeFile) return <div className="empty-state compact">No files in package.</div>;
+                  const lines = activeFile.content.replace(/\r\n/g, '\n').split('\n');
+                  return (
+                    <div className="solve-script-viewer" style={{ maxHeight: 540 }}>
+                      {lines.map((line, idx) => (
+                        <div className="solve-script-line" key={idx}>
+                          <span className="solve-line-number">{idx + 1}</span>
+                          <code>{line || ' '}</code>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    ) : (
+    <>
     <div className="task-library-layout">
       <section className="panel task-list-panel">
-        <div className="panel-head"><div><span className="eyebrow">Saved task specifications</span><h2>{tasks.length} task{tasks.length === 1 ? '' : 's'}</h2></div></div>
-        {tasks.length ? tasks.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
-          <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {item.category.replaceAll('_', ' ')}</small><small>{item.baselineManifest.map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
+        <div className="panel-head"><div><span className="eyebrow">Saved task drafts</span><h2>{draftTasks.length} draft{draftTasks.length === 1 ? '' : 's'}</h2></div></div>
+        {draftTasks.length ? draftTasks.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
+          <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {(item.category ?? 'feature').replaceAll('_', ' ')}</small><small>{(item.baselineManifest ?? []).map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
           <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
-        </button>) : <div className="empty-state compact">No saved tasks yet. Generate and review a task draft to populate the library.</div>}
+        </button>) : <div className="empty-state compact">No draft tasks. Generate a new task or inspect finalized items in the Packages tab.</div>}
       </section>
       <section className="panel task-detail-panel">
         {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications, source evidence, pinned baselines, and version history appear here.</p></div> : <>
@@ -2449,7 +2890,7 @@ function TaskLibraryPage() {
       {!selectedReference && <div className="empty-state compact">No reference generated yet. Generate one to create a file-by-file plan, patch, and public test files.</div>}
       {selectedReference && <>
         <div className="reference-status-row">
-          <span className={`status ${selectedReference.status === 'approved' ? 'green' : selectedReference.status === 'failed' || selectedReference.status === 'rejected' ? 'amber' : 'gray'}`}>{selectedReference.status.replaceAll('_', ' ')}</span>
+          <span className={`status ${selectedReference.status === 'approved' ? 'green' : selectedReference.status === 'failed' || selectedReference.status === 'rejected' ? 'amber' : 'gray'}`}>{(selectedReference.status ?? 'unknown').replaceAll('_', ' ')}</span>
           <span>Task v{selectedReference.taskVersion} · {selectedReference.provider}{selectedReference.model ? ` · ${selectedReference.model}` : ''} · {new Date(selectedReference.createdAt).toLocaleString()}</span>
         </div>
         {selectedReference.errorMessage && <div className="inline-notice error" role="alert">{selectedReference.errorMessage}</div>}
@@ -2464,7 +2905,20 @@ function TaskLibraryPage() {
         </p>
         {selectedReference.status === 'queued' || selectedReference.status === 'running'
           ? <p className="form-hint reference-disclaimer">Reference generation is running in the background. This panel refreshes automatically.</p>
-          : selectedReference.status !== 'failed' && <>
+          : <>
+            <ReferenceSolutionViewer
+              artifacts={selectedArtifacts ?? {
+                id: selectedReference.id,
+                status: selectedReference.status,
+                errorMessage: selectedReference.errorMessage,
+                targetFiles: selectedReference.targetFiles,
+                modifications: selectedReference.modifications,
+                fileChanges: selectedReference.fileChanges,
+                solveScript: selectedReference.solveScript,
+                validation: selectedReference.validation,
+              }}
+            />
+            {selectedReference.status !== 'failed' && <>
             <details className="reference-artifact" open>
               <summary>Implementation plan ({selectedReference.implementationPlan?.length ?? 0} files)</summary>
               {selectedReference.implementationPlan?.map((item, index) => <article className="reference-plan-item" key={`${item.repository_id}-${item.file_path}-${index}`}>
@@ -2562,12 +3016,26 @@ function TaskLibraryPage() {
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review'} onClick={() => reviewReference('request_changes')}>Request changes</button>
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review'} onClick={() => reviewReference('reject')}>Reject</button>
                 <button className="primary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review' || !workspaceApplied || selectedReference.validation.execution_mode !== 'automatic_container' || selectedReference.validation.build !== 'passed' || selectedReference.validation.tests !== 'passed'} onClick={() => reviewReference('approve')}>Approve reference</button>
+                {selectedReference.status === 'approved' && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={finalizing}
+                    onClick={finalizeTaskPackage}
+                  >
+                    <CheckCircle2 size={15} />
+                    {finalizing ? 'Finalizing…' : 'Finalize task'}
+                  </button>
+                )}
               </div>
               {selectedReference.reviewNote && <p className="form-hint">Latest review note: {selectedReference.reviewNote}</p>}
             </section>
           </>}
+          </>}
       </>}
     </section>}
+    </>
+    )}
   </div>;
 }
 
