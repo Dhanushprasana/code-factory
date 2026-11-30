@@ -33,7 +33,7 @@ class GapAnalysisOutput(BaseModel):
 
 class GapAnalysisRequest(BaseModel):
     repository_name: str
-    provider: Literal["openrouter", "ollama"] = "openrouter"
+    provider: Literal["openrouter", "ollama", "antigravity"] = "openrouter"
     task_category: str = "feature"
     scope_filter: Literal["core_library", "all"] = "core_library"
     user_idea: str | None = Field(default=None, max_length=1000)

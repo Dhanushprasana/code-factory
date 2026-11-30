@@ -77,7 +77,7 @@ interface TaskSuggestionResponse {
   context_manifest: Record<string, unknown>;
 }
 
-type TaskProvider = 'openrouter' | 'ollama';
+type TaskProvider = 'openrouter' | 'ollama' | 'antigravity';
 
 @Injectable()
 export class TasksService {
@@ -221,8 +221,14 @@ export class TasksService {
         .replace(/\/+$/, '');
       const headers: Record<string, string> = { 'content-type': 'application/json' };
       const openRouterApiKey = this.config.get<string>('OPENROUTER_API_KEY')?.trim();
+      const antigravityApiKey = (
+        this.config.get<string>('ANTIGRAVITY_API_KEY')
+        || this.config.get<string>('GEMINI_API_KEY')
+      )?.trim();
       if (validated.provider === 'openrouter' && openRouterApiKey) {
         headers.authorization = `Bearer ${openRouterApiKey}`;
+      } else if (validated.provider === 'antigravity' && antigravityApiKey) {
+        headers.authorization = `Bearer ${antigravityApiKey}`;
       }
       const aiRequestTimeout = AbortSignal.timeout(420_000);
       let response: Response;
@@ -454,8 +460,8 @@ export class TasksService {
 
   private validateSuggestionInput(input: SuggestTasksInput) {
     const provider = input.provider;
-    if (provider !== 'openrouter' && provider !== 'ollama') {
-      throw new BadRequestException('Choose OpenRouter or Ollama as the task-generation provider.');
+    if (provider !== 'openrouter' && provider !== 'ollama' && provider !== 'antigravity') {
+      throw new BadRequestException('Choose OpenRouter, Antigravity, or Ollama as the task-generation provider.');
     }
     if (!Array.isArray(input.analysisIds) || input.analysisIds.length < 1 || input.analysisIds.length > 10) {
       throw new BadRequestException('Select between 1 and 10 completed repository analyses.');

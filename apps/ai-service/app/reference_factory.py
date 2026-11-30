@@ -22,12 +22,13 @@ from app.patch_engine import (
 from app.solve_compiler import compile_solve_script
 from app.task_factory import (
     RepositoryContextInput,
+    TaskProvider,
     _env_setting,
     _extract_json,
     _request_chat_completions,
+    resolve_provider_settings,
 )
 
-TaskProvider = Literal["openrouter", "ollama"]
 PATCH_REPAIR_SOURCE_FILE_LIMIT = 12000
 PATCH_REPAIR_SOURCE_TOTAL_LIMIT = 30000
 DEFAULT_MAX_REPAIR_ATTEMPTS = 2
@@ -614,22 +615,7 @@ def _validate_reference_output(
 
 
 async def generate_reference_solution(request: ReferenceGenerationRequest) -> dict[str, Any]:
-    if request.provider == "openrouter":
-        api_key = _env_setting("OPENROUTER_API_KEY", "")
-        if not api_key:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "OpenRouter requires OPENROUTER_API_KEY. Set it in apps/backend/.env "
-                    "and start Docker Compose with --env-file apps/backend/.env."
-                ),
-            )
-        base_url = _env_setting("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-        model = _env_setting("OPENROUTER_MODEL", "openai/gpt-4o-mini")
-    else:
-        api_key = None
-        base_url = _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1")
-        model = _env_setting("OLLAMA_MODEL", "qwen2.5:7b")
+    api_key, model, base_url = resolve_provider_settings(request.provider)
 
     token_budget = int(_env_setting("TASK_CONTEXT_TOKEN_BUDGET", "10000"))
     output_token_budget = int(_env_setting("REFERENCE_OUTPUT_TOKEN_BUDGET", "16000"))
@@ -764,6 +750,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
     prompt = (
         common_prompt
         + "Return only a JSON object with `implementation_plan`, `modifications`, and `tests`. "
+        + "The `modifications` array MUST contain at least 1 entry implementing the requested feature; never return an empty `modifications` array. "
         + "You are provided the COMPLETE, EXACT contents of the target source files below. "
         + "STRICT FORMATTING RULES: "
         + "(1) Preserve each file's EXACT quote style (`'` vs `\"`)—NEVER convert double quotes to single quotes or vice versa. "
@@ -798,17 +785,49 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
     try:
         output = StructuredReferenceSolutionOutput.model_validate(_extract_json(response_text))
     except ValidationError as error:
-        invalid_fields = ", ".join(
-            f"{'.'.join(str(part) for part in issue['loc']) or '<root>'} ({issue['type']})"
-            for issue in error.errors()[:5]
-        )
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                "The AI provider returned a reference solution that did not match the required schema. "
-                f"Invalid fields: {invalid_fields}."
-            ),
-        ) from error
+        if any(issue.get("loc") == ("modifications",) for issue in error.errors()):
+            retry_prompt = (
+                prompt
+                + "\n\nCORRECTION: Your previous response had an empty or missing `modifications` array. "
+                + "You MUST include at least one valid entry in `modifications` (`create`, `modify`/`replace`, or `insert`) "
+                + "that implements the requested feature in the target source files."
+            )
+            retry_text = await _request_chat_completions(
+                request.provider,
+                base_url,
+                model,
+                retry_prompt,
+                output_token_budget,
+                api_key,
+                response_schema,
+                timeout_seconds=timeout,
+            )
+            try:
+                output = StructuredReferenceSolutionOutput.model_validate(_extract_json(retry_text))
+            except ValidationError as retry_error:
+                invalid_fields = ", ".join(
+                    f"{'.'.join(str(part) for part in issue['loc']) or '<root>'} ({issue['type']})"
+                    for issue in retry_error.errors()[:5]
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        "The AI provider returned a reference solution that did not match the required schema. "
+                        f"Invalid fields: {invalid_fields}."
+                    ),
+                ) from retry_error
+        else:
+            invalid_fields = ", ".join(
+                f"{'.'.join(str(part) for part in issue['loc']) or '<root>'} ({issue['type']})"
+                for issue in error.errors()[:5]
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "The AI provider returned a reference solution that did not match the required schema. "
+                    f"Invalid fields: {invalid_fields}."
+                ),
+            ) from error
 
     if any(
         item.repository_id not in allowed_repository_ids

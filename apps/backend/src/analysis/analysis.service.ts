@@ -237,11 +237,26 @@ export class AnalysisService {
             graph: result.report.graph as AnalyzedGraphInput | undefined,
           });
           const hasOpenRouter = Boolean(this.config.get<string>('OPENROUTER_API_KEY')?.trim());
+          const hasAntigravity = Boolean(
+            this.config.get<string>('ANTIGRAVITY_API_KEY')?.trim()
+            || this.config.get<string>('GEMINI_API_KEY')?.trim(),
+          );
           const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
-          if (hasOpenRouter || configuredProvider === 'openrouter' || configuredProvider === 'ollama') {
+          if (
+            hasOpenRouter
+            || hasAntigravity
+            || configuredProvider === 'openrouter'
+            || configuredProvider === 'ollama'
+            || configuredProvider === 'antigravity'
+          ) {
             try {
+              const autoProvider = configuredProvider === 'ollama'
+                ? 'ollama'
+                : configuredProvider === 'antigravity' || (!hasOpenRouter && hasAntigravity)
+                  ? 'antigravity'
+                  : 'openrouter';
               await this.extractFeaturesWithLlm(analysis.id, {
-                provider: configuredProvider === 'ollama' ? 'ollama' : 'openrouter',
+                provider: autoProvider,
               });
             } catch (featureError) {
               this.logger.warn(
@@ -295,20 +310,20 @@ export class AnalysisService {
       throw new ServiceUnavailableException('Vector context storage is not available.');
     }
     const requestedProvider = input?.provider;
-    let provider: 'openrouter' | 'ollama';
-    if (requestedProvider === 'openrouter' || requestedProvider === 'ollama') {
+    let provider: 'openrouter' | 'ollama' | 'antigravity';
+    if (requestedProvider === 'openrouter' || requestedProvider === 'ollama' || requestedProvider === 'antigravity') {
       provider = requestedProvider;
     } else if (requestedProvider !== undefined) {
-      throw new BadRequestException('Provider must be openrouter or ollama.');
+      throw new BadRequestException('Provider must be openrouter, antigravity, or ollama.');
     } else {
       const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
-      if (configuredProvider === 'ollama') {
-        provider = 'ollama';
+      if (configuredProvider === 'ollama' || configuredProvider === 'antigravity') {
+        provider = configuredProvider;
       } else if (!configuredProvider || configuredProvider === 'openrouter') {
         provider = 'openrouter';
       } else {
         throw new ServiceUnavailableException(
-          'ANALYSIS_FEATURE_PROVIDER must be configured as openrouter or ollama.',
+          'ANALYSIS_FEATURE_PROVIDER must be configured as openrouter, antigravity, or ollama.',
         );
       }
     }
@@ -348,8 +363,14 @@ export class AnalysisService {
       .replace(/\/+$/, '');
     const featureHeaders: Record<string, string> = { 'content-type': 'application/json' };
     const openRouterApiKey = this.config.get<string>('OPENROUTER_API_KEY')?.trim();
+    const antigravityApiKey = (
+      this.config.get<string>('ANTIGRAVITY_API_KEY')
+      || this.config.get<string>('GEMINI_API_KEY')
+    )?.trim();
     if (provider === 'openrouter' && openRouterApiKey) {
       featureHeaders.authorization = `Bearer ${openRouterApiKey}`;
+    } else if (provider === 'antigravity' && antigravityApiKey) {
+      featureHeaders.authorization = `Bearer ${antigravityApiKey}`;
     }
     let response: Response;
     try {

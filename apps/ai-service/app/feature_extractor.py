@@ -8,10 +8,12 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.task_factory import (
+    TaskProvider,
     _env_setting,
     _extract_json,
     _request_chat_completions,
     _sanitize_strict_schema,
+    resolve_provider_settings,
 )
 
 
@@ -56,7 +58,7 @@ class FeatureExtractionRequest(BaseModel):
     snapshot_id: str
     commit_sha: str
     repository_name: str
-    provider: Literal["openrouter", "ollama"] = "openrouter"
+    provider: TaskProvider = "openrouter"
     summary: dict[str, Any] = Field(default_factory=dict)
     vector_chunks: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -130,31 +132,14 @@ def _bound_extracted_feature_lists(payload: Any) -> Any:
 
 
 def _resolve_provider_config(
-    provider: Literal["openrouter", "ollama"],
+    provider: TaskProvider,
     api_key_override: str | None = None,
     feature_extraction: bool = False,
 ) -> tuple[str | None, str, str]:
-    if provider == "openrouter":
-        api_key = (api_key_override or os.getenv("OPENROUTER_API_KEY", "")).strip()
-        if not api_key:
-            raise HTTPException(
-                status_code=503,
-                detail="OpenRouter requires OPENROUTER_API_KEY.",
-            )
-        model_setting = "OPENROUTER_FEATURE_MODEL" if feature_extraction else "OPENROUTER_MODEL"
-        model = _env_setting(
-            model_setting,
-            _env_setting("OPENROUTER_MODEL", "baidu/ernie-5.5-flash-preview:free"),
-        )
-        base_url = _env_setting("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-        return api_key, model, base_url
-    return (
-        None,
-        _env_setting(
-            "OLLAMA_FEATURE_MODEL" if feature_extraction else "OLLAMA_MODEL",
-            _env_setting("OLLAMA_MODEL", "qwen2.5:7b"),
-        ),
-        _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1"),
+    return resolve_provider_settings(
+        provider,
+        api_key_override=api_key_override,
+        feature_extraction=feature_extraction,
     )
 
 

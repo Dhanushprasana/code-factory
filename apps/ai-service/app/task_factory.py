@@ -104,10 +104,13 @@ class RepositoryContextInput(BaseModel):
     vector_chunks: list[dict[str, Any]] = Field(default_factory=list)
 
 
+TaskProvider = Literal["openrouter", "ollama", "antigravity"]
+
+
 class TaskGenerationRequest(BaseModel):
     operation_id: str | None = None
     project_id: str
-    provider: Literal["openrouter", "ollama"]
+    provider: TaskProvider
     user_idea: str | None = Field(default=None, max_length=1000)
     category: str = "feature"
     difficulty: str = "medium"
@@ -438,7 +441,7 @@ def _validate_candidates(
 
 def _extract_message_content(
     payload: Any,
-    provider: Literal["openrouter", "ollama"],
+    provider: TaskProvider,
 ) -> tuple[str, str | None, bool]:
     try:
         choice = payload["choices"][0]
@@ -463,7 +466,7 @@ def _extract_message_content(
 
 
 async def _request_chat_completions(
-    provider: Literal["openrouter", "ollama"],
+    provider: TaskProvider,
     base_url: str,
     model: str,
     prompt: str,
@@ -474,11 +477,12 @@ async def _request_chat_completions(
     initial_reasoning: dict[str, Any] | None = None,
 ) -> str:
     headers = {"content-type": "application/json"}
-    if provider == "openrouter":
+    provider_label = "Antigravity" if provider == "antigravity" else provider.capitalize()
+    if provider in {"openrouter", "antigravity"}:
         if not api_key:
-            raise HTTPException(status_code=503, detail="OpenRouter requires OPENROUTER_API_KEY.")
+            key_hint = "ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)" if provider == "antigravity" else "OPENROUTER_API_KEY"
+            raise HTTPException(status_code=503, detail=f"{provider_label} requires {key_hint}.")
         headers["authorization"] = f"Bearer {api_key}"
-    if provider == "openrouter":
         timeout_seconds = min(timeout_seconds, 180.0)
     async def _post_completion(
         use_schema: bool,
@@ -489,7 +493,7 @@ async def _request_chat_completions(
         if use_schema and response_schema is not None:
             strict_schema = (
                 _sanitize_strict_schema(response_schema)
-                if provider == "openrouter"
+                if provider in {"openrouter", "antigravity"}
                 else response_schema
             )
             response_format = {
@@ -529,7 +533,7 @@ async def _request_chat_completions(
             reasoning_override=initial_reasoning,
         )
         if (
-            provider == "openrouter"
+            provider in {"openrouter", "antigravity"}
             and used_schema
             and response.status_code in {400, 422}
         ):
@@ -538,32 +542,30 @@ async def _request_chat_completions(
     except httpx.TimeoutException as error:
         raise HTTPException(
             status_code=504,
-            detail=f"{provider.capitalize()} task generation timed out.",
+            detail=f"{provider_label} task generation timed out.",
         ) from error
     except httpx.RequestError as error:
-        status_code = 502 if provider == "openrouter" else 503
+        status_code = 502 if provider in {"openrouter", "antigravity"} else 503
         detail = (
-            "Could not connect to OpenRouter for task generation."
-            if provider == "openrouter"
+            f"Could not connect to {provider_label} for task generation."
+            if provider in {"openrouter", "antigravity"}
             else "Could not connect to Ollama. Check OLLAMA_BASE_URL and that the server is running."
         )
         raise HTTPException(status_code=status_code, detail=detail) from error
     if response.status_code in {401, 403}:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "OpenRouter rejected the configured API key. Check OPENROUTER_API_KEY."
-                if provider == "openrouter"
-                else "Ollama rejected the request. Check the configured Ollama URL and server settings."
-            ),
-        )
+        if provider == "antigravity":
+            auth_detail = "Antigravity rejected the configured API key. Check ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)."
+        elif provider == "openrouter":
+            auth_detail = "OpenRouter rejected the configured API key. Check OPENROUTER_API_KEY."
+        else:
+            auth_detail = "Ollama rejected the request. Check the configured Ollama URL and server settings."
+        raise HTTPException(status_code=503, detail=auth_detail)
     if response.status_code == 429:
         raise HTTPException(
             status_code=503,
             detail=(
-                "OpenRouter free-tier quota is exhausted or the selected model is rate-limited. "
-                "Wait for the quota reset, add credits, or configure a provider key."
-                if provider == "openrouter"
+                f"{provider_label} rate limit or usage quota reached. Check your {provider_label} account."
+                if provider in {"openrouter", "antigravity"}
                 else "Ollama is busy or rate limited. Retry after the local server is ready."
             ),
         )
@@ -582,6 +584,8 @@ async def _request_chat_completions(
         provider_detail = ""
         try:
             err_payload = response.json()
+            if isinstance(err_payload, list) and err_payload:
+                err_payload = err_payload[0]
             err_obj = err_payload.get("error") if isinstance(err_payload, dict) else None
             if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
                 provider_detail = f" ({err_obj['message'][:240]})"
@@ -589,7 +593,7 @@ async def _request_chat_completions(
             pass
         raise HTTPException(
             status_code=502,
-            detail=f"{provider.capitalize()} rejected the task-generation request (HTTP {response.status_code}){provider_detail}.",
+            detail=f"{provider_label} rejected the task-generation request (HTTP {response.status_code}){provider_detail}.",
         )
     try:
         payload = response.json()
@@ -700,11 +704,13 @@ async def _request_chat_completions(
     return content
 
 
-async def generate_task_suggestions(
-    request: TaskGenerationRequest,
+def resolve_provider_settings(
+    provider: TaskProvider,
     api_key_override: str | None = None,
-) -> TaskGenerationResponse:
-    if request.provider == "openrouter":
+    feature_extraction: bool = False,
+) -> tuple[str | None, str, str]:
+    """Return (api_key, model, base_url) for openrouter, antigravity, or ollama."""
+    if provider == "openrouter":
         api_key = (api_key_override or os.getenv("OPENROUTER_API_KEY", "")).strip()
         if not api_key:
             raise HTTPException(
@@ -714,12 +720,48 @@ async def generate_task_suggestions(
                     "and start Docker Compose with --env-file apps/backend/.env."
                 ),
             )
-        model = _env_setting("OPENROUTER_MODEL", "baidu/ernie-5.5-flash-preview:free")
+        model_setting = "OPENROUTER_FEATURE_MODEL" if feature_extraction else "OPENROUTER_MODEL"
+        model = _env_setting(
+            model_setting,
+            _env_setting("OPENROUTER_MODEL", "google/gemini-flash-1.5-8b"),
+        )
         base_url = _env_setting("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-    else:
-        api_key = None
-        model = _env_setting("OLLAMA_MODEL", "qwen2.5:7b")
-        base_url = _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1")
+        return api_key, model, base_url
+    if provider == "antigravity":
+        api_key = (
+            api_key_override
+            or os.getenv("ANTIGRAVITY_API_KEY", "")
+            or os.getenv("GEMINI_API_KEY", "")
+        ).strip()
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Antigravity requires ANTIGRAVITY_API_KEY (or GEMINI_API_KEY). "
+                    "Set it in apps/backend/.env and start Docker Compose with --env-file apps/backend/.env."
+                ),
+            )
+        model = _env_setting("ANTIGRAVITY_MODEL", "gemini-flash-lite-latest")
+        base_url = _env_setting(
+            "ANTIGRAVITY_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        return api_key, model, base_url
+    return (
+        None,
+        _env_setting(
+            "OLLAMA_FEATURE_MODEL" if feature_extraction else "OLLAMA_MODEL",
+            _env_setting("OLLAMA_MODEL", "qwen2.5:7b"),
+        ),
+        _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1"),
+    )
+
+
+async def generate_task_suggestions(
+    request: TaskGenerationRequest,
+    api_key_override: str | None = None,
+) -> TaskGenerationResponse:
+    api_key, model, base_url = resolve_provider_settings(request.provider, api_key_override)
     token_budget = int(os.getenv("TASK_CONTEXT_TOKEN_BUDGET", "10000"))
     output_token_budget = int(os.getenv("TASK_OUTPUT_TOKEN_BUDGET", "3000"))
     context, manifest = build_task_context(

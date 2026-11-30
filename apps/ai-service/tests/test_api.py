@@ -1432,3 +1432,68 @@ async def test_request_chat_completions_disables_reasoning_when_reasoning_exhaus
     assert calls[1]["response_format"] == {"type": "json_object"}
 
 
+def test_resolve_provider_settings_supports_antigravity_and_gemini_fallback(monkeypatch):
+    from app import task_factory
+
+    monkeypatch.delenv("ANTIGRAVITY_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-fallback-key")
+    monkeypatch.setenv("ANTIGRAVITY_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("ANTIGRAVITY_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+
+    api_key, model, base_url = task_factory.resolve_provider_settings("antigravity")
+    assert api_key == "gemini-fallback-key"
+    assert model == "gemini-2.5-flash"
+    assert base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+
+    monkeypatch.setenv("ANTIGRAVITY_API_KEY", "antigravity-primary-key")
+    api_key2, _, _ = task_factory.resolve_provider_settings("antigravity")
+    assert api_key2 == "antigravity-primary-key"
+
+
+@pytest.mark.anyio
+async def test_request_chat_completions_supports_antigravity(monkeypatch):
+    from app import task_factory
+
+    captured: dict = {}
+
+    class FakeResponse:
+        status_code = 200
+        is_success = True
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"tasks": []}'}, "finish_reason": "stop"}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers, json):
+            captured.update(url=url, headers=headers, payload=json)
+            return FakeResponse()
+
+    monkeypatch.setattr(task_factory.httpx, "AsyncClient", FakeAsyncClient)
+
+    result = await task_factory._request_chat_completions(
+        "antigravity",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-2.5-flash",
+        "Return JSON.",
+        1000,
+        "anti-key",
+        {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    )
+
+    assert result == '{"tasks": []}'
+    assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert captured["headers"]["authorization"] == "Bearer anti-key"
+    assert "provider" not in captured["payload"]
+    assert "reasoning" not in captured["payload"]
+
+
+

@@ -30,7 +30,7 @@ class TaskVerificationResult(BaseModel):
 
 
 class TaskVerificationRequest(BaseModel):
-    provider: Literal["openrouter", "ollama"] = "openrouter"
+    provider: Literal["openrouter", "ollama", "antigravity"] = "openrouter"
     task: dict[str, Any]
     scope_filter: Literal["core_library", "all"] = "core_library"
     task_categories: list[str] = Field(default_factory=list)

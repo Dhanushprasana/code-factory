@@ -42,8 +42,12 @@ services:
       REPOSITORY_SCAN_ROOT: /workspace/storage
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
-      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-baidu/ernie-5.5-flash-preview:free}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-google/gemini-flash-1.5-8b}
       OPENROUTER_FEATURE_MODEL: ${OPENROUTER_FEATURE_MODEL:-nvidia/nemotron-3.5-super-vl:free}
+      ANTIGRAVITY_API_KEY: ${ANTIGRAVITY_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTIGRAVITY_BASE_URL: ${ANTIGRAVITY_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      ANTIGRAVITY_MODEL: ${ANTIGRAVITY_MODEL:-gemini-flash-lite-latest}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
       OLLAMA_FEATURE_MODEL: ${OLLAMA_FEATURE_MODEL:-qwen2.5:1.5b}

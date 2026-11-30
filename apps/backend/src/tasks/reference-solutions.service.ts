@@ -24,7 +24,7 @@ import { TaskEntity } from './entities/task.entity';
 import { TaskGenerationEntity } from './entities/task-generation.entity';
 import { TaskVersionEntity } from './entities/task-version.entity';
 
-type Provider = 'openrouter' | 'ollama';
+type Provider = 'openrouter' | 'ollama' | 'antigravity';
 type BuildOrTestStatus = 'not_run' | 'passed' | 'failed' | 'blocked' | 'not_configured';
 const execFileAsync = promisify(execFile);
 const MAX_PATCH_REPAIR_CHARS = 30_000;
@@ -119,8 +119,8 @@ export class ReferenceSolutionsService {
       throw new BadRequestException('This task has no task-generation record to select its AI provider.');
     }
     const generation = await this.generations.findOneBy({ id: task.generationId });
-    if (!generation || (generation.provider !== 'openrouter' && generation.provider !== 'ollama')) {
-      throw new BadRequestException('The task generation has no supported OpenRouter or Ollama provider.');
+    if (!generation || (generation.provider !== 'openrouter' && generation.provider !== 'ollama' && generation.provider !== 'antigravity')) {
+      throw new BadRequestException('The task generation has no supported OpenRouter, Antigravity, or Ollama provider.');
     }
     const reviewerFeedback = input.reviewerFeedback;
     if (reviewerFeedback !== undefined &&
@@ -1220,7 +1220,7 @@ export class ReferenceSolutionsService {
         const declaredPackageManager = typeof packageJson.packageManager === 'string'
           ? packageJson.packageManager.split('@')[0]
           : '';
-        const packageManager = ['npm', 'pnpm', 'yarn'].includes(declaredPackageManager)
+        const packageManager = ['npm', 'pnpm', 'yarn', 'nub'].includes(declaredPackageManager)
           ? declaredPackageManager
           : fs.existsSync(path.join(packageDirectory, 'package-lock.json'))
             ? 'npm'
@@ -1229,10 +1229,16 @@ export class ReferenceSolutionsService {
             : fs.existsSync(path.join(packageDirectory, 'yarn.lock'))
               ? 'yarn'
               : 'npm';
+        const isRootManifest = !prefix || prefix === '.';
+        if (!isRootManifest && setup.some((cmd) => cmd[0] === 'nub')) {
+          continue;
+        }
         const prefixArgs = prefix && prefix !== '.'
           ? ['--prefix', prefix]
           : [];
-        if (packageManager === 'npm') {
+        if (packageManager === 'nub') {
+          setup.push(['nub', 'install']);
+        } else if (packageManager === 'npm') {
           setup.push([
             'npm',
             ...prefixArgs,
@@ -1256,8 +1262,12 @@ export class ReferenceSolutionsService {
           ]);
         }
         if (typeof scripts.build === 'string') {
-          build.push(`${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run build`);
-          buildArgs.push(packageManager === 'npm'
+          build.push(packageManager === 'nub'
+            ? 'nub run build'
+            : `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run build`);
+          buildArgs.push(packageManager === 'nub'
+            ? ['nub', 'run', 'build']
+            : packageManager === 'npm'
             ? ['npm', ...prefixArgs, 'run', 'build']
             : [packageManager, ...(packageManager === 'pnpm'
               ? ['--dir', prefix || '.', 'run', 'build']
@@ -1268,9 +1278,13 @@ export class ReferenceSolutionsService {
           const jestFlags = isJest
             ? (packageManager === 'yarn' ? ['--forceExit', '--runInBand'] : ['--', '--forceExit', '--runInBand'])
             : [];
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} test${jestFlags.length ? ` ${jestFlags.join(' ')}` : ''}`;
+          const testCommand = packageManager === 'nub'
+            ? 'nub run test'
+            : `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} test${jestFlags.length ? ` ${jestFlags.join(' ')}` : ''}`;
           tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
+          testArgs.push(packageManager === 'nub'
+            ? ['nub', 'run', 'test']
+            : packageManager === 'npm'
             ? ['npm', ...prefixArgs, 'test', ...jestFlags]
             : [packageManager, ...(packageManager === 'pnpm'
               ? ['--dir', prefix || '.', 'test', ...jestFlags]
@@ -1278,8 +1292,12 @@ export class ReferenceSolutionsService {
         } else if (dependencies.vitest
           || ['vitest.config.js', 'vitest.config.ts', 'vitest.config.mjs', 'vitest.config.mts']
             .some((configFile) => fs.existsSync(path.join(packageDirectory, configFile)))) {
-          tests.push(`${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec vitest${packageManager === 'npm' ? ' --' : ''} run`);
-          testArgs.push(packageManager === 'npm'
+          tests.push(packageManager === 'nub'
+            ? 'nub exec --node vitest run'
+            : `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec vitest${packageManager === 'npm' ? ' --' : ''} run`);
+          testArgs.push(packageManager === 'nub'
+            ? ['nub', 'exec', '--node', 'vitest', 'run']
+            : packageManager === 'npm'
             ? ['npm', ...prefixArgs, 'exec', 'vitest', '--', 'run']
             : packageManager === 'pnpm'
               ? ['pnpm', '--dir', prefix || '.', 'exec', 'vitest', 'run']

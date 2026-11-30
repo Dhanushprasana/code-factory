@@ -488,7 +488,7 @@ function AnalysisPage() {
   const [featureLayer, setFeatureLayer] = useState('all');
   const [existingFeatureQuery, setExistingFeatureQuery] = useState('');
   const [existingFeatureCategory, setExistingFeatureCategory] = useState('all');
-  const [featureProvider, setFeatureProvider] = useState<'auto' | 'openrouter' | 'ollama'>('openrouter');
+  const [featureProvider, setFeatureProvider] = useState<'auto' | 'openrouter' | 'antigravity' | 'ollama'>('openrouter');
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -948,9 +948,10 @@ function AnalysisPage() {
                       <option value="all">All categories</option>
                       {existingFeatureCategories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
                     </select>
-                    <select aria-label="Select LLM provider for feature extraction" value={featureProvider} onChange={event => setFeatureProvider(event.target.value as 'auto' | 'openrouter' | 'ollama')}>
+                    <select aria-label="Select LLM provider for feature extraction" value={featureProvider} onChange={event => setFeatureProvider(event.target.value as 'auto' | 'openrouter' | 'antigravity' | 'ollama')}>
                       <option value="auto">Automatic (OpenRouter by default)</option>
                       <option value="openrouter">OpenRouter (API key required)</option>
+                      <option value="antigravity">Antigravity (API key required)</option>
                       <option value="ollama">Ollama (local)</option>
                     </select>
                     <button type="button" className="secondary-button" onClick={extractAiFeatures} disabled={extractingFeatures}>
@@ -2029,7 +2030,7 @@ type TaskGeneration = {
   createdAt: string;
 };
 
-type TaskProvider = 'openrouter' | 'ollama';
+type TaskProvider = 'openrouter' | 'antigravity' | 'ollama';
 
 type TaskCandidate = {
   title: string;
@@ -2233,7 +2234,7 @@ function TaskGeneratorPage() {
       return;
     }
     if (!provider) {
-      setError('Choose OpenRouter or Ollama before generating task drafts.');
+      setError('Choose OpenRouter, Antigravity, or Ollama before generating task drafts.');
       return;
     }
     setBusy(true);
@@ -2364,15 +2365,16 @@ function TaskGeneratorPage() {
         <label>AI provider
           <select value={provider} onChange={event => {
             const value = event.target.value;
-            setProvider(value === 'openrouter' || value === 'ollama' ? value : '');
+            setProvider(value === 'openrouter' || value === 'antigravity' || value === 'ollama' ? value : '');
           }}>
             <option value="">Choose a provider…</option>
             <option value="openrouter">OpenRouter (hosted models)</option>
+            <option value="antigravity">Antigravity (Gemini models)</option>
             <option value="ollama">Ollama (local model)</option>
           </select>
         </label>
         <p className="form-hint">
-          OpenRouter needs an API key in the backend environment. Ollama needs a running local server and a pulled model. Source context goes only to the provider you select.
+          OpenRouter and Antigravity need an API key in the backend environment (`OPENROUTER_API_KEY` or `ANTIGRAVITY_API_KEY`). Ollama needs a running local server and a pulled model. Source context goes only to the provider you select.
         </p>
         <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !provider}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
         <p className="form-hint">Repository code is treated as untrusted input; ForgeBench does not execute it.</p>
@@ -2386,7 +2388,7 @@ function TaskGeneratorPage() {
           <li><b>Human editable</b><span>Generated wording is a draft. Edit it and save only after review.</span></li>
           <li><b>No hidden claims</b><span>Source references and affected modules are validated against the retrieved snapshot context.</span></li>
         </ul>
-        <div className="demo-notice">Choose OpenRouter for hosted models or Ollama to keep repository context on your local model endpoint. Provider credentials and model names are configured separately in the backend environment.</div>
+        <div className="demo-notice">Choose OpenRouter or Antigravity for hosted models, or Ollama to keep repository context on your local model endpoint. Provider credentials and model names are configured separately in the backend environment.</div>
         <div className="task-history">
           <div className="task-subhead"><strong><History size={15} /> Generation history</strong><span>{history.length} runs</span></div>
           {history.length ? <select aria-label="Load previous task generation" defaultValue="" onChange={event => event.target.value && loadGeneration(event.target.value)}>
@@ -2871,7 +2873,7 @@ function TaskLibraryPage() {
         </button>
       </div>
       <p className="reference-disclaimer">
-        Uses the same OpenRouter or Ollama provider as the task generation and the task’s pinned snapshot.
+        Uses the same OpenRouter, Antigravity, or Ollama provider as the task generation and the task’s pinned snapshot.
         Patches are applied to a separate copy of the pinned snapshot. Build and test commands run only after you start them, inside a constrained container.
       </p>
       <label className="reference-feedback">Generation feedback (optional)
