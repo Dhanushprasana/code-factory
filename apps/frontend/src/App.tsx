@@ -2555,19 +2555,25 @@ function TaskLibraryPage() {
     }).catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load task details.'));
   }, [taskId]);
 
+  const isReferencePolling = referenceSolutions.some(item =>
+    item.status === 'queued'
+    || item.status === 'running'
+    || item.validation.execution_runs?.some(run => run.status === 'queued' || run.status === 'running'),
+  );
+
   useEffect(() => {
-    if (!taskId || !referenceSolutions.some(item =>
-      item.status === 'queued'
-      || item.status === 'running'
-      || item.validation.execution_runs?.some(run => run.status === 'queued' || run.status === 'running'),
-    )) return;
+    if (!taskId || !isReferencePolling) return;
+    let inFlight = false;
     const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
       request<ReferenceSolution[]>(`${apiUrl}/tasks/${taskId}/references`)
         .then(setReferenceSolutions)
-        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh reference generation.'));
-    }, 2500);
+        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh reference generation.'))
+        .finally(() => { inFlight = false; });
+    }, 5000);
     return () => window.clearInterval(timer);
-  }, [taskId, referenceSolutions]);
+  }, [taskId, isReferencePolling]);
 
   const selectedReference = referenceSolutions.find(item => item.id === selectedReferenceId) ?? referenceSolutions[0];
   const workspaceApplied = selectedReference?.validation.apply_status === 'applied';
@@ -3067,6 +3073,7 @@ function BenchmarksPage() {
       startedAt: string | null;
       completedAt: string | null;
       errorMessage: string | null;
+      executionLog?: string | null;
       metadata: Record<string, any>;
       submissions: Array<{
         id: string;
@@ -3123,8 +3130,13 @@ function BenchmarksPage() {
   useEffect(() => {
     if (!taskId) return;
     if (!benchmark?.assignments?.some(assignment =>
-      assignment.executions?.some(execution =>
-        execution.status === 'queued' || execution.status === 'running'))) return;
+      assignment.executions?.some(execution => {
+        const evaluation = execution.submissions?.[0]?.evaluations?.[0];
+        return execution.status === 'queued'
+          || execution.status === 'running'
+          || evaluation?.status === 'queued'
+          || evaluation?.status === 'running';
+      }))) return;
     const timer = window.setInterval(() => {
       request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
         .then(setBenchmark)
@@ -3226,19 +3238,57 @@ function BenchmarksPage() {
         {submission && <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>}
         {execution?.errorMessage && <div className="inline-notice error" role="alert">{execution.errorMessage}</div>}
         {evaluation?.errorMessage && <div className="inline-notice error" role="alert">{evaluation.errorMessage}</div>}
-        {evaluation?.testResults?.length > 0 && <details className="benchmark-evidence">
-          <summary>Evaluation evidence</summary>
-          {evaluation.testResults.map((repository, index) => <div className="benchmark-repository" key={`${repository.repository_id}-${index}`}>
-            <h3>{String(repository.repository_id)} · {String(repository.status)}</h3>
-            {(['setup', 'build', 'tests'] as const).map(phase => <div key={phase}>
-              <h4>{phase}</h4>
-              {(repository[phase] as Array<Record<string, any>> ?? []).map((command, commandIndex) => <div className="benchmark-command" key={`${phase}-${commandIndex}`}>
-                <code>{(command.command ?? []).join(' ')}</code>
-                <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
-                <small>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms</small>
-              </div>)}
-            </div>)}
-          </div>)}
+        {execution && <details className="benchmark-evidence">
+          <summary>
+            Execution progress & results · {execution.status}
+            {evaluation ? ` · evaluation ${evaluation.status}` : ''}
+          </summary>
+          <div className="reference-execution-evidence" style={{ padding: '10px' }}>
+            <details className="reference-repository-evidence" open={execution.status === 'failed' || execution.status === 'running'}>
+              <summary>
+                Agent execution · {execution.status} · {assignment.agent.modelName}
+              </summary>
+              <section className="reference-command-evidence">
+                <p style={{ color: '#667085', margin: 0 }}>
+                  {execution.status === 'queued' && 'Queued for isolated Harbor execution…'}
+                  {execution.status === 'running' && 'Running agent inside isolated Harbor container…'}
+                  {execution.status === 'submitted' && 'Agent completed and produced a patch.'}
+                  {execution.status === 'failed' && 'Agent execution failed before producing a valid submission.'}
+                </p>
+                {execution.executionLog && <pre>{execution.executionLog}</pre>}
+              </section>
+            </details>
+            {evaluation && (evaluation.status === 'queued' || evaluation.status === 'running') && (!evaluation.testResults || evaluation.testResults.length === 0) && (
+              <p className="form-hint" style={{ margin: 0 }}>
+                Evaluation is {evaluation.status} — running setup, build, and tests in isolated container…
+              </p>
+            )}
+            {evaluation?.testResults?.map((repository, index) => <details className="reference-repository-evidence" key={`${repository.repository_id}-${index}`} open>
+              <summary>{String(repository.repository_id)} · {String(repository.status)} · {repository.environment?.node_version ?? ''} {repository.environment?.python_version ?? ''}</summary>
+              {(['setup', 'build', 'tests'] as const).map(phase => {
+                const commands = (repository[phase] ?? []) as Array<Record<string, any>>;
+                const phaseStatus = phase === 'setup'
+                  ? repository.setup_status
+                  : phase === 'build'
+                    ? repository.build_status
+                    : repository.test_status;
+                return <section className="reference-command-evidence" key={phase}>
+                  <h4>{phase}{phaseStatus ? ` · ${phaseStatus}` : ''}</h4>
+                  {commands.length === 0 && <p>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
+                  {commands.map((command, commandIndex) => <details key={`${phase}-${commandIndex}`}>
+                    <summary>
+                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                      <code>{(command.command ?? []).join(' ')}</code>
+                      <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                    </summary>
+                    {command.error && <p>{command.error}</p>}
+                    {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                    {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                  </details>)}
+                </section>;
+              })}
+            </details>)}
+          </div>
         </details>}
       </section>;
     })}

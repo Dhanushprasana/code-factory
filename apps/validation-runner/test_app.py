@@ -187,9 +187,17 @@ def test_agent_secret_uses_only_an_allowed_environment_name(monkeypatch):
 
 def test_agent_secret_fails_clearly_when_not_configured(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_API_KEY", raising=False)
 
     with pytest.raises(HTTPException, match="not available"):
         _agent_secret("GEMINI_API_KEY")
+
+
+def test_agent_secret_falls_back_to_antigravity_api_key_for_gemini(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_API_KEY", "test-antigravity-key")
+
+    assert _agent_secret("GEMINI_API_KEY") == ("GEMINI_API_KEY", "test-antigravity-key")
 
 
 def test_google_harbor_agents_default_to_the_api_key_model_provider():

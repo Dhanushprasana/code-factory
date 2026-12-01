@@ -653,11 +653,33 @@ export class AgentBenchmarkService {
       relations: ['agent', 'executions', 'executions.submissions', 'executions.submissions.evaluations'],
       order: { assignedAt: 'DESC' },
     });
+    const enrichedAssignments = await Promise.all(
+      assignments.map(async (assignment) => ({
+        ...assignment,
+        executions: await Promise.all(
+          (assignment.executions ?? []).map(async (execution) => ({
+            ...execution,
+            executionLog: await this.readExecutionLogTail(execution.logArtifact),
+          })),
+        ),
+      })),
+    );
     return {
       taskId,
       taskVersion: task.currentVersion,
-      assignments,
+      assignments: enrichedAssignments,
     };
+  }
+
+  private async readExecutionLogTail(logPath: string | null | undefined, maxChars = 12000): Promise<string | null> {
+    if (!logPath) return null;
+    try {
+      const content = await fs.promises.readFile(logPath, 'utf8');
+      if (content.length <= maxChars) return content;
+      return `… earlier log output omitted …\n${content.slice(-maxChars)}`;
+    } catch {
+      return null;
+    }
   }
 
   private readAdapterCommand(settings: Record<string, unknown>) {

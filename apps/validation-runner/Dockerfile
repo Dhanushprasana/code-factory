@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+ FROM node:22-bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -21,6 +21,7 @@ RUN apt-get update \
       maven \
       gradle \
       make \
+      ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
 RUN arch="$(dpkg --print-architecture)" \
@@ -38,7 +39,7 @@ COPY apps/validation-runner/requirements.txt /tmp/runner-requirements.txt
 RUN corepack enable \
     && corepack prepare pnpm@9.15.0 --activate \
     && corepack prepare yarn@1.22.22 --activate \
-    && chown -R node:node /home/node/.cache/corepack \
+    && chown -R node:node /home/node \
     && python3 -m venv /opt/runner-venv --system-site-packages \
     && /opt/runner-venv/bin/pip install --no-cache-dir -r /tmp/runner-requirements.txt
 

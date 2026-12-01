@@ -243,13 +243,15 @@ def _agent_secret(reference: str | None) -> tuple[str | None, str | None]:
         value.strip()
         for value in os.getenv(
             "AGENT_SECRET_ENV_ALLOWLIST",
-            "GEMINI_API_KEY,GOOGLE_API_KEY,OPENAI_API_KEY,ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY,GOOGLE_API_KEY,OPENAI_API_KEY,ANTHROPIC_API_KEY,ANTIGRAVITY_API_KEY",
         ).split(",")
         if value.strip()
     }
     if reference not in allowlist or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", reference):
         raise HTTPException(status_code=400, detail="The credential reference is not an allowed secret name.")
     secret = os.getenv(reference)
+    if not secret and reference == "GEMINI_API_KEY":
+        secret = os.getenv("ANTIGRAVITY_API_KEY")
     if not secret:
         raise HTTPException(status_code=400, detail=f"The configured secret '{reference}' is not available to the runner.")
     return reference, secret
@@ -293,8 +295,8 @@ def _create_harbor_task(
         "WORKDIR /workspace\n"
         "COPY . /workspace\n"
         "USER root\n"
-        "RUN mkdir -p /logs/artifacts/repositories /logs/verifier "
-        "&& chown -R node:node /workspace /logs\n"
+        "RUN mkdir -p /logs/artifacts/repositories /logs/verifier /home/node/.cache /home/node/.local "
+        "&& chown -R node:node /workspace /logs /home/node\n"
         "USER node\n",
         encoding="utf-8",
     )
@@ -747,11 +749,11 @@ def _run_agent(client, request: AgentExecutionRequest) -> dict:
             working_dir="/workspace",
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
-            pids_limit=256,
-            mem_limit="2g",
-            memswap_limit="2g",
+            pids_limit=512,
+            mem_limit="6g",
+            memswap_limit="6g",
             nano_cpus=2_000_000_000,
-            tmpfs={"/tmp": "rw,nosuid,nodev,size=1073741824,mode=1777"},
+            tmpfs={"/tmp": "rw,nosuid,nodev,exec,size=3221225472,mode=1777"},
             mounts=[Mount(target="/workspace", source=workspace_volume.name, type="volume")],
             environment={
                 "CI": "true",
@@ -945,12 +947,12 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
             working_dir="/workspace",
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
-            pids_limit=256,
-            mem_limit="2g",
-            memswap_limit="2g",
+            pids_limit=512,
+            mem_limit="6g",
+            memswap_limit="6g",
             nano_cpus=2_000_000_000,
             tmpfs={
-                "/tmp": "rw,nosuid,nodev,size=1073741824,mode=1777",
+                "/tmp": "rw,nosuid,nodev,exec,size=3221225472,mode=1777",
             },
             mounts=[Mount(target="/workspace", source=workspace_volume.name, type="volume")],
             environment={

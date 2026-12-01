@@ -563,41 +563,97 @@ export class ReferenceSolutionsService {
       const workspace = reference.validation.workspace as {
         repositories: Array<{
           repository_id: string;
+          directory?: string;
           setup_commands?: string[][];
           build_command_args?: string[][];
           test_command_args?: string[][];
         }>;
       };
-      const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${runnerToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          reference_id: reference.id,
-          allow_network: this.config.get<string>('REFERENCE_VALIDATION_ALLOW_NETWORK') === 'true',
-          repositories: workspace.repositories.map((repository) => ({
+      const executeContainerValidation = async () => {
+        const resolvedRepositories = workspace.repositories.map((repository) => {
+          const repoDir = repository.directory
+            ? path.join(this.storagePath, 'reference-workspaces', reference.id, repository.directory)
+            : '';
+          if (repoDir && fs.existsSync(repoDir)) {
+            const detected = this.suggestBuildAndTestCommands(repoDir);
+            return {
+              repository_id: repository.repository_id,
+              setup_commands: detected.setup.map((args) => ({ args })),
+              build_commands: detected.buildArgs.map((args) => ({ args })),
+              test_commands: detected.testArgs.map((args) => ({ args })),
+            };
+          }
+          return {
             repository_id: repository.repository_id,
             setup_commands: (repository.setup_commands ?? []).map((args) => ({ args })),
             build_commands: (repository.build_command_args ?? []).map((args) => ({ args })),
             test_commands: (repository.test_command_args ?? []).map((args) => ({ args })),
-          })),
-        }),
-        headersTimeout: 3_600_000,
-        bodyTimeout: 3_600_000,
-      });
-      const result = await response.body.json() as Record<string, unknown>;
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        const detail = typeof result.detail === 'string'
-          ? result.detail
-          : `Validation runner returned HTTP ${response.statusCode}.`;
-        throw new Error(detail);
+          };
+        });
+        const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${runnerToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            reference_id: reference.id,
+            allow_network: this.config.get<string>('REFERENCE_VALIDATION_ALLOW_NETWORK') === 'true',
+            repositories: resolvedRepositories,
+          }),
+          headersTimeout: 3_600_000,
+          bodyTimeout: 3_600_000,
+        });
+        const result = await response.body.json() as Record<string, unknown>;
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          const detail = typeof result.detail === 'string'
+            ? result.detail
+            : `Validation runner returned HTTP ${response.statusCode}.`;
+          throw new Error(detail);
+        }
+        if (!Array.isArray(result.repositories)) {
+          throw new Error('The validation runner returned an invalid evidence response.');
+        }
+        return result;
+      };
+
+      let result = await executeContainerValidation();
+      let repositoryResults = result.repositories as Array<Record<string, unknown>>;
+      let buildStatus = this.aggregateExecutionStatus(repositoryResults, 'build_status');
+      let buildRepairAttempts = Number(reference.validation.build_repair_attempts ?? 0);
+      const maxBuildRepairs = Math.max(
+        0,
+        Math.min(3, Number(this.config.get<string>('REFERENCE_BUILD_REPAIR_ATTEMPTS', '3')) || 3),
+      );
+
+      while (
+        buildStatus === 'failed'
+        && buildRepairAttempts < maxBuildRepairs
+        && reference.patches?.length
+        && reference.input?.baselineManifest
+      ) {
+        buildRepairAttempts += 1;
+        try {
+          const repaired = await this.attemptBuildRepair(reference, workspace.repositories, repositoryResults);
+          if (!repaired) {
+            break;
+          }
+          reference.patches = repaired.patches;
+          await this.references.save(reference);
+          await this.applyPatches(reference.id);
+          result = await executeContainerValidation();
+          repositoryResults = result.repositories as Array<Record<string, unknown>>;
+          buildStatus = this.aggregateExecutionStatus(repositoryResults, 'build_status');
+        } catch (repairError) {
+          this.logger.warn(
+            `Automatic build repair attempt ${buildRepairAttempts} failed for reference ${reference.id}: ${
+              repairError instanceof Error ? repairError.message : String(repairError)
+            }`,
+          );
+          continue;
+        }
       }
-      if (!Array.isArray(result.repositories)) {
-        throw new Error('The validation runner returned an invalid evidence response.');
-      }
-      const repositoryResults = result.repositories as Array<Record<string, unknown>>;
+
       run.status = result.status === 'passed' ? 'passed' : 'failed';
       run.environment = {
         execution_mode: 'automatic_container',
@@ -609,8 +665,9 @@ export class ReferenceSolutionsService {
       run.completed_at = new Date().toISOString();
       reference.validation = {
         ...reference.validation,
-        build: this.aggregateExecutionStatus(repositoryResults, 'build_status'),
+        build: buildStatus,
         tests: this.aggregateExecutionStatus(repositoryResults, 'test_status'),
+        build_repair_attempts: buildRepairAttempts,
         execution_mode: 'automatic_container',
         execution_runs: runs,
       };
@@ -1272,6 +1329,10 @@ export class ReferenceSolutionsService {
             : [packageManager, ...(packageManager === 'pnpm'
               ? ['--dir', prefix || '.', 'run', 'build']
               : ['--cwd', prefix || '.', 'run', 'build'])]);
+          if (packageManager === 'nub' && typeof scripts.postbuild === 'string') {
+            build.push('nub run build');
+            buildArgs.push(['nub', 'run', 'build']);
+          }
         }
         if (typeof scripts.test === 'string') {
           const isJest = /\bjest\b/i.test(scripts.test);
@@ -1404,6 +1465,92 @@ export class ReferenceSolutionsService {
     return statuses.length > 0 && statuses.every((status) => status === 'passed')
       ? 'passed'
       : 'not_configured';
+  }
+
+  private async attemptBuildRepair(
+    reference: ReferenceSolutionEntity,
+    workspaceRepos: Array<{ repository_id: string; directory?: string }>,
+    repositoryResults: Array<Record<string, unknown>>,
+  ): Promise<{ patches: GeneratedRepositoryPatch[] } | null> {
+    const failedBuildLines: string[] = [];
+    let buildCommand = 'build';
+    for (const repoResult of repositoryResults) {
+      const buildCommands = Array.isArray(repoResult.build)
+        ? (repoResult.build as Array<Record<string, unknown>>)
+        : [];
+      for (const cmd of buildCommands) {
+        if (cmd.status === 'failed') {
+          if (Array.isArray(cmd.command)) {
+            buildCommand = cmd.command.map(String).join(' ');
+          }
+          const combined = [cmd.stdout, cmd.stderr, cmd.error]
+            .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+            .join('\n');
+          if (combined) {
+            failedBuildLines.push(combined);
+          }
+        }
+      }
+    }
+    const errorLogs = failedBuildLines.join('\n---\n').slice(0, 18000);
+    if (!errorLogs) {
+      return null;
+    }
+
+    const modifiedSources: Array<{ repository_id: string; file_path: string; content: string }> = [];
+    for (const patch of reference.patches ?? []) {
+      const wsRepo = workspaceRepos.find((r) => r.repository_id === patch.repository_id);
+      if (!wsRepo?.directory) {
+        continue;
+      }
+      const repoDir = path.join(this.storagePath, 'reference-workspaces', reference.id, wsRepo.directory);
+      const matches = Array.from(patch.patch_diff.matchAll(/^diff --git a\/(.+?) b\/(.+?)$/gm));
+      const uniquePaths = Array.from(new Set(matches.flatMap((m) => [m[1], m[2]])));
+      for (const relPath of uniquePaths.slice(0, 8)) {
+        const fullPath = path.resolve(repoDir, relPath);
+        if (!fullPath.startsWith(path.resolve(repoDir) + path.sep) || !fs.existsSync(fullPath)) {
+          continue;
+        }
+        try {
+          const content = fs.readFileSync(fullPath, 'utf8');
+          modifiedSources.push({
+            repository_id: patch.repository_id,
+            file_path: relPath,
+            content: content.slice(0, 50000),
+          });
+        } catch {
+          // Ignore unreadable modified files
+        }
+      }
+    }
+
+    const repositories = await this.resolveBaseline(reference.input.baselineManifest);
+    const serviceUrl = this.config.get<string>('AI_SERVICE_URL', 'http://localhost:8000').replace(/\/+$/, '');
+    const response = await undiciRequest(`${serviceUrl}/api/v1/references/repair-build`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        operation_id: `${reference.id}-build-repair`,
+        provider: reference.provider,
+        task: this.toReferenceTaskInput(reference.input.task as Record<string, unknown>, reference.taskVersion),
+        repositories,
+        current_patches: reference.patches,
+        build_command: buildCommand,
+        error_logs: errorLogs,
+        modified_sources: modifiedSources,
+      }),
+      headersTimeout: 1_220_000,
+      bodyTimeout: 1_220_000,
+      signal: AbortSignal.timeout(1_210_000),
+    });
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new Error(this.readProviderError(response.statusCode, await response.body.text()));
+    }
+    const repaired = await response.body.json() as { patches?: GeneratedRepositoryPatch[] };
+    if (!Array.isArray(repaired.patches) || !repaired.patches.length) {
+      return null;
+    }
+    return { patches: repaired.patches };
   }
 
   private assertStoragePath(checkoutPath: string) {

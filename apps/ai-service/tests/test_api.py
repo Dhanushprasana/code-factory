@@ -1496,4 +1496,76 @@ async def test_request_chat_completions_supports_antigravity(monkeypatch):
     assert "reasoning" not in captured["payload"]
 
 
+def test_reference_build_repair_endpoint_returns_repaired_patch(monkeypatch, tmp_path):
+    source = tmp_path / "src" / "math.ts"
+    source.parent.mkdir(parents=True)
+    source.write_text("export function add(a: number, b: number) {\n  return a + b;\n}\n", encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_API_KEY", "test-key")
+
+    async def fake_provider(
+        provider,
+        base_url,
+        model,
+        prompt,
+        max_tokens,
+        api_key,
+        response_schema,
+        timeout_seconds,
+    ):
+        assert provider == "antigravity"
+        assert "failed repository build validation" in prompt
+        assert "TS2304" in prompt
+        return json.dumps({
+            "modifications": [{
+                "repository_id": "repo-1",
+                "file_path": "src/math.ts",
+                "operation": "replace",
+                "description": "Fix TypeScript parameter type",
+                "search": "export function add(a: number, b: number) {\n  return a + b;\n}",
+                "replace": "export function add(a: number, b: number): number {\n  return a + b;\n}",
+            }],
+        })
+
+    monkeypatch.setattr(reference_factory, "_request_chat_completions", fake_provider)
+
+    response = client.post("/api/v1/references/repair-build", json={
+        "operation_id": "repair-build-1",
+        "provider": "antigravity",
+        "task": {
+            "title": "Annotate return type",
+            "description": "Ensure add has explicit return type.",
+            "category": "new_feature",
+            "difficulty": "easy",
+            "requirements": ["Explicit return type"],
+            "acceptance_criteria": ["Compiles cleanly"],
+            "constraints": [],
+            "affected_modules": ["src"],
+            "task_version": 1,
+        },
+        "repositories": [{
+            "repository_id": "repo-1",
+            "repository_name": "org/math",
+            "snapshot_id": "snap-1",
+            "analysis_id": "analysis-1",
+            "commit_sha": "abc123",
+            "repository_path": str(tmp_path),
+            "summary": {"modules": [{"name": "src", "path": "src"}], "language": ["TypeScript"]},
+            "report": {"directory_tree": [{"path": "src/math.ts", "type": "file"}], "symbols": [], "api_routes": [], "database_entities": [], "tests": {"files": []}, "graph": {"nodes": [], "edges": []}},
+        }],
+        "current_patches": [{
+            "repository_id": "repo-1",
+            "patch_diff": "diff --git a/src/math.ts b/src/math.ts\n--- a/src/math.ts\n+++ b/src/math.ts\n@@ -1,3 +1,3 @@\n-export function add(a: number, b: number) {\n+export function add(a: number, b: number): bogus {\n   return a + b;\n }\n",
+        }],
+        "build_command": "nub run build",
+        "error_logs": "src/math.ts:1:42 - error TS2304: Cannot find name 'bogus'.",
+        "modified_sources": [{"repository_id": "repo-1", "file_path": "src/math.ts", "content": "export function add(a: number, b: number): bogus { return a + b; }"}],
+    })
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "repaired"
+    assert ": number {" in payload["patches"][0]["patch_diff"]
+
+
+
 

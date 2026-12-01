@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
-DEFAULT_MAX_SOURCE_FILE_CHARS = 100_000
+DEFAULT_MAX_SOURCE_FILE_CHARS = 150_000
 DEFAULT_MAX_SOURCE_TOTAL_CHARS = 250_000
 BUILD_ARTIFACT_DIRS = {
     ".git", ".hg", ".svn", ".next", ".nuxt", ".output", ".parcel-cache",
@@ -544,13 +544,31 @@ def validate_and_apply_modifications(
 
         actual_search = current[idx:end_idx]
         adapted_replace = _adapt_line_endings(mod.replace, current)
-        if mod.operation == "replace":
+        effective_op = mod.operation
+        if (
+            effective_op == "insert"
+            and actual_search.strip()
+            and (
+                (mod.position == "after" and adapted_replace.lstrip().startswith(actual_search.lstrip()))
+                or (mod.position == "before" and adapted_replace.rstrip().endswith(actual_search.rstrip()))
+            )
+        ):
+            effective_op = "replace"
+
+        if effective_op == "replace":
             updated = current[:idx] + adapted_replace + current[end_idx:]
         else:
+            eol = "\r\n" if "\r\n" in current else "\n"
             if mod.position == "before":
-                updated = current[:idx] + adapted_replace + current[idx:]
+                at_line_start = idx == 0 or current[idx - 1] in ("\n", "\r")
+                sep = eol if (at_line_start and adapted_replace and not adapted_replace.endswith(("\n", "\r"))) else ""
+                updated = current[:idx] + adapted_replace + sep + current[idx:]
             else:
-                updated = current[:end_idx] + adapted_replace + current[end_idx:]
+                search_ends_at_eol = current[:end_idx].endswith(("\n", "\r"))
+                at_line_end = end_idx == len(current) or current[end_idx] in ("\n", "\r")
+                prefix_sep = eol if (not search_ends_at_eol and at_line_end and adapted_replace and not adapted_replace.startswith(("\n", "\r"))) else ""
+                suffix_sep = eol if (search_ends_at_eol and end_idx < len(current) and current[end_idx] not in ("\n", "\r") and adapted_replace and not adapted_replace.endswith(("\n", "\r"))) else ""
+                updated = current[:end_idx] + prefix_sep + adapted_replace + suffix_sep + current[end_idx:]
 
         working_files[key] = updated
         if key not in file_operations:

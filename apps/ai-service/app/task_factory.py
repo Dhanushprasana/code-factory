@@ -483,11 +483,12 @@ async def _request_chat_completions(
             key_hint = "ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)" if provider == "antigravity" else "OPENROUTER_API_KEY"
             raise HTTPException(status_code=503, detail=f"{provider_label} requires {key_hint}.")
         headers["authorization"] = f"Bearer {api_key}"
-        timeout_seconds = min(timeout_seconds, 180.0)
+        timeout_seconds = min(timeout_seconds, 300.0 if provider == "antigravity" else 180.0)
     async def _post_completion(
         use_schema: bool,
         reasoning_override: dict[str, Any] | None = None,
         prompt_override: str | None = None,
+        model_override: str | None = None,
     ) -> httpx.Response:
         response_format: dict[str, Any] = {"type": "json_object"}
         if use_schema and response_schema is not None:
@@ -505,7 +506,7 @@ async def _request_chat_completions(
                 },
             }
         request_body: dict[str, Any] = {
-            "model": model,
+            "model": model_override or model,
             "max_tokens": max_tokens,
             "temperature": 0.2,
             "response_format": response_format,
@@ -540,10 +541,32 @@ async def _request_chat_completions(
             used_schema = False
             response = await _post_completion(use_schema=False)
     except httpx.TimeoutException as error:
-        raise HTTPException(
-            status_code=504,
-            detail=f"{provider_label} task generation timed out.",
-        ) from error
+        if provider == "antigravity":
+            for fallback_model in ("gemini-3.1-flash-lite", "gemini-flash-latest"):
+                if fallback_model == model:
+                    continue
+                try:
+                    response = await _post_completion(
+                        use_schema=used_schema,
+                        reasoning_override=initial_reasoning,
+                        model_override=fallback_model,
+                    )
+                    if used_schema and response.status_code in {400, 422}:
+                        used_schema = False
+                        response = await _post_completion(use_schema=False, model_override=fallback_model)
+                    break
+                except (httpx.TimeoutException, httpx.RequestError):
+                    continue
+            else:
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"{provider_label} task generation timed out.",
+                ) from error
+        else:
+            raise HTTPException(
+                status_code=504,
+                detail=f"{provider_label} task generation timed out.",
+            ) from error
     except httpx.RequestError as error:
         status_code = 502 if provider in {"openrouter", "antigravity"} else 503
         detail = (
@@ -560,6 +583,23 @@ async def _request_chat_completions(
         else:
             auth_detail = "Ollama rejected the request. Check the configured Ollama URL and server settings."
         raise HTTPException(status_code=503, detail=auth_detail)
+    if provider == "antigravity" and (response.status_code == 429 or response.status_code >= 500):
+        for fallback_model in ("gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"):
+            if fallback_model == model:
+                continue
+            try:
+                fallback_resp = await _post_completion(
+                    use_schema=used_schema,
+                    reasoning_override=initial_reasoning,
+                    model_override=fallback_model,
+                )
+                if used_schema and fallback_resp.status_code in {400, 422}:
+                    fallback_resp = await _post_completion(use_schema=False, model_override=fallback_model)
+                if fallback_resp.status_code != 429 and fallback_resp.status_code < 500:
+                    response = fallback_resp
+                    break
+            except (httpx.TimeoutException, httpx.RequestError):
+                continue
     if response.status_code == 429:
         raise HTTPException(
             status_code=503,

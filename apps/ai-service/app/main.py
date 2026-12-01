@@ -28,8 +28,10 @@ from app.task_factory import (
     generate_task_suggestions,
 )
 from app.reference_factory import (
+    BuildRepairRequest,
     ReferenceGenerationRequest,
     generate_reference_solution,
+    repair_reference_build,
 )
 from app.context_generator import (
     DEFAULT_NEMOTRON_MODEL,
@@ -181,6 +183,28 @@ async def generate_reference(request: ReferenceGenerationRequest) -> dict:
                     detail="A reference repository path is outside the configured scan root.",
                 ) from error
     return await generate_reference_solution(request)
+
+
+@app.post("/api/v1/references/repair-build")
+async def repair_reference_build_endpoint(request: BuildRepairRequest) -> dict:
+    scan_root = os.getenv("REPOSITORY_SCAN_ROOT", "").strip()
+    if scan_root:
+        allowed_root = Path(scan_root).resolve()
+        for repository in request.repositories:
+            repo_path = Path(repository.repository_path).resolve()
+            if not repo_path.exists() or not repo_path.is_dir():
+                raise HTTPException(
+                    status_code=422,
+                    detail="A reference repository path is unavailable.",
+                )
+            try:
+                repo_path.relative_to(allowed_root)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="A reference repository path is outside the configured scan root.",
+                ) from error
+    return await repair_reference_build(request)
 
 
 @app.post("/api/v1/analysis/features")

@@ -80,6 +80,17 @@ class ReferenceGenerationRequest(BaseModel):
     repositories: list[RepositoryContextInput] = Field(min_length=1, max_length=10)
 
 
+class BuildRepairRequest(BaseModel):
+    operation_id: str
+    provider: TaskProvider
+    task: ReferenceTaskInput
+    repositories: list[RepositoryContextInput] = Field(min_length=1, max_length=10)
+    current_patches: list[GeneratedRepositoryPatch] = Field(min_length=1, max_length=10)
+    build_command: str = Field(min_length=1, max_length=500)
+    error_logs: str = Field(min_length=1, max_length=20000)
+    modified_sources: list[dict[str, str]] = Field(default_factory=list, max_length=20)
+
+
 class ImplementationPlanItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -944,4 +955,158 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
             "tests": "not_run",
             "execution_mode": "not_run",
         },
+    }
+
+
+def _extract_error_windows(
+    error_logs: str,
+    sources: list[dict[str, Any]],
+    radius: int = 70,
+) -> list[dict[str, Any]]:
+    line_hits = [int(m) for m in re.findall(r":(\d+):\d+\s*-\s*error\b|:(\d+)\b", error_logs) for m in m if m]
+    windows: list[dict[str, Any]] = []
+    for src in sources:
+        content = src.get("content")
+        if not isinstance(content, str) or not content:
+            continue
+        lines = content.splitlines()
+        if len(content) <= 12000 or not line_hits:
+            windows.append({
+                "file_path": src.get("file_path"),
+                "start_line": 1,
+                "end_line": min(len(lines), 250),
+                "excerpt": "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines[:250])),
+            })
+            continue
+        seen_ranges: list[tuple[int, int]] = []
+        for hit in sorted(set(line_hits)):
+            if hit < 1 or hit > len(lines):
+                continue
+            start = max(1, hit - radius)
+            end = min(len(lines), hit + radius)
+            if seen_ranges and start <= seen_ranges[-1][1] + 10:
+                seen_ranges[-1] = (seen_ranges[-1][0], max(seen_ranges[-1][1], end))
+            else:
+                seen_ranges.append((start, end))
+        for start, end in seen_ranges[:4]:
+            windows.append({
+                "file_path": src.get("file_path"),
+                "start_line": start,
+                "end_line": end,
+                "excerpt": "\n".join(f"{i + 1}: {lines[i]}" for i in range(start - 1, end)),
+            })
+    return windows
+
+
+async def repair_reference_build(request: BuildRepairRequest) -> dict[str, Any]:
+    api_key, model, base_url = resolve_provider_settings(request.provider)
+    output_token_budget = int(_env_setting("REFERENCE_OUTPUT_TOKEN_BUDGET", "16000"))
+    allowed_repository_ids = {repository.repository_id for repository in request.repositories}
+    repo_dicts = [repository.model_dump() for repository in request.repositories]
+
+    patch_paths = list(dict.fromkeys(
+        path
+        for patch in request.current_patches
+        for source, target in re.findall(r"^diff --git a/(.+?) b/(.+?)$", patch.patch_diff, flags=re.MULTILINE)
+        for path in (source, target)
+        if _safe_relative_path(path)
+    ))
+    loaded_sources, _ = load_target_sources(repo_dicts, patch_paths)
+
+    modified_windows = _extract_error_windows(request.error_logs, request.modified_sources)
+    baseline_windows = _extract_error_windows(request.error_logs, loaded_sources)
+
+    repair_prompt = (
+        "The reference implementation you generated failed repository build validation.\n\n"
+        "Analyze the provided compilation errors and modified source files.\n\n"
+        "Requirements:\n"
+        "- Identify the root cause rather than fixing cascading errors individually.\n"
+        "- Preserve the original task requirements.\n"
+        "- Follow the repository's existing implementation patterns.\n"
+        "- Do not remove existing functionality.\n"
+        "- Do not modify build configurations to bypass errors.\n"
+        "- Do not disable TypeScript type checking.\n"
+        "- Return only a JSON object with a corrected `modifications` array against the baseline source files.\n"
+        "- Anchor `search` blocks on exact lines from the Baseline source excerpts below (not the broken modified lines).\n"
+        "- For `operation: \"insert\"`, `replace` must contain ONLY the new lines to add (do NOT repeat `search` inside `replace`); if you include existing lines in `replace`, use `operation: \"replace\"`.\n"
+        "- If a TypeScript error mentions `CheckFn` or `ParsePayload`, `this.check((payload) => void)` receives `ParsePayload` (`payload.value`, `payload.issues.push(...)`) and returns `void` — use `this.refine((val) => boolean, params)` for boolean predicates.\n\n"
+        f"Original task requirements: {request.task.model_dump_json()}\n"
+        f"Every repository_id must be selected from {json.dumps(sorted(allowed_repository_ids))}.\n"
+        f"Build command: {request.build_command}\n"
+        f"Compilation error logs:\n{request.error_logs[:12000]}\n\n"
+        f"Current implementation diff:\n{json.dumps([p.model_dump() for p in request.current_patches], ensure_ascii=False)[:24000]}\n\n"
+        f"Modified source excerpts around error lines:\n{json.dumps(modified_windows, ensure_ascii=False)[:40000]}\n\n"
+        f"Baseline target source excerpts (exact text to anchor `search` blocks):\n{json.dumps(baseline_windows, ensure_ascii=False)[:40000]}"
+    )
+
+    response_schema = _modification_repair_response_schema(allowed_repository_ids)
+    timeout = 1200.0 if request.provider == "ollama" else 180.0
+    response_text = await _request_chat_completions(
+        request.provider,
+        base_url,
+        model,
+        repair_prompt,
+        output_token_budget,
+        api_key,
+        response_schema,
+        timeout_seconds=timeout,
+    )
+    try:
+        repair_output = ModificationRepairOutput.model_validate(_extract_json(response_text))
+    except ValidationError as error:
+        invalid_fields = ", ".join(
+            f"{'.'.join(str(part) for part in issue['loc']) or '<root>'} ({issue['type']})"
+            for issue in error.errors()[:5]
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"The AI provider returned an invalid build repair. Invalid fields: {invalid_fields}.",
+        ) from error
+
+    validation_result = validate_and_apply_modifications(repo_dicts, repair_output.modifications)
+    if not validation_result["valid"]:
+        anchor_retry_prompt = (
+            repair_prompt
+            + "\n\nPATCH ANCHOR CORRECTION: Your previous `modifications` failed patch validation:\n"
+            + json.dumps([
+                {k: v for k, v in err.items() if k != "actual_content"}
+                for err in validation_result["errors"][:5]
+            ], ensure_ascii=False)
+            + "\nInclude more surrounding lines from the Baseline source excerpts so every `search` block matches exactly once."
+        )
+        anchor_retry_text = await _request_chat_completions(
+            request.provider,
+            base_url,
+            model,
+            anchor_retry_prompt,
+            output_token_budget,
+            api_key,
+            response_schema,
+            timeout_seconds=timeout,
+        )
+        try:
+            repair_output = ModificationRepairOutput.model_validate(_extract_json(anchor_retry_text))
+        except ValidationError as error:
+            invalid_fields = ", ".join(
+                f"{'.'.join(str(part) for part in issue['loc']) or '<root>'} ({issue['type']})"
+                for issue in error.errors()[:5]
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"The AI provider returned an invalid build repair. Invalid fields: {invalid_fields}.",
+            ) from error
+        validation_result = validate_and_apply_modifications(repo_dicts, repair_output.modifications)
+        if not validation_result["valid"]:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Build repair modifications failed patch validation: {validation_result['errors'][0]['message']}",
+            )
+
+    return {
+        "operation_id": request.operation_id,
+        "status": "repaired",
+        "provider": request.provider,
+        "model": model,
+        "modifications": validation_result["modifications"],
+        "patches": validation_result["patches"],
     }
