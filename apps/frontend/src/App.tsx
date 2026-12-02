@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { LeaderboardPage } from './components/LeaderboardPage';
+import { HarborRunDetailsPage } from './components/HarborRunDetailsPage';
 import { HARBOR_INSTALLED_AGENTS } from './components/harborAgents';
 import {
   type ReferenceArtifactsData,
@@ -306,6 +307,7 @@ function Shell() {
           <Route path="/tasks" element={<TaskLibraryPage />} />
           <Route path="/benchmarks" element={<BenchmarksPage />} />
           <Route path="/leaderboard" element={<LeaderboardPage apiUrl={apiUrl} />} />
+          <Route path="/leaderboard/runs/:jobId" element={<HarborRunDetailsPage apiUrl={apiUrl} />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/analysis/:analysisId" element={<AnalysisPage />} />

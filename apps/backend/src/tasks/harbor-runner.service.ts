@@ -402,6 +402,7 @@ export class HarborRunnerService {
 
   async getRunArtifacts(jobId: string): Promise<{
     jobId: string;
+    containerName: string | null;
     gitDiff: string;
     changedFiles: string[];
     files: Array<{ path: string; size: number; content: string }>;
@@ -468,7 +469,29 @@ export class HarborRunnerService {
       gitDiff = fallbackDiff;
     }
 
-    return { jobId, gitDiff, changedFiles, files };
+    let containerName: string | null = null;
+    try {
+      const runnerUrl = this.config.get<string>('HARBOR_RUNNER_URL', 'http://harbor:8020').replace(/\/+$/, '');
+      const liveRes = await undiciRequest(`${runnerUrl}/runs/${jobId}/live-logs`, { method: 'GET' });
+      if (liveRes.statusCode >= 200 && liveRes.statusCode < 300) {
+        const liveBody = (await liveRes.body.json()) as {
+          container_name?: string | null;
+          files?: Array<{ path: string; size: number; content: string }>;
+        };
+        containerName = typeof liveBody.container_name === 'string' ? liveBody.container_name : null;
+        if (Array.isArray(liveBody.files)) {
+          for (const liveFile of liveBody.files) {
+            if (liveFile?.path && typeof liveFile.content === 'string') {
+              files.unshift(liveFile);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore if harbor container is offline.
+    }
+
+    return { jobId, containerName, gitDiff, changedFiles, files };
   }
 
   private extractChangesFromLogs(

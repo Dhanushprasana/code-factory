@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { FileCode2, Play, RefreshCw, Trophy, X } from 'lucide-react';
+import { FileCode2, Play, RefreshCw, Trophy } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 
 export interface HarborAgentSummary {
   id: string;
@@ -48,6 +49,7 @@ export function LeaderboardPage({
 }: {
   apiUrl: string;
 }) {
+  const navigate = useNavigate();
   const [agents, setAgents] = useState<HarborAgentSummary[]>([]);
   const [packages, setPackages] = useState<HarborPackageItem[]>([]);
   const [runs, setRuns] = useState<HarborRunEntry[]>([]);
@@ -57,48 +59,6 @@ export function LeaderboardPage({
   const [runningRequest, setRunningRequest] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [inspectRun, setInspectRun] = useState<HarborRunEntry | null>(null);
-  const [inspectArtifacts, setInspectArtifacts] = useState<{
-    jobId: string;
-    gitDiff: string;
-    changedFiles?: string[];
-    files: Array<{ path: string; size: number; content: string }>;
-  } | null>(null);
-  const [inspectLoading, setInspectLoading] = useState(false);
-  const [inspectTab, setInspectTab] = useState<'diff' | 'logs'>('diff');
-  const [selectedLogPath, setSelectedLogPath] = useState<string>('');
-
-  const openRunArtifacts = async (run: HarborRunEntry) => {
-    setInspectRun(run);
-    setInspectArtifacts(null);
-    setInspectTab('diff');
-    setSelectedLogPath('');
-    setInspectLoading(true);
-    try {
-      const res = await fetch(`${apiUrl}/harbor/runs/${run.jobId}/artifacts`);
-      if (res.ok) {
-        const data = (await res.json()) as {
-          jobId: string;
-          gitDiff: string;
-          changedFiles?: string[];
-          files: Array<{ path: string; size: number; content: string }>;
-        };
-        setInspectArtifacts(data);
-        const preferred = data.files?.find(f => f.path.endsWith('verifier/test-stdout.txt'))
-          ?? data.files?.find(f => f.path.endsWith('exception.txt'))
-          ?? data.files?.find(f => f.path === 'runner.log')
-          ?? data.files?.[0];
-        if (preferred) {
-          setSelectedLogPath(preferred.path);
-        }
-        if (!data.gitDiff && preferred) {
-          setInspectTab('logs');
-        }
-      }
-    } finally {
-      setInspectLoading(false);
-    }
-  };
 
   const loadData = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -406,7 +366,7 @@ export function LeaderboardPage({
                       <button
                         type="button"
                         className="secondary-button compact-button"
-                        onClick={() => openRunArtifacts(run)}
+                        onClick={() => navigate(`/leaderboard/runs/${encodeURIComponent(run.jobId)}`)}
                       >
                         <FileCode2 size={12} /> View Diff &amp; Logs
                       </button>
@@ -418,129 +378,6 @@ export function LeaderboardPage({
             </table>
           </div>
         </section>
-      )}
-
-      {inspectRun && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={() => setInspectRun(null)}>
-          <div
-            className="modal"
-            style={{ width: 'min(960px, calc(100vw - 32px))', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Harbor run artifacts"
-            onMouseDown={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <div>
-                <span className="eyebrow">{inspectRun.jobId}</span>
-                <h2>{inspectRun.agentName} · {inspectRun.modelName}</h2>
-              </div>
-              <button className="icon-button" onClick={() => setInspectRun(null)} aria-label="Close">
-                <X size={18} />
-              </button>
-            </div>
-            {inspectLoading ? (
-              <div className="empty-state compact">Loading agent diff and logs…</div>
-            ) : !inspectArtifacts ? (
-              <div className="empty-state compact">Could not load artifacts for this run.</div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1, gap: '10px' }}>
-                <div className="filter-pills" role="tablist" aria-label="Artifact view">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={inspectTab === 'diff'}
-                    className={`pill-button ${inspectTab === 'diff' ? 'active' : ''}`}
-                    onClick={() => setInspectTab('diff')}
-                  >
-                    Diff ({inspectArtifacts.changedFiles?.length ?? 0} files)
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={inspectTab === 'logs'}
-                    className={`pill-button ${inspectTab === 'logs' ? 'active' : ''}`}
-                    onClick={() => setInspectTab('logs')}
-                  >
-                    Test Results &amp; Logs ({inspectArtifacts.files?.length ?? 0})
-                  </button>
-                </div>
-
-                {inspectTab === 'diff' ? (
-                  <>
-                    <div className="diff-file-tabs">
-                      <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#475467', alignSelf: 'center', marginRight: '6px' }}>
-                        Changed files:
-                      </span>
-                      {inspectArtifacts.changedFiles?.length ? (
-                        inspectArtifacts.changedFiles.map(filePath => (
-                          <span key={filePath} className="diff-file-tab selected" style={{ cursor: 'default' }}>
-                            <code>{filePath}</code>
-                          </span>
-                        ))
-                      ) : (
-                        <span style={{ fontSize: '0.82rem', color: '#667085', alignSelf: 'center' }}>
-                          None detected
-                        </span>
-                      )}
-                    </div>
-                    <div className="solve-script-viewer" style={{ flex: 1, maxHeight: '55vh' }}>
-                      {inspectArtifacts.gitDiff ? (
-                        inspectArtifacts.gitDiff.split('\n').map((line, idx) => (
-                          <div
-                            className={`diff-line ${line.startsWith('+') && !line.startsWith('+++') ? 'diff-line-add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-line-delete' : ''}`}
-                            style={{ background: line.startsWith('+') && !line.startsWith('+++') ? 'rgba(18, 183, 106, 0.16)' : line.startsWith('-') && !line.startsWith('---') ? 'rgba(240, 68, 56, 0.16)' : undefined, color: '#eaecf0', gridTemplateColumns: '40px minmax(0, 1fr)' }}
-                            key={idx}
-                          >
-                            <span className="solve-line-number">{idx + 1}</span>
-                            <code>{line || ' '}</code>
-                          </div>
-                        ))
-                      ) : (
-                        <div className="empty-state compact" style={{ color: '#98a2b3' }}>
-                          {inspectArtifacts.changedFiles?.length
-                            ? 'Diff patch unavailable (trial container was removed), but the changed files are listed above.'
-                            : 'No workspace changes captured for this run.'}
-                        </div>
-                      )}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="diff-file-tabs" style={{ overflowX: 'auto', flexWrap: 'wrap' }}>
-                      {(inspectArtifacts.files ?? []).map(file => {
-                        const label = file.path.replace(/^runs\/[^/]+\/[^/]+\//, '');
-                        return (
-                          <button
-                            key={file.path}
-                            type="button"
-                            className={`diff-file-tab ${selectedLogPath === file.path ? 'selected' : ''}`}
-                            onClick={() => setSelectedLogPath(file.path)}
-                          >
-                            <code>{label}</code>
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="solve-script-viewer" style={{ flex: 1, maxHeight: '55vh', padding: '12px' }}>
-                      {(() => {
-                        const activeFile = inspectArtifacts.files?.find(f => f.path === selectedLogPath) ?? inspectArtifacts.files?.[0];
-                        if (!activeFile) {
-                          return <div className="empty-state compact" style={{ color: '#98a2b3' }}>No log or test files found for this run.</div>;
-                        }
-                        return (
-                          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#eaecf0', fontSize: '0.8rem', lineHeight: 1.5 }}>
-                            {activeFile.content || '(empty file)'}
-                          </pre>
-                        );
-                      })()}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
       )}
     </div>
   );

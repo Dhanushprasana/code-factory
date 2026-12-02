@@ -445,6 +445,24 @@ export class HarborPackageService {
     ].join('\n');
   }
 
+  private toVerboseTestCommand(cmd: string): string {
+    const trimmed = cmd.trim();
+    if (!trimmed) return trimmed;
+    if (/^nub\s+run\s+test\b/.test(trimmed) && !trimmed.includes('--reporter')) {
+      return `${trimmed} -- --reporter=verbose`;
+    }
+    if (/\bvitest\b/.test(trimmed) && !trimmed.includes('--reporter')) {
+      return `${trimmed} --reporter=verbose`;
+    }
+    if (/\bjest\b/.test(trimmed) && !trimmed.includes('--verbose')) {
+      return `${trimmed} --verbose`;
+    }
+    if (/\bpytest\b/.test(trimmed) && !/\s(-v|--verbose)\b/.test(trimmed)) {
+      return `${trimmed} -v`;
+    }
+    return trimmed;
+  }
+
   private renderTestScript(
     testCommands: string[],
     extraTestFiles: string[],
@@ -459,20 +477,24 @@ export class HarborPackageService {
     if (extraTestFiles.length > 0) {
       lines.push('if [ -d /tests/files ]; then cp -r /tests/files/. /workspace/; fi');
     }
-    const commands = testCommands.length ? testCommands : ['echo "No test command configured"'];
+    const commands = (testCommands.length ? testCommands : ['echo "No test command configured"'])
+      .map((cmd) => this.toVerboseTestCommand(cmd));
     lines.push('set +e');
     lines.push('STATUS=0');
     for (const cmd of buildCommands) {
+      lines.push(`echo "=== [Harbor Verifier] Build: ${cmd.replace(/"/g, '\\"')} ==="`);
       lines.push(`${cmd} || STATUS=$?`);
     }
     if (buildCommands.length > 0) {
       lines.push('if [ "$STATUS" -eq 0 ]; then');
       for (const cmd of commands) {
+        lines.push(`  echo "=== [Harbor Verifier] Test: ${cmd.replace(/"/g, '\\"')} ==="`);
         lines.push(`  ${cmd} || STATUS=$?`);
       }
       lines.push('fi');
     } else {
       for (const cmd of commands) {
+        lines.push(`echo "=== [Harbor Verifier] Test: ${cmd.replace(/"/g, '\\"')} ==="`);
         lines.push(`${cmd} || STATUS=$?`);
       }
     }

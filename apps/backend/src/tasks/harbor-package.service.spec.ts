@@ -155,7 +155,7 @@ describe('HarborPackageService', () => {
 
       const testSh = details.files.find((f) => f.path === 'tests/test.sh')?.content ?? '';
       expect(testSh).toContain('nub run build || STATUS=$?');
-      expect(testSh).toContain('nub run test || STATUS=$?');
+      expect(testSh).toContain('nub run test -- --reporter=verbose || STATUS=$?');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

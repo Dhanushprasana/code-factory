@@ -221,9 +221,105 @@ def start_run(request: RunJobRequest) -> dict[str, Any]:
     return {"job_id": request.job_id, "status": "running"}
 
 
+def _find_trial_container_for_job(job_dir: Path) -> str | None:
+    runs_dir = job_dir / "runs"
+    if runs_dir.is_dir():
+        for run_dir in runs_dir.iterdir():
+            if not run_dir.is_dir():
+                continue
+            for trial_dir in run_dir.iterdir():
+                if trial_dir.is_dir():
+                    found = _find_trial_container(trial_dir.name)
+                    if found:
+                        return found
+
+    meta_path = job_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+            pkg_id = meta.get("packageId")
+            if isinstance(pkg_id, str) and len(pkg_id) >= 12:
+                found = _find_trial_container(pkg_id[:24])
+                if found:
+                    return found
+        except Exception:
+            pass
+    return None
+
+
 @app.get("/runs/{job_id}/diff")
 def get_run_diff(job_id: str) -> dict[str, str]:
     job_dir = _safe_job_dir(job_id)
     if not job_dir.is_dir():
         raise HTTPException(status_code=404, detail="Harbor job not found.")
     return {"job_id": job_id, "git_diff": _capture_trial_git_diff(job_dir)}
+
+
+@app.get("/runs/{job_id}/live-logs")
+def get_run_live_logs(job_id: str) -> dict[str, Any]:
+    job_dir = _safe_job_dir(job_id)
+    if not job_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Harbor job not found.")
+
+    container_name = _find_trial_container_for_job(job_dir)
+    live_files: list[dict[str, Any]] = []
+    if not container_name:
+        return {"job_id": job_id, "container_name": None, "files": live_files}
+
+    # Capture container stdout/stderr + live /logs files inside the running trial container
+    try:
+        dlogs = subprocess.run(
+            ["docker", "logs", "--tail", "200", container_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        combined = (dlogs.stdout or "") + (dlogs.stderr or "")
+        if combined.strip():
+            live_files.append({
+                "path": "live/docker-logs.txt",
+                "size": len(combined.encode("utf-8", errors="replace")),
+                "content": combined,
+            })
+    except Exception:
+        pass
+
+    try:
+        probe = subprocess.run(
+            [
+                "docker", "exec", container_name, "sh", "-c",
+                "for f in /logs/verifier/test-stdout.txt /logs/verifier/test-stderr.txt /logs/verifier/reward.txt /logs/agent/*.jsonl /logs/agent/*.txt /logs/agent/*.err; do "
+                "[ -f \"$f\" ] && echo \"__FILE__:$f\" && tail -c 163840 \"$f\" && echo \"\"; "
+                "done",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if probe.returncode == 0 and probe.stdout:
+            current_path: str | None = None
+            chunks: list[str] = []
+            for line in probe.stdout.splitlines(keepends=True):
+                if line.startswith("__FILE__:"):
+                    if current_path is not None:
+                        text = "".join(chunks)
+                        live_files.append({
+                            "path": f"live{current_path}",
+                            "size": len(text.encode("utf-8", errors="replace")),
+                            "content": text,
+                        })
+                    current_path = line[len("__FILE__:"):].strip()
+                    chunks = []
+                else:
+                    chunks.append(line)
+            if current_path is not None:
+                text = "".join(chunks)
+                live_files.append({
+                    "path": f"live{current_path}",
+                    "size": len(text.encode("utf-8", errors="replace")),
+                    "content": text,
+                })
+    except Exception:
+        pass
+
+    return {"job_id": job_id, "container_name": container_name, "files": live_files}
