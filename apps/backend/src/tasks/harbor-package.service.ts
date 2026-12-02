@@ -150,8 +150,11 @@ export class HarborPackageService {
       const solveSh = (reference.solveScript || this.fallbackSolveScript(reference)).replace(/\r\n/g, '\n');
 
       const workspaceRepos = (
-        reference.validation?.workspace as { repositories?: Array<{ test_commands?: string[] }> } | undefined
+        reference.validation?.workspace as {
+          repositories?: Array<{ build_commands?: string[]; test_commands?: string[] }>;
+        } | undefined
       )?.repositories ?? [];
+      const detectedBuildCommands = workspaceRepos.flatMap((repo) => repo.build_commands ?? []);
       const detectedTestCommands = workspaceRepos.flatMap((repo) => repo.test_commands ?? []);
 
       const writtenTestFiles: string[] = [];
@@ -171,7 +174,7 @@ export class HarborPackageService {
         writtenTestFiles.push(filePath);
       }
 
-      const testSh = this.renderTestScript(detectedTestCommands, writtenTestFiles);
+      const testSh = this.renderTestScript(detectedTestCommands, writtenTestFiles, detectedBuildCommands);
 
       await Promise.all([
         fs.promises.writeFile(path.join(stagingDir, 'instruction.md'), instructionMd, 'utf8'),
@@ -331,7 +334,8 @@ export class HarborPackageService {
   }
 
   private renderDockerfile(repoPath: string | null): string {
-    const hasPkgJson = repoPath ? fs.existsSync(path.join(repoPath, 'package.json')) : false;
+    const pkgJsonPath = repoPath ? path.join(repoPath, 'package.json') : null;
+    const hasPkgJson = pkgJsonPath ? fs.existsSync(pkgJsonPath) : false;
     const hasYarn = repoPath ? fs.existsSync(path.join(repoPath, 'yarn.lock')) : false;
     const hasPnpm = repoPath ? fs.existsSync(path.join(repoPath, 'pnpm-lock.yaml')) : false;
     const hasPy = repoPath
@@ -339,10 +343,49 @@ export class HarborPackageService {
       : false;
     const hasGo = repoPath ? fs.existsSync(path.join(repoPath, 'go.mod')) : false;
 
-    if (hasPkgJson) {
-      const installCmd = hasYarn
+    if (hasPkgJson && pkgJsonPath) {
+      let declaredManager = '';
+      let nubVersion = '0.8.3';
+      try {
+        const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { packageManager?: unknown };
+        if (typeof pkgJson.packageManager === 'string') {
+          const [name, rawVersion] = pkgJson.packageManager.split('@');
+          declaredManager = name.trim();
+          if (declaredManager === 'nub' && rawVersion && /^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.]+)?$/.test(rawVersion.trim())) {
+            nubVersion = rawVersion.trim();
+          }
+        }
+      } catch {
+        // Fall back to lockfile detection if package.json cannot be parsed.
+      }
+
+      if (declaredManager === 'nub') {
+        return [
+          'FROM node:22-bookworm-slim',
+          '',
+          'RUN apt-get update && apt-get install -y --no-install-recommends bash curl git python3 ca-certificates \\',
+          '    && rm -rf /var/lib/apt/lists/*',
+          '',
+          'RUN arch="$(dpkg --print-architecture)" \\',
+          '    && case "$arch" in amd64) nub_arch="x64";; arm64) nub_arch="arm64";; *) echo "Unsupported arch: $arch" >&2; exit 1;; esac \\',
+          '    && mkdir -p /opt/nub \\',
+          `    && curl -fsSL "https://github.com/nubjs/nub/releases/download/v${nubVersion}/nub-linux-\${nub_arch}.tar.gz" -o /tmp/nub.tar.gz \\`,
+          '    && tar -xzf /tmp/nub.tar.gz -C /opt/nub \\',
+          '    && rm -f /tmp/nub.tar.gz \\',
+          '    && chmod +x /opt/nub/bin/nub \\',
+          '    && ln -sf /opt/nub/bin/nub /usr/local/bin/nub',
+          '',
+          'WORKDIR /workspace',
+          'COPY repo/ /workspace/',
+          'RUN nub install',
+          'RUN git init -q && git config user.email "harbor@local" && git config user.name "Harbor" && git add -A && git commit -q -m "baseline"',
+          '',
+        ].join('\n');
+      }
+
+      const installCmd = declaredManager === 'yarn' || (!declaredManager && hasYarn)
         ? 'yarn install --frozen-lockfile'
-        : hasPnpm
+        : declaredManager === 'pnpm' || (!declaredManager && hasPnpm)
           ? 'corepack enable && pnpm install --frozen-lockfile'
           : 'npm install';
       return [
@@ -402,7 +445,11 @@ export class HarborPackageService {
     ].join('\n');
   }
 
-  private renderTestScript(testCommands: string[], extraTestFiles: string[]): string {
+  private renderTestScript(
+    testCommands: string[],
+    extraTestFiles: string[],
+    buildCommands: string[] = [],
+  ): string {
     const lines = [
       '#!/usr/bin/env bash',
       'set -euo pipefail',
@@ -415,8 +462,19 @@ export class HarborPackageService {
     const commands = testCommands.length ? testCommands : ['echo "No test command configured"'];
     lines.push('set +e');
     lines.push('STATUS=0');
-    for (const cmd of commands) {
+    for (const cmd of buildCommands) {
       lines.push(`${cmd} || STATUS=$?`);
+    }
+    if (buildCommands.length > 0) {
+      lines.push('if [ "$STATUS" -eq 0 ]; then');
+      for (const cmd of commands) {
+        lines.push(`  ${cmd} || STATUS=$?`);
+      }
+      lines.push('fi');
+    } else {
+      for (const cmd of commands) {
+        lines.push(`${cmd} || STATUS=$?`);
+      }
     }
     lines.push('set -e');
     lines.push('if [ "$STATUS" -eq 0 ]; then echo 1 > /logs/verifier/reward.txt; else echo 0 > /logs/verifier/reward.txt; fi');

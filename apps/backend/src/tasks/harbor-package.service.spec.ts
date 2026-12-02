@@ -92,4 +92,72 @@ describe('HarborPackageService', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('installs nub and runs nub install in Dockerfile when packageManager is nub', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'harbor-pkg-nub-'));
+    const repoDir = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'package.json'),
+      JSON.stringify({ name: 'demo-nub', packageManager: 'nub@0.8.3', scripts: { test: 'nub run test' } }),
+    );
+    fs.writeFileSync(path.join(repoDir, 'pnpm-lock.yaml'), '');
+
+    const task: Record<string, any> = {
+      id: 'task-nub',
+      currentVersion: 1,
+      title: 'Nub task',
+      description: 'Test nub support.',
+      category: 'feature',
+      difficulty: 'medium',
+      status: 'draft',
+      requirements: [],
+      acceptanceCriteria: [],
+      constraints: [],
+      baselineManifest: [{ repositoryId: 'repo-1', snapshotId: 'snap-1', commitSha: 'abc123' }],
+      updatedAt: new Date(),
+    };
+
+    const reference: Record<string, any> = {
+      id: 'ref-nub',
+      taskId: 'task-nub',
+      version: 1,
+      status: 'approved',
+      solveScript: '#!/usr/bin/env bash\nset -euo pipefail\n',
+      patches: [{ repository_id: 'repo-1', patch_diff: '' }],
+      tests: [],
+      validation: {
+        workspace: {
+          repositories: [{ build_commands: ['nub run build'], test_commands: ['nub run test'] }],
+        },
+      },
+    };
+
+    const service = new HarborPackageService(
+      { findOneBy: jest.fn().mockResolvedValue(task), find: jest.fn().mockResolvedValue([task]), save: jest.fn(async (v) => v) } as any,
+      { findOne: jest.fn().mockResolvedValue(reference), findOneBy: jest.fn().mockResolvedValue(reference) } as any,
+      {
+        createQueryBuilder: jest.fn(() => ({
+          addSelect: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          getOne: jest.fn().mockResolvedValue({ checkoutPath: repoDir }),
+        })),
+      } as any,
+    );
+    (service as any).storagePath = tmpRoot;
+
+    try {
+      const details = await service.finalizeTask('task-nub');
+      const dockerfile = details.files.find((f) => f.path === 'environment/Dockerfile')?.content ?? '';
+      expect(dockerfile).toContain('nub-linux-${nub_arch}.tar.gz');
+      expect(dockerfile).toContain('RUN nub install');
+      expect(dockerfile).not.toContain('pnpm install');
+
+      const testSh = details.files.find((f) => f.path === 'tests/test.sh')?.content ?? '';
+      expect(testSh).toContain('nub run build || STATUS=$?');
+      expect(testSh).toContain('nub run test || STATUS=$?');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
