@@ -242,10 +242,12 @@ export class AnalysisService {
       ) {
         throw new Error('AI service returned an invalid or incomplete analysis response.');
       }
-      analysis.summary = result.summary;
+      analysis.summary = {
+        ...result.summary,
+        ...(llmConfigId ? { requested_llm_config_id: llmConfigId } : {}),
+      };
       analysis.report = result.report;
       analysis.warnings = Array.isArray(result.warnings) ? result.warnings : [];
-      analysis.status = 'completed';
       analysis.errorMessage = null;
       await this.analyses.save(analysis);
       if (this.vectorContext) {
@@ -266,12 +268,13 @@ export class AnalysisService {
                 await this.extractFeaturesWithLlm(analysis.id, {
                   llmConfigId: selectedLlm.id,
                   provider: selectedLlm.provider,
+                  allowWhileRunning: true,
                 });
               } catch (featureError) {
+                const msg = featureError instanceof Error ? featureError.message : String(featureError);
+                analysis.warnings = [...analysis.warnings, `AI feature descriptions could not be generated: ${msg}`];
                 this.logger.warn(
-                  `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${
-                    featureError instanceof Error ? featureError.message : String(featureError)
-                  }`,
+                  `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${msg}`,
                 );
               }
             }
@@ -297,12 +300,13 @@ export class AnalysisService {
                     : 'openrouter';
                 await this.extractFeaturesWithLlm(analysis.id, {
                   provider: autoProvider,
+                  allowWhileRunning: true,
                 });
               } catch (featureError) {
+                const msg = featureError instanceof Error ? featureError.message : String(featureError);
+                analysis.warnings = [...analysis.warnings, `AI feature descriptions could not be generated: ${msg}`];
                 this.logger.warn(
-                  `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${
-                    featureError instanceof Error ? featureError.message : String(featureError)
-                  }`,
+                  `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${msg}`,
                 );
               }
             }
@@ -315,6 +319,11 @@ export class AnalysisService {
           );
         }
       }
+
+      await this.analyses.update(
+        { id: analysis.id },
+        { status: 'completed', errorMessage: null, warnings: analysis.warnings },
+      );
 
       try {
         await this.analysisQueue.add(
@@ -341,10 +350,12 @@ export class AnalysisService {
 
   async extractFeaturesWithLlm(
     analysisId: string,
-    input: { provider?: unknown; llmConfigId?: unknown } | null = {},
+    input: { provider?: unknown; llmConfigId?: unknown; allowWhileRunning?: boolean } | null = {},
   ) {
     const analysis = await this.findAnalysis(analysisId);
-    if (analysis.status !== 'completed' || !analysis.summary || !analysis.report) {
+    const validStatus = analysis.status === 'completed'
+      || (input?.allowWhileRunning && analysis.status === 'running');
+    if (!validStatus || !analysis.summary || !analysis.report) {
       throw new BadRequestException('Repository analysis must be completed before extracting AI features.');
     }
     if (!this.vectorContext) {
@@ -509,6 +520,7 @@ export class AnalysisService {
       ai_feature_inventory: featureInventory,
       ai_features_provider: payload.provider ?? provider,
       ai_features_model: payload.model ?? null,
+      ai_features_llm_config_id: resolvedLlm?.id ?? null,
     };
     const nextReport = {
       ...analysis.report,

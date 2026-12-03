@@ -519,6 +519,27 @@ function AnalysisPage() {
     };
   }, [analysisId]);
 
+  useEffect(() => {
+    if (!analysis?.summary || !llmConfigs.length) return;
+    const summaryLlmId = typeof analysis.summary.ai_features_llm_config_id === 'string'
+      ? analysis.summary.ai_features_llm_config_id
+      : typeof analysis.summary.requested_llm_config_id === 'string'
+        ? analysis.summary.requested_llm_config_id
+        : '';
+    if (summaryLlmId && llmConfigs.some(cfg => cfg.id === summaryLlmId)) {
+      setSelectedFeatureLlmId(summaryLlmId);
+      return;
+    }
+    const modelName = typeof analysis.summary.ai_features_model === 'string' ? analysis.summary.ai_features_model : '';
+    const providerName = typeof analysis.summary.ai_features_provider === 'string' ? analysis.summary.ai_features_provider : '';
+    if (modelName) {
+      const matched = llmConfigs.find(cfg => cfg.model === modelName && (!providerName || cfg.provider === providerName));
+      if (matched) {
+        setSelectedFeatureLlmId(matched.id);
+      }
+    }
+  }, [analysis?.id, analysis?.summary?.ai_features_llm_config_id, analysis?.summary?.requested_llm_config_id, analysis?.summary?.ai_features_model, analysis?.summary?.ai_features_provider, llmConfigs]);
+
   const selectedAssociation = associations.find(item => item.repositoryId === repositoryId);
 
   const openAnalyzeModal = () => {
@@ -531,6 +552,10 @@ function AnalysisPage() {
     if (!selectedAssociation?.selectedCommitSha) return;
     setStarting(true);
     setError('');
+    setAnalyzeModalOpen(false);
+    if (chosenLlmConfigId) {
+      setSelectedFeatureLlmId(chosenLlmConfigId);
+    }
     try {
       const result = await request<AnalysisRecord>(
         `${apiUrl}/repositories/${selectedAssociation.repositoryId}/analyze`,
@@ -543,10 +568,6 @@ function AnalysisPage() {
           }),
         },
       );
-      if (chosenLlmConfigId) {
-        setSelectedFeatureLlmId(chosenLlmConfigId);
-      }
-      setAnalyzeModalOpen(false);
       navigate(`/analysis/${result.id}`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not start repository analysis.');
