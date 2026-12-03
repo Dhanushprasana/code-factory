@@ -649,8 +649,7 @@ def _find_matching_snippets(
             if any(not (end <= s or start >= e) for s, e in seen_ranges):
                 continue
             seen_ranges.append((start, end))
-            numbered = "\n".join(f"{n + 1}: {file_lines[n]}" for n in range(start, end))
-            snippets.append(numbered)
+            snippets.append("\n".join(file_lines[start:end]))
             if len(snippets) >= max_snippets:
                 return
 
@@ -700,6 +699,10 @@ def _sanitize_validation_errors_for_prompt(errors: list[dict[str, Any]]) -> list
             )
             if snippets:
                 entry["nearby_source_snippets"] = snippets
+            for candidate in search.splitlines():
+                if len(candidate.strip()) >= 10 and actual_content.count(candidate) == 1:
+                    entry["suggested_unique_anchor"] = candidate
+                    break
         sanitized.append(entry)
     return sanitized
 
@@ -954,6 +957,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
             + "Your previous modifications failed deterministic patch validation against the actual source files. "
             + "Return only a JSON object with a corrected `modifications` array. "
             + "Fix every validation error below using the exact original source files provided. "
+            + "IMPORTANT: For any 'search_not_found' error, DO NOT reuse the failing 'search' string from Previous modifications; copy a short 1-3 line unique 'search' anchor character-for-character from 'nearby_source_snippets' or the actual source file. "
             + "Preserve exact single or double quotes, whitespace, and unrelated existing code. "
             + task_prompt
             + f"Validation errors: {json.dumps(_sanitize_validation_errors_for_prompt(validation_result['errors']), ensure_ascii=False)}. "
