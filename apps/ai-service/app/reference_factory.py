@@ -31,7 +31,7 @@ from app.task_factory import (
 
 PATCH_REPAIR_SOURCE_FILE_LIMIT = 12000
 PATCH_REPAIR_SOURCE_TOTAL_LIMIT = 30000
-DEFAULT_MAX_REPAIR_ATTEMPTS = 2
+DEFAULT_MAX_REPAIR_ATTEMPTS = 3
 
 
 class ReferenceTaskInput(BaseModel):
@@ -625,6 +625,85 @@ def _validate_reference_output(
     return output
 
 
+def _find_matching_snippets(
+    actual_content: str,
+    search: str,
+    description: str = "",
+    context_lines: int = 22,
+    max_snippets: int = 3,
+) -> list[str]:
+    """Return bounded line-numbered snippets from actual_content near lines or symbols of search."""
+    if not actual_content or not search:
+        return []
+    file_lines = actual_content.splitlines()
+    needles = [line.strip() for line in search.splitlines() if len(line.strip()) >= 12]
+    if not needles:
+        needles = [line.strip() for line in search.splitlines() if line.strip()]
+    seen_ranges: list[tuple[int, int]] = []
+    snippets: list[str] = []
+
+    def _collect(line_indices: list[int]) -> None:
+        for idx in line_indices:
+            start = max(0, idx - context_lines)
+            end = min(len(file_lines), idx + context_lines + 1)
+            if any(not (end <= s or start >= e) for s, e in seen_ranges):
+                continue
+            seen_ranges.append((start, end))
+            numbered = "\n".join(f"{n + 1}: {file_lines[n]}" for n in range(start, end))
+            snippets.append(numbered)
+            if len(snippets) >= max_snippets:
+                return
+
+    for needle in needles:
+        _collect([idx for idx, line in enumerate(file_lines) if needle in line])
+        if len(snippets) >= max_snippets:
+            return snippets
+
+    if not snippets:
+        class_names = re.findall(r"\b([A-Z][A-Za-z0-9_]{2,})\b", f"{description} {search}")
+        class_start = 0
+        for cname in class_names:
+            for idx, line in enumerate(file_lines):
+                if re.match(rf"^\s*class\s+{re.escape(cname)}\b", line):
+                    class_start = idx
+                    break
+            if class_start:
+                break
+
+        attr_tokens = re.findall(r"\b(?:self|this)\.[A-Za-z_][A-Za-z0-9_]*|\bdef\s+[A-Za-z_][A-Za-z0-9_]*", search)
+        for token in attr_tokens:
+            _collect([
+                idx
+                for idx in range(class_start, len(file_lines))
+                if token in file_lines[idx]
+            ])
+            if len(snippets) >= max_snippets:
+                return snippets
+        if class_start and not snippets:
+            _collect([class_start])
+
+    return snippets
+
+
+def _sanitize_validation_errors_for_prompt(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip full actual_content from validation errors and attach targeted snippets."""
+    sanitized: list[dict[str, Any]] = []
+    for err in errors:
+        entry = {k: v for k, v in err.items() if k != "actual_content"}
+        actual_content = err.get("actual_content")
+        search = err.get("search")
+        if isinstance(actual_content, str) and isinstance(search, str) and err.get("code") == "search_not_found":
+            snippets = _find_matching_snippets(
+                actual_content,
+                search,
+                str(err.get("description") or ""),
+            )
+            if snippets:
+                entry["nearby_source_snippets"] = snippets
+        sanitized.append(entry)
+    return sanitized
+
+
 async def generate_reference_solution(request: ReferenceGenerationRequest) -> dict[str, Any]:
     api_key, model, base_url = resolve_provider_settings(request.provider)
 
@@ -877,7 +956,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
             + "Fix every validation error below using the exact original source files provided. "
             + "Preserve exact single or double quotes, whitespace, and unrelated existing code. "
             + task_prompt
-            + f"Validation errors: {json.dumps(validation_result['errors'], ensure_ascii=False)}. "
+            + f"Validation errors: {json.dumps(_sanitize_validation_errors_for_prompt(validation_result['errors']), ensure_ascii=False)}. "
             + f"Previous modifications: {json.dumps([m.model_dump() for m in current_modifications], ensure_ascii=False)}. "
             + f"Actual source files: {json.dumps(loaded_sources, ensure_ascii=False)}"
         )

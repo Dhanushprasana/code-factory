@@ -21,6 +21,7 @@ RUN apt-get update \
       maven \
       gradle \
       make \
+      less \
       ripgrep \
     && rm -rf /var/lib/apt/lists/*
 

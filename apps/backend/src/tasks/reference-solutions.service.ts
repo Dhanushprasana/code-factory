@@ -967,6 +967,10 @@ export class ReferenceSolutionsService {
       'build',
       '.next',
       '.turbo',
+      'examples',
+      'example',
+      'samples',
+      'fixtures',
     ]);
     if (excludedNames.has(name)) {
       return false;
@@ -1230,6 +1234,10 @@ export class ReferenceSolutionsService {
       '.gradle',
       '.next',
       '.turbo',
+      'examples',
+      'example',
+      'samples',
+      'fixtures',
     ]);
     const found: string[] = [];
     const visit = (directory: string, depth: number) => {

@@ -229,6 +229,13 @@ services:
       dockerfile: apps/harbor/Dockerfile
     container_name: forgebench-harbor
     restart: unless-stopped
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-${ANTIGRAVITY_API_KEY:-}}
+      ANTIGRAVITY_API_KEY: ${ANTIGRAVITY_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     volumes:
       - artifacts:/workspace/storage
       - /var/run/docker.sock:/var/run/docker.sock
