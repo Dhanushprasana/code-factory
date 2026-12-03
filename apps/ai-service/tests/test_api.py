@@ -500,6 +500,163 @@ def test_task_schema_errors_report_field_paths_without_echoing_values(tmp_path):
     assert "private task title" not in error.value.detail
 
 
+def _make_valid_candidate_payload(title: str) -> dict:
+    return {
+        "title": title,
+        "description": f"Implement {title} for order service.",
+        "category": "feature",
+        "difficulty": "medium",
+        "requirements": [
+            f"Support {title} cleanly.",
+            "Preserve existing order cancellation behavior.",
+        ],
+        "acceptance_criteria": [
+            f"{title} passes all boundary tests.",
+        ],
+        "test_scenarios": ["Happy path", "Invalid order id"],
+        "constraints": ["Keep cancellation idempotent"],
+        "affected_modules": ["orders"],
+        "evidence": [{
+            "repository_id": "repository-task-test",
+            "snapshot_id": "snapshot-task-test",
+            "commit_sha": "abc1234",
+            "file_path": "src/orders/service.py",
+            "start_line": 1,
+            "end_line": 2,
+            "symbol": "cancel_order",
+        }],
+    }
+
+
+def test_task_suggestions_backfill_when_candidates_are_filtered_or_rejected(monkeypatch, tmp_path):
+    source = tmp_path / "src" / "orders" / "service.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("def cancel_order(order_id):\n    return order_id\n", encoding="utf-8")
+    from app import gap_analyzer, task_verifier
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test:11434/v1")
+    monkeypatch.setenv("OLLAMA_MODEL", "test-local-model")
+    monkeypatch.setattr(task_factory, "TASK_GAP_ANALYSIS_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(task_factory, "TASK_SUGGESTION_MAX_ATTEMPTS", 3)
+
+    async def skip_gap(*args, **kwargs):
+        raise RuntimeError("skip")
+
+    async def fake_verify(req):
+        if req.task["title"] == "Rejected existing feature":
+            return {
+                "decision": "REJECTED",
+                "reason": "Already implemented.",
+                "feature_already_exists": True,
+                "within_scope": True,
+                "is_testable": True,
+                "is_specific": True,
+                "source_evidence": [],
+            }
+        return {
+            "decision": "APPROVED",
+            "reason": "Valid new feature.",
+            "feature_already_exists": False,
+            "within_scope": True,
+            "is_testable": True,
+            "is_specific": True,
+            "source_evidence": [],
+        }
+
+    monkeypatch.setattr(gap_analyzer, "analyze_gaps", skip_gap)
+    monkeypatch.setattr(task_verifier, "verify_task_candidate", fake_verify)
+
+    calls: list[dict] = []
+
+    async def fake_provider(
+        selected_provider,
+        selected_base_url,
+        selected_model,
+        prompt,
+        max_tokens,
+        selected_api_key,
+        response_schema,
+    ):
+        tasks_schema = response_schema["properties"]["tasks"]
+        calls.append({
+            "minItems": tasks_schema["minItems"],
+            "maxItems": tasks_schema["maxItems"],
+            "prompt": prompt,
+        })
+        if len(calls) == 1:
+            # 1 approved, 1 rejected by verifier, 1 dropped by bad evidence
+            bad_evidence = _make_valid_candidate_payload("Bad evidence draft")
+            bad_evidence["evidence"][0]["file_path"] = "src/missing.py"
+            return json.dumps({
+                "tasks": [
+                    _make_valid_candidate_payload("Draft One"),
+                    _make_valid_candidate_payload("Rejected existing feature"),
+                    bad_evidence,
+                ],
+            })
+        assert "Draft One" in prompt
+        assert "Rejected existing feature" in prompt
+        return json.dumps({
+            "tasks": [
+                _make_valid_candidate_payload("Draft Two"),
+                _make_valid_candidate_payload("Draft Three"),
+            ],
+        })
+
+    monkeypatch.setattr(task_factory, "_request_chat_completions", fake_provider)
+    payload_req = _task_suggestion_request(str(tmp_path), "ollama")
+    payload_req["count"] = 3
+    payload_req["verify_tasks"] = True
+
+    response = client.post("/api/v1/tasks/suggest", json=payload_req)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [t["title"] for t in data["tasks"]] == ["Draft One", "Draft Two", "Draft Three"]
+    assert len(data["rejected_tasks"]) == 1
+    assert calls[0]["minItems"] == 3 and calls[0]["maxItems"] == 3
+    assert calls[1]["minItems"] == 2 and calls[1]["maxItems"] == 2
+
+
+def test_task_suggestions_return_partial_results_after_max_attempts(monkeypatch, tmp_path):
+    source = tmp_path / "src" / "orders" / "service.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("def cancel_order(order_id):\n    return order_id\n", encoding="utf-8")
+    from app import gap_analyzer
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test:11434/v1")
+    monkeypatch.setenv("OLLAMA_MODEL", "test-local-model")
+    monkeypatch.setattr(task_factory, "TASK_GAP_ANALYSIS_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(task_factory, "TASK_SUGGESTION_MAX_ATTEMPTS", 2)
+
+    async def skip_gap(*args, **kwargs):
+        raise RuntimeError("skip")
+
+    monkeypatch.setattr(gap_analyzer, "analyze_gaps", skip_gap)
+
+    attempt_count = 0
+
+    async def fake_provider(*args, **kwargs):
+        nonlocal attempt_count
+        attempt_count += 1
+        if attempt_count == 1:
+            return json.dumps({"tasks": [_make_valid_candidate_payload("Only Draft")]})
+        # Second attempt returns only a duplicate title, which _validate_candidates drops.
+        return json.dumps({"tasks": [_make_valid_candidate_payload("Only Draft")]})
+
+    monkeypatch.setattr(task_factory, "_request_chat_completions", fake_provider)
+    payload_req = _task_suggestion_request(str(tmp_path), "ollama")
+    payload_req["count"] = 3
+    payload_req["verify_tasks"] = False
+
+    response = client.post("/api/v1/tasks/suggest", json=payload_req)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert attempt_count == 2
+    assert [t["title"] for t in data["tasks"]] == ["Only Draft"]
+
+
 @pytest.mark.parametrize(
     ("provider", "base_url", "model", "api_key"),
     [
