@@ -2515,6 +2515,27 @@ type ReferenceSolution = {
       }>;
     };
     execution_runs?: Array<Record<string, any>>;
+    harbor_validation?: {
+      current_run_id?: string | null;
+      latest_status?: 'not_run' | 'queued' | 'running' | 'passed' | 'failed';
+      runs?: Array<{
+        run_id: string;
+        job_id: string;
+        agent: string;
+        status: 'queued' | 'running' | 'passed' | 'failed';
+        requested_at: string;
+        started_at?: string | null;
+        completed_at?: string | null;
+        reward?: number | null;
+        build_commands?: string[];
+        test_commands?: string[];
+        oracle_log?: string | null;
+        verifier_stdout?: string | null;
+        verifier_stderr?: string | null;
+        runner_log?: string | null;
+        error?: string | null;
+      }>;
+    };
   };
   reviewNote: string | null;
   errorMessage: string | null;
@@ -2999,6 +3020,34 @@ function TaskLibraryPage() {
     run => run.status === 'queued' || run.status === 'running',
   );
   const latestValidationRun = selectedReference?.validation.execution_runs?.[0];
+  const harborValidation = selectedReference?.validation.harbor_validation;
+  const activeHarborValidationRun = harborValidation?.runs?.find(
+    run => run.status === 'queued' || run.status === 'running',
+  );
+  const latestHarborValidationRun = harborValidation?.runs?.[0];
+  const harborValidationPassed = harborValidation?.latest_status === 'passed';
+  const existingValidationPassed = Boolean(
+    workspaceApplied
+    && selectedReference?.validation.execution_mode === 'automatic_container'
+    && selectedReference?.validation.build === 'passed'
+    && selectedReference?.validation.tests === 'passed',
+  );
+
+  useEffect(() => {
+    if (!selectedReference || !activeHarborValidationRun) return;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      request<ReferenceSolution>(`${apiUrl}/references/${selectedReference.id}/validation/harbor`)
+        .then((updated) => {
+          setReferenceSolutions(current => current.map(item => item.id === updated.id ? updated : item));
+        })
+        .catch(() => undefined)
+        .finally(() => { inFlight = false; });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [selectedReference?.id, activeHarborValidationRun?.run_id]);
 
   useEffect(() => {
     if (!selectedReference || selectedReference.status === 'queued' || selectedReference.status === 'running') {
@@ -3109,6 +3158,25 @@ function TaskLibraryPage() {
       setNotice('Build and test execution was queued in the isolated validation environment.');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not queue automatic build and test execution.');
+    } finally {
+      setReferenceBusy(false);
+    }
+  };
+  const executeHarborValidation = async () => {
+    if (!selectedReference) return;
+    setReferenceBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const updated = await request<ReferenceSolution>(`${apiUrl}/references/${selectedReference.id}/validation/harbor`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      setReferenceSolutions(current => current.map(item => item.id === updated.id ? updated : item));
+      setNotice('Harbor oracle validation was started in a fresh Harbor container.');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not start Harbor oracle validation.');
     } finally {
       setReferenceBusy(false);
     }
@@ -3453,13 +3521,69 @@ function TaskLibraryPage() {
                 </details>)}
               </div>}
             </section>
+            <section className="reference-validation">
+              <h3>Harbor oracle validation</h3>
+              <p>Stages a Harbor task package from the baseline snapshot, applies <code>solve.sh</code> with the Harbor <code>oracle</code> agent, and runs build/test verification inside Harbor&apos;s Docker environment.</p>
+              <div className="reference-validation-summary">
+                <span>Harbor status: <b>{harborValidation?.latest_status ?? 'not_run'}</b></span>
+                {latestHarborValidationRun?.reward !== null && latestHarborValidationRun?.reward !== undefined && (
+                  <span>Reward: <b>{latestHarborValidationRun.reward}</b></span>
+                )}
+                <button
+                  className="secondary-button"
+                  disabled={referenceBusy || selectedReference.status !== 'pending_review' || Boolean(activeHarborValidationRun)}
+                  onClick={executeHarborValidation}
+                >
+                  {activeHarborValidationRun
+                    ? 'Harbor validation running…'
+                    : latestHarborValidationRun
+                      ? 'Run Harbor validation again'
+                      : 'Validate with Harbor'}
+                </button>
+              </div>
+              {latestHarborValidationRun && <div className="reference-execution-evidence">
+                <div className="reference-execution-heading">
+                  <b>Harbor {latestHarborValidationRun.status}</b>
+                  <span>{latestHarborValidationRun.requested_at ? new Date(latestHarborValidationRun.requested_at).toLocaleString() : ''}</span>
+                  <code>{latestHarborValidationRun.job_id}</code>
+                  <span>Agent: {latestHarborValidationRun.agent}</span>
+                </div>
+                {latestHarborValidationRun.error && <div className="inline-notice error" role="alert">{latestHarborValidationRun.error}</div>}
+                {Boolean(latestHarborValidationRun.build_commands?.length || latestHarborValidationRun.test_commands?.length) && (
+                  <div className="reference-command-list">
+                    {latestHarborValidationRun.build_commands?.length ? (
+                      <span>Build: {latestHarborValidationRun.build_commands.join(' · ')}</span>
+                    ) : null}
+                    {latestHarborValidationRun.test_commands?.length ? (
+                      <span>Tests: {latestHarborValidationRun.test_commands.join(' · ')}</span>
+                    ) : null}
+                  </div>
+                )}
+                {latestHarborValidationRun.oracle_log && <details>
+                  <summary>Oracle solve.sh output</summary>
+                  <pre>{latestHarborValidationRun.oracle_log}</pre>
+                </details>}
+                {latestHarborValidationRun.verifier_stdout && <details open={latestHarborValidationRun.status === 'failed'}>
+                  <summary>Verifier stdout</summary>
+                  <pre>{latestHarborValidationRun.verifier_stdout}</pre>
+                </details>}
+                {latestHarborValidationRun.verifier_stderr && <details open={latestHarborValidationRun.status === 'failed'}>
+                  <summary>Verifier stderr</summary>
+                  <pre>{latestHarborValidationRun.verifier_stderr}</pre>
+                </details>}
+                {latestHarborValidationRun.runner_log && <details>
+                  <summary>Harbor runner log</summary>
+                  <pre>{latestHarborValidationRun.runner_log}</pre>
+                </details>}
+              </div>}
+            </section>
             <section className="reference-review">
               <h3>Human review</h3>
               <label>Review note<textarea value={reviewNote} maxLength={2000} onChange={event => setReviewNote(event.target.value)} placeholder="Explain requested changes or the approval decision." /></label>
               <div className="task-form-actions">
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review'} onClick={() => reviewReference('request_changes')}>Request changes</button>
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review'} onClick={() => reviewReference('reject')}>Reject</button>
-                <button className="primary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review' || !workspaceApplied || selectedReference.validation.execution_mode !== 'automatic_container' || selectedReference.validation.build !== 'passed' || selectedReference.validation.tests !== 'passed'} onClick={() => reviewReference('approve')}>Approve reference</button>
+                <button className="primary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review' || (!existingValidationPassed && !harborValidationPassed)} onClick={() => reviewReference('approve')}>Approve reference</button>
                 {selectedReference.status === 'approved' && (
                   <button
                     type="button"

@@ -833,11 +833,15 @@ export class ReferenceSolutionsService {
       reference.status = 'rejected';
       reference.reviewNote = note || null;
     } else if (input.action === 'approve') {
+      const existingValidationPassed =
+        reference.validation.apply_status === 'applied'
+        && reference.validation.execution_mode === 'automatic_container'
+        && reference.validation.build === 'passed'
+        && reference.validation.tests === 'passed';
+      const harborValidationPassed =
+        (reference.validation.harbor_validation as { latest_status?: string } | undefined)?.latest_status === 'passed';
       if (!reference.patches?.length || !reference.tests?.length
-        || reference.validation.apply_status !== 'applied'
-        || reference.validation.execution_mode !== 'automatic_container'
-        || reference.validation.build !== 'passed'
-        || reference.validation.tests !== 'passed') {
+        || (!existingValidationPassed && !harborValidationPassed)) {
         throw new BadRequestException(
           'Approval requires a patch, generated tests, and passing build and test execution evidence.',
         );

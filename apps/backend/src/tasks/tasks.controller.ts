@@ -13,6 +13,7 @@ import {
 import type { Response } from 'express';
 import { createReadStream, promises as fs } from 'fs';
 import { HarborPackageService } from './harbor-package.service';
+import { HarborReferenceValidationService } from './harbor-reference-validation.service';
 import { HarborRunnerService } from './harbor-runner.service';
 import { ReferenceSolutionsService } from './reference-solutions.service';
 import { TasksService } from './tasks.service';
@@ -26,6 +27,7 @@ export class TasksController {
     private readonly referenceSolutions: ReferenceSolutionsService,
     private readonly harborPackages: HarborPackageService,
     private readonly harborRunner: HarborRunnerService,
+    private readonly harborReferenceValidation: HarborReferenceValidationService,
   ) {}
 
   @Get('projects/:id/task-context')
@@ -144,6 +146,16 @@ export class TasksController {
   @Post('references/:id/validation/execute')
   executeReferenceValidation(@Param('id') referenceId: string) {
     return this.referenceSolutions.executeValidation(referenceId);
+  }
+
+  @Post('references/:id/validation/harbor')
+  executeHarborReferenceValidation(@Param('id') referenceId: string) {
+    return this.harborReferenceValidation.startValidation(referenceId);
+  }
+
+  @Get('references/:id/validation/harbor')
+  getHarborReferenceValidation(@Param('id') referenceId: string) {
+    return this.harborReferenceValidation.getValidationStatus(referenceId);
   }
 
   @Patch('references/:id/review')
