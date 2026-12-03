@@ -967,6 +967,10 @@ export class ReferenceSolutionsService {
       'build',
       '.next',
       '.turbo',
+      'examples',
+      'example',
+      'samples',
+      'fixtures',
     ]);
     if (excludedNames.has(name)) {
       return false;
@@ -1217,6 +1221,8 @@ export class ReferenceSolutionsService {
       'go.mod',
       'Cargo.toml',
       'Makefile',
+      'CMakeLists.txt',
+      'meson.build',
     ]);
     const excludedDirectories = new Set([
       '.git',
@@ -1230,6 +1236,10 @@ export class ReferenceSolutionsService {
       '.gradle',
       '.next',
       '.turbo',
+      'examples',
+      'example',
+      'samples',
+      'fixtures',
     ]);
     const found: string[] = [];
     const visit = (directory: string, depth: number) => {
@@ -1415,6 +1425,31 @@ export class ReferenceSolutionsService {
         buildArgs.push(['make', ...makePrefix, 'build']);
         tests.push(`make${makePrefix.length ? ` ${makePrefix.join(' ')}` : ''} test`);
         testArgs.push(['make', ...makePrefix, 'test']);
+      } else if (path.basename(manifest) === 'CMakeLists.txt') {
+        const isRootManifest = !prefix || prefix === '.';
+        if (!isRootManifest && manifestFiles.some((m) => path.basename(m) === 'CMakeLists.txt' && path.dirname(m) === repositoryPath)) {
+          continue;
+        }
+        const srcDir = prefix || '.';
+        const buildDir = prefix && prefix !== '.' ? path.posix.join(prefix, 'build-cmake') : 'build-cmake';
+        build.push(`cmake -S ${srcDir} -B ${buildDir} -G Ninja`);
+        buildArgs.push(['cmake', '-S', srcDir, '-B', buildDir, '-G', 'Ninja']);
+        build.push(`cmake --build ${buildDir}`);
+        buildArgs.push(['cmake', '--build', buildDir]);
+        tests.push(`ctest --test-dir ${buildDir} --output-on-failure`);
+        testArgs.push(['ctest', '--test-dir', buildDir, '--output-on-failure']);
+      } else if (path.basename(manifest) === 'meson.build') {
+        if (fs.existsSync(path.join(projectDirectory, 'CMakeLists.txt'))) {
+          continue;
+        }
+        const srcDir = prefix || '.';
+        const buildDir = prefix && prefix !== '.' ? path.posix.join(prefix, 'build-meson') : 'build-meson';
+        build.push(`meson setup ${buildDir} ${srcDir}`);
+        buildArgs.push(['meson', 'setup', buildDir, srcDir]);
+        build.push(`meson compile -C ${buildDir}`);
+        buildArgs.push(['meson', 'compile', '-C', buildDir]);
+        tests.push(`meson test -C ${buildDir}`);
+        testArgs.push(['meson', 'test', '-C', buildDir]);
       }
     }
     return { build, tests, setup, buildArgs, testArgs };

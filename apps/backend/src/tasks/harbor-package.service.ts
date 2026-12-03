@@ -342,6 +342,11 @@ export class HarborPackageService {
       ? fs.existsSync(path.join(repoPath, 'pyproject.toml')) || fs.existsSync(path.join(repoPath, 'requirements.txt'))
       : false;
     const hasGo = repoPath ? fs.existsSync(path.join(repoPath, 'go.mod')) : false;
+    const hasCpp = repoPath
+      ? fs.existsSync(path.join(repoPath, 'CMakeLists.txt'))
+        || fs.existsSync(path.join(repoPath, 'meson.build'))
+        || fs.existsSync(path.join(repoPath, 'Makefile'))
+      : false;
 
     if (hasPkgJson && pkgJsonPath) {
       let declaredManager = '';
@@ -427,6 +432,20 @@ export class HarborPackageService {
         'WORKDIR /workspace',
         'COPY repo/ /workspace/',
         'RUN go mod download',
+        'RUN git init -q && git config user.email "harbor@local" && git config user.name "Harbor" && git add -A && git commit -q -m "baseline"',
+        '',
+      ].join('\n');
+    }
+
+    if (hasCpp) {
+      return [
+        'FROM ubuntu:24.04',
+        '',
+        'RUN apt-get update && apt-get install -y --no-install-recommends bash git python3 ca-certificates build-essential cmake ninja-build meson pkg-config \\',
+        '    && rm -rf /var/lib/apt/lists/*',
+        '',
+        'WORKDIR /workspace',
+        'COPY repo/ /workspace/',
         'RUN git init -q && git config user.email "harbor@local" && git config user.name "Harbor" && git add -A && git commit -q -m "baseline"',
         '',
       ].join('\n');
