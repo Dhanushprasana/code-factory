@@ -9,7 +9,6 @@ import {
   Code2,
   Edit2,
   ExternalLink,
-  FileCode2,
   FolderKanban,
   GitBranch,
   History,
@@ -25,6 +24,7 @@ import {
 } from 'lucide-react';
 import { LeaderboardPage } from './components/LeaderboardPage';
 import { HarborRunDetailsPage } from './components/HarborRunDetailsPage';
+import { MultiSelectDropdown } from './components/MultiSelectDropdown';
 import { HARBOR_INSTALLED_AGENTS } from './components/harborAgents';
 import {
   type ReferenceArtifactsData,
@@ -40,7 +40,8 @@ import {
   findFileTreeNode,
   getFilePreviewKind,
 } from './components/FileTreeHelpers';
-import { InBrowserIdeModal } from './components/InBrowserIdeModal';
+import { IdePage } from './components/IdePage';
+import { ProjectProvider, useProject } from './context/ProjectContext';
 
 const nav = [
   { to: '/', label: 'Overview', icon: CircleGauge },
@@ -73,7 +74,6 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-type ProjectOption = { id: string; name: string };
 type ProjectRepository = {
   id: string;
   repositoryId: string;
@@ -183,6 +183,7 @@ function ModuleMapSvg({
 
 function Shell() {
   const [modal, setModal] = useState(false);
+  const { projects, projectId, setProjectId, loadingProjects } = useProject();
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -197,7 +198,20 @@ function Shell() {
       </aside>
       <main>
         <header className="topbar">
-          <span>Project workspace</span>
+          <div className="global-project-filter">
+            <label htmlFor="global-project-select">Project</label>
+            <select
+              id="global-project-select"
+              value={projectId}
+              onChange={event => setProjectId(event.target.value)}
+              disabled={loadingProjects}
+            >
+              <option value="">All projects</option>
+              {projects.map(project => (
+                <option key={project.id} value={project.id}>{project.name}</option>
+              ))}
+            </select>
+          </div>
           <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
         </header>
         <Routes>
@@ -276,27 +290,16 @@ function ProjectRow({ name, repos, status }: { name: string; repos: string; stat
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<any[]>([]);
-  const [projectId, setProjectId] = useState('');
+  const { projects, projectId, projectsError, refreshProjects } = useProject();
   const [components, setComponents] = useState<any[]>([]);
   const [repoModal, setRepoModal] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const loadProjects = async () => {
-    try {
-      const result = await request<any[]>(`${apiUrl}/projects`);
-      setError('');
-      setProjects(result);
-      setProjectId(current => result.some(project => project.id === current) ? current : (result[0]?.id ?? ''));
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not load projects.');
-    }
-  };
   useEffect(() => {
-    loadProjects();
-    window.addEventListener('forgebench-projects-updated', loadProjects);
-    return () => window.removeEventListener('forgebench-projects-updated', loadProjects);
-  }, []);
+    if (projectsError) {
+      setError(projectsError);
+    }
+  }, [projectsError]);
   useEffect(() => {
     if (!projectId) {
       setComponents([]);
@@ -335,7 +338,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
     if (!selectedProject || !window.confirm(`Delete "${selectedProject.name}"? Project links will be removed; repository records and snapshots are retained.`)) return;
     try {
       await request(`${apiUrl}/projects/${projectId}`, { method: 'DELETE' });
-      await loadProjects();
+      await refreshProjects();
       setNotice('Project deleted. Repository records and snapshots were retained.');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not delete project.');
@@ -346,8 +349,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
       <PageHeader eyebrow="Portfolio" title="Projects" action={<button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button>} />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       {notice && <div className="inline-notice" role="status">{notice}</div>}
-      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button></section> : <>
-        <div className="project-picker"><label htmlFor="project-select">Project</label><select id="project-select" value={projectId} onChange={event => setProjectId(event.target.value)}>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div>
+      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button></section> : !selectedProject ? <section className="panel empty-state"><h2>Select a project</h2><p>Choose a project from the global filter in the top bar to manage its repositories and snapshots.</p></section> : <>
         <div className="project-detail">
           <aside className="project-summary">
             <div className="project-logo">{(selectedProject?.name ?? 'P').slice(0, 2).toUpperCase()}</div><h2>{selectedProject?.name}</h2><p>{selectedProject?.description || 'Project repositories and immutable baselines.'}</p>
@@ -373,8 +375,7 @@ function AnalysisPage() {
   const navigate = useNavigate();
   const { analysisId } = useParams();
   const [searchParams] = useSearchParams();
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [projectId, setProjectId] = useState(searchParams.get('projectId') ?? '');
+  const { projectId, setProjectId, projectsError } = useProject();
   const [associations, setAssociations] = useState<ProjectRepository[]>([]);
   const [repositoryId, setRepositoryId] = useState(searchParams.get('repositoryId') ?? '');
   const [history, setHistory] = useState<AnalysisRecord[]>([]);
@@ -402,7 +403,6 @@ function AnalysisPage() {
   const [selectedFeatureLlmId, setSelectedFeatureLlmId] = useState('');
   const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
   const [analyzeModelId, setAnalyzeModelId] = useState('');
-  const [ideOpen, setIdeOpen] = useState(false);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -420,7 +420,6 @@ function AnalysisPage() {
     setExpandedPaths(new Set());
     setSelectedAreaId('');
     setSelectedFilePath('');
-    setIdeOpen(false);
   }, [analysisId]);
 
   useEffect(() => {
@@ -439,18 +438,15 @@ function AnalysisPage() {
   }, []);
 
   useEffect(() => {
-    let active = true;
-    request<ProjectOption[]>(`${apiUrl}/projects`)
-      .then(items => {
-        if (!active) return;
-        setProjects(items);
-        setProjectId(current => items.some(item => item.id === current) ? current : (items[0]?.id ?? ''));
-      })
-      .catch(reason => {
-        if (active) setError(reason instanceof Error ? reason.message : 'Could not load projects.');
-      });
-    return () => { active = false; };
-  }, []);
+    const paramProjectId = searchParams.get('projectId');
+    if (paramProjectId) {
+      setProjectId(paramProjectId);
+    }
+  }, [searchParams, setProjectId]);
+
+  useEffect(() => {
+    if (projectsError) setError(projectsError);
+  }, [projectsError]);
 
   useEffect(() => {
     if (!projectId) {
@@ -835,11 +831,7 @@ function AnalysisPage() {
       <section className="panel analysis-controls">
         <div className="panel-head"><div><span className="eyebrow">Analyze a pinned baseline</span><h2>Select a project repository</h2></div></div>
         <div className="analysis-selectors">
-          <label>Project<select value={projectId} onChange={event => {
-            setProjectId(event.target.value);
-            setRepositoryId('');
-          }}><option value="">Select a project</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
-          <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)}><option value="">Select a repository</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
+          <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
           <button className="primary-button" onClick={openAnalyzeModal} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
@@ -874,14 +866,24 @@ function AnalysisPage() {
                   <ExternalLink size={13} /> View on GitHub
                 </a>
               )}
-              <button
-                type="button"
-                className="analysis-banner-action primary"
-                onClick={() => setIdeOpen(true)}
-                disabled={analysis.status !== 'completed' || !directoryTree.length}
-              >
-                <Code2 size={13} /> Open in-browser IDE
-              </button>
+              {analysis.status === 'completed' && directoryTree.length > 0 ? (
+                <a
+                  href={`/ide/analysis/${analysis.id}${selectedTreeNode?.type === 'file' && selectedFilePath ? `?file=${encodeURIComponent(selectedFilePath)}` : ''}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="analysis-banner-action primary"
+                >
+                  <Code2 size={13} /> Open in-browser IDE
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="analysis-banner-action primary"
+                  disabled
+                >
+                  <Code2 size={13} /> Open in-browser IDE
+                </button>
+              )}
             </div>
           </div>
           <div className="analysis-repo-facts">
@@ -1293,19 +1295,6 @@ function AnalysisPage() {
             </div>
           </div>
         </div>
-      )}
-
-      {ideOpen && analysis && (
-        <InBrowserIdeModal
-          apiUrl={apiUrl}
-          analysisId={analysis.id}
-          repoFullName={repoFullName}
-          commitSha={analysis.commitSha}
-          githubUrl={githubRepoUrl || undefined}
-          fileTree={fileTree}
-          initialFilePath={selectedTreeNode?.type === 'file' ? selectedFilePath : undefined}
-          onClose={() => setIdeOpen(false)}
-        />
       )}
     </div>
   );
@@ -2548,8 +2537,7 @@ const taskCategories = [
 
 function TaskGeneratorPage() {
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [projectId, setProjectId] = useState('');
+  const { projectId, projectsError } = useProject();
   const [components, setComponents] = useState<TaskContextComponent[]>([]);
   const [selectedAnalysisIds, setSelectedAnalysisIds] = useState<string[]>([]);
   const [history, setHistory] = useState<TaskGeneration[]>([]);
@@ -2559,7 +2547,7 @@ function TaskGeneratorPage() {
   const [idea, setIdea] = useState('');
   const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
   const [selectedLlmId, setSelectedLlmId] = useState('');
-  const [category, setCategory] = useState('feature');
+  const category = 'feature';
   const [difficulty, setDifficulty] = useState('medium');
   const [scopeFilter, setScopeFilter] = useState<'core_library' | 'all'>('core_library');
   const [verifyTasks, setVerifyTasks] = useState(true);
@@ -2571,12 +2559,12 @@ function TaskGeneratorPage() {
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
-    request<ProjectOption[]>(`${apiUrl}/projects`)
-      .then(items => {
-        setProjects(items);
-        setProjectId(current => items.some(item => item.id === current) ? current : (items[0]?.id ?? ''));
-      })
-      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load projects.'));
+    if (projectsError) {
+      setError(projectsError);
+    }
+  }, [projectsError]);
+
+  useEffect(() => {
     request<LlmConfig[]>(`${apiUrl}/llm-configs`)
       .then(items => {
         setLlmConfigs(items);
@@ -2589,6 +2577,8 @@ function TaskGeneratorPage() {
   }, []);
 
   useEffect(() => {
+    setGeneration(null);
+    setDraft(null);
     if (!projectId) {
       setComponents([]);
       setSelectedAnalysisIds([]);
@@ -2725,12 +2715,7 @@ function TaskGeneratorPage() {
     <div className="task-layout">
       <section className="panel task-form">
         <div className="panel-head"><div><span className="eyebrow">Step 1 · project scope</span><h2>Task configuration</h2></div><Sparkles size={18} /></div>
-        <label>Project workspace
-          <select value={projectId} onChange={event => { setProjectId(event.target.value); setGeneration(null); setDraft(null); }}>
-            <option value="">Choose a project…</option>
-            {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
-          </select>
-        </label>
+        {!projectId && <p className="form-hint">Select a project from the global filter in the top bar to load its connected repositories and analyses.</p>}
         <p className="form-hint">Only the selected project's connected repositories and their current pinned commits can be used as task context.</p>
         <div className="task-context-picker">
           <div className="task-subhead"><strong>Analyzed project components</strong><span>{selectedAnalysisIds.length} selected</span></div>
@@ -2746,7 +2731,10 @@ function TaskGeneratorPage() {
           <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
         </label>
         <div className="field-grid">
-          <label>Category<select value={category} onChange={event => setCategory(event.target.value)}>{taskCategories.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+          <div className="chip-field">
+            <span className="chip-field-label">Category</span>
+            <div><span className="chip-badge">New feature</span></div>
+          </div>
           <label>Difficulty<select value={difficulty} onChange={event => setDifficulty(event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label>
         </div>
         <div className="field-grid">
@@ -2779,7 +2767,6 @@ function TaskGeneratorPage() {
           LLMs are configured on the <Link to="/settings">Settings page</Link>. Task generation uses the LLM selected in this dropdown; source context goes only to the selected provider.
         </p>
         <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !selectedLlmId}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
-        <p className="form-hint">Repository code is treated as untrusted input; ForgeBench does not execute it.</p>
       </section>
       <section className="panel task-guardrails">
         <div className="task-history" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
@@ -2814,7 +2801,16 @@ function TaskGeneratorPage() {
               <span className="eyebrow">Proposed public API</span>
               <pre style={{ background: '#0f172a', color: '#e2e8f0', padding: '10px 12px', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}><code>{draft.proposed_public_api}</code></pre>
             </div>}
-            <div className="field-grid"><label>Category<select value={draft.category} onChange={event => changeDraft('category', event.target.value)}>{taskCategories.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label>Difficulty<select value={draft.difficulty} onChange={event => changeDraft('difficulty', event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label></div>
+            <div className="field-grid">
+              <div className="chip-field">
+                <span className="chip-field-label">Category</span>
+                <div><span className="chip-badge">{taskCategories.find(([value]) => value === draft.category)?.[1] ?? draft.category}</span></div>
+              </div>
+              <div className="chip-field">
+                <span className="chip-field-label">Difficulty</span>
+                <div><span className="chip-badge" style={{ textTransform: 'capitalize' }}>{draft.difficulty}</span></div>
+              </div>
+            </div>
             <label>Requirements (one per line)<textarea rows={5} value={draft.requirements.join('\n')} onChange={event => changeDraft('requirements', event.target.value.split(/\r?\n/))} /></label>
             <label>Acceptance criteria (one per line)<textarea rows={5} value={draft.acceptance_criteria.join('\n')} onChange={event => changeDraft('acceptance_criteria', event.target.value.split(/\r?\n/))} /></label>
             <label>Constraints (one per line)<textarea rows={3} value={draft.constraints.join('\n')} onChange={event => changeDraft('constraints', event.target.value.split(/\r?\n/))} /></label>
@@ -2837,8 +2833,7 @@ function TaskGeneratorPage() {
 function TaskLibraryPage() {
   const navigate = useNavigate();
   const { taskId } = useParams();
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [projectId, setProjectId] = useState('');
+  const { projects, projectId, projectsError } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [task, setTask] = useState<SavedTask | null>(null);
   const [versions, setVersions] = useState<Array<{ id: string; version: number; content: Record<string, any>; createdAt: string }>>([]);
@@ -2877,12 +2872,15 @@ function TaskLibraryPage() {
     files: Array<{ path: string; size: number; content: string }>;
   } | null>(null);
   const [selectedPackageFile, setSelectedPackageFile] = useState('');
+  const [packageFileQuery, setPackageFileQuery] = useState('');
+  const [packageExpandedPaths, setPackageExpandedPaths] = useState<Set<string>>(new Set());
   const [finalizing, setFinalizing] = useState(false);
 
   useEffect(() => {
-    request<ProjectOption[]>(`${apiUrl}/projects`).then(setProjects)
-      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load projects.'));
-  }, []);
+    if (projectsError) {
+      setError(projectsError);
+    }
+  }, [projectsError]);
   useEffect(() => {
     const url = projectId ? `${apiUrl}/projects/${projectId}/tasks` : `${apiUrl}/tasks`;
     request<SavedTask[]>(url).then(setTasks)
@@ -2914,10 +2912,38 @@ function TaskLibraryPage() {
     request<NonNullable<typeof selectedPackageDetail>>(`${apiUrl}/harbor-packages/${selectedPackageId}`)
       .then(detail => {
         setSelectedPackageDetail(detail);
-        setSelectedPackageFile(detail.files[0]?.path ?? '');
+        const initialPath = detail.files[0]?.path ?? '';
+        setSelectedPackageFile(initialPath);
+        setPackageFileQuery('');
+        const initialExpanded = new Set<string>();
+        const parts = initialPath.split('/').filter(Boolean);
+        let prefix = '';
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+          initialExpanded.add(prefix);
+        }
+        setPackageExpandedPaths(initialExpanded);
       })
       .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load package files.'));
   }, [libraryTab, selectedPackageId]);
+
+  const packageFileTree = useMemo(
+    () => buildFileTree((selectedPackageDetail?.files ?? []).map(file => ({ path: file.path, type: 'file' }))),
+    [selectedPackageDetail],
+  );
+  const filteredPackageFileTree = useMemo(
+    () => filterFileTree(packageFileTree, packageFileQuery.trim().toLowerCase()),
+    [packageFileTree, packageFileQuery],
+  );
+  const selectedPackageTreeNode = findFileTreeNode(packageFileTree, selectedPackageFile);
+  const togglePackageDirectory = (path: string) => {
+    setPackageExpandedPaths(current => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
   useEffect(() => {
     if (!taskId) {
       setTask(null);
@@ -2934,7 +2960,6 @@ function TaskLibraryPage() {
       request<ReferenceSolution[]>(`${apiUrl}/tasks/${taskId}/references`),
     ]).then(([loaded, history, references]) => {
       setTask(loaded);
-      setProjectId(loaded.projectId);
       setVersions(history);
       setReferenceSolutions(references);
       setSelectedReferenceId(references[0]?.id ?? '');
@@ -3158,9 +3183,6 @@ function TaskLibraryPage() {
           Packages ({packages.length})
         </button>
       </div>
-      {libraryTab === 'drafts' && (
-        <div className="project-picker" style={{ margin: 0 }}><label htmlFor="task-library-project">Project</label><select id="task-library-project" value={projectId} onChange={event => { setProjectId(event.target.value); if (taskId) navigate('/tasks'); }}><option value="">All projects</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div>
-      )}
     </div>
 
     {libraryTab === 'packages' ? (
@@ -3203,36 +3225,54 @@ function TaskLibraryPage() {
                 <span className="status green">finalized</span>
               </div>
               <div className="package-files-browser">
-                <div className="diff-file-tabs" role="tablist" aria-label="Package files">
-                  {selectedPackageDetail.files.map(file => (
-                    <button
-                      type="button"
-                      role="tab"
-                      key={file.path}
-                      aria-selected={selectedPackageFile === file.path}
-                      className={`diff-file-tab ${selectedPackageFile === file.path ? 'selected' : ''}`}
-                      onClick={() => setSelectedPackageFile(file.path)}
-                    >
-                      <FileCode2 size={13} />
-                      <code>{file.path}</code>
-                    </button>
-                  ))}
-                </div>
-                {(() => {
-                  const activeFile = selectedPackageDetail.files.find(f => f.path === selectedPackageFile) ?? selectedPackageDetail.files[0];
-                  if (!activeFile) return <div className="empty-state compact">No files in package.</div>;
-                  const lines = activeFile.content.replace(/\r\n/g, '\n').split('\n');
-                  return (
-                    <div className="solve-script-viewer" style={{ maxHeight: 540 }}>
-                      {lines.map((line, idx) => (
-                        <div className="solve-script-line" key={idx}>
-                          <span className="solve-line-number">{idx + 1}</span>
-                          <code>{line || ' '}</code>
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })()}
+                {selectedPackageDetail.files.length ? (
+                  <div className="file-explorer-layout">
+                    <section className="panel file-tree-panel">
+                      <div className="panel-head">
+                        <div><span className="eyebrow">Package structure</span><h2>Package files</h2></div>
+                        <span>{selectedPackageDetail.files.length.toLocaleString()} {selectedPackageDetail.files.length === 1 ? 'file' : 'files'}</span>
+                      </div>
+                      <div className="file-tree-search">
+                        <input
+                          type="search"
+                          aria-label="Search package files"
+                          placeholder="Filter files and folders"
+                          value={packageFileQuery}
+                          onChange={event => setPackageFileQuery(event.target.value)}
+                        />
+                      </div>
+                      <div className="file-tree-list" role="tree" aria-label="Package file structure">
+                        {filteredPackageFileTree.length
+                          ? <FileTreeRows nodes={filteredPackageFileTree} depth={0} query={packageFileQuery.trim()} expandedPaths={packageExpandedPaths} selectedPath={selectedPackageFile} onToggle={togglePackageDirectory} onSelect={node => setSelectedPackageFile(node.path)} />
+                          : <div className="empty-state compact">No files match this search.</div>}
+                      </div>
+                    </section>
+                    <section className="panel file-detail-panel">
+                      <div className="panel-head">
+                        <div><span className="eyebrow">Package item</span><h2>{selectedPackageTreeNode?.name ?? 'Select a file or folder'}</h2></div>
+                        <span className="status gray">{selectedPackageTreeNode?.type === 'directory' ? 'Directory' : selectedPackageTreeNode ? 'File' : 'Overview'}</span>
+                      </div>
+                      <div className="analysis-card-body">
+                        {selectedPackageTreeNode ? <>
+                          <code className="file-detail-path">{selectedPackageTreeNode.path}</code>
+                          {selectedPackageTreeNode.type === 'directory'
+                            ? <p>{countTreeFiles(selectedPackageTreeNode)} {countTreeFiles(selectedPackageTreeNode) === 1 ? 'file is' : 'files are'} listed under this folder in this Harbor package.</p>
+                            : (() => {
+                              const activeFile = selectedPackageDetail.files.find(f => f.path === selectedPackageTreeNode.path);
+                              if (!activeFile) return <p>File contents unavailable.</p>;
+                              return <>
+                                <p>{activeFile.size.toLocaleString()} bytes</p>
+                                <h3>File contents</h3>
+                                <pre className="file-content-code"><code>{activeFile.content.replace(/\r\n/g, '\n')}</code></pre>
+                              </>;
+                            })()}
+                        </> : <p>Select a folder or file to inspect its contents.</p>}
+                      </div>
+                    </section>
+                  </div>
+                ) : (
+                  <div className="empty-state compact">No files in package.</div>
+                )}
               </div>
             </>
           )}
@@ -3356,6 +3396,9 @@ function TaskLibraryPage() {
                 {workspaceApplied && <a className="secondary-button" href={`${apiUrl}/references/${selectedReference.id}/workspace/archive`}>
                   Download workspace (.tar.gz)
                 </a>}
+                {workspaceApplied && <a className="secondary-button" href={`/ide/reference/${selectedReference.id}`} target="_blank" rel="noopener noreferrer">
+                  <Code2 size={14} /> Open IDE
+                </a>}
               </div>
               {selectedReference.validation.apply_error && <div className="inline-notice error" role="alert">{selectedReference.validation.apply_error}</div>}
               {workspaceApplied && selectedReference.validation.workspace?.repositories?.map(repository => <div className="reference-command-list" key={repository.repository_id}>
@@ -3429,6 +3472,7 @@ function TaskLibraryPage() {
                   </button>
                 )}
               </div>
+              <p className="form-hint">After requesting changes, click Generate reference again to create a revised reference.</p>
               {selectedReference.reviewNote && <p className="form-hint">Latest review note: {selectedReference.reviewNote}</p>}
             </section>
           </>}
@@ -3490,25 +3534,27 @@ function BenchmarksPage() {
     assignments: BenchmarkAssignment[];
   };
 
+  const { projectId } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [taskId, setTaskId] = useState('');
-  const [agentA, setAgentA] = useState('');
-  const [agentB, setAgentB] = useState('');
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
   const [benchmark, setBenchmark] = useState<Benchmark | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    const tasksUrl = projectId ? `${apiUrl}/projects/${projectId}/tasks` : `${apiUrl}/tasks`;
     Promise.all([
-      request<SavedTask[]>(`${apiUrl}/tasks`).catch(() => []),
+      request<SavedTask[]>(tasksUrl).catch(() => []),
       request<Agent[]>(`${apiUrl}/agents`).catch(() => []),
     ]).then(([taskItems, agentItems]) => {
       setTasks(taskItems);
+      setTaskId(current => (current && taskItems.some(item => item.id === current) ? current : ''));
       setAgents(agentItems);
     });
-  }, []);
+  }, [projectId]);
 
   useEffect(() => {
     if (!taskId) {
@@ -3539,8 +3585,8 @@ function BenchmarksPage() {
   }, [taskId, benchmark]);
 
   const executeAgents = async () => {
-    if (!taskId || !agentA || !agentB || agentA === agentB) {
-      setError('Select exactly two different agents.');
+    if (!taskId || selectedAgentIds.length === 0) {
+      setError('Select a task and at least one agent.');
       return;
     }
     setBusy(true);
@@ -3550,11 +3596,15 @@ function BenchmarksPage() {
       await request(`${apiUrl}/tasks/${taskId}/agents/execute`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ agentIds: [agentA, agentB] }),
+        body: JSON.stringify({ agentIds: selectedAgentIds }),
       });
       const updated = await request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`);
       setBenchmark(updated);
-      setNotice('Two isolated agent executions were queued.');
+      setNotice(
+        selectedAgentIds.length === 1
+          ? '1 isolated agent execution was queued.'
+          : `${selectedAgentIds.length} isolated agent executions were queued.`,
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not start agent benchmark.');
     } finally {
@@ -3563,6 +3613,11 @@ function BenchmarksPage() {
   };
 
   const readyAgents = agents.filter(agent => agent.status === 'ready');
+  const agentOptions = readyAgents.map(agent => ({
+    value: agent.id,
+    label: agent.name,
+    sublabel: agent.modelName,
+  }));
 
   return <div className="page">
     <PageHeader
@@ -3581,31 +3636,28 @@ function BenchmarksPage() {
             {tasks.map(task => <option value={task.id} key={task.id}>{task.title}</option>)}
           </select>
         </label>
-        <label>Agent A
-          <select value={agentA} onChange={event => setAgentA(event.target.value)}>
-            <option value="">Select agent</option>
-            {readyAgents.map(agent => <option value={agent.id} key={agent.id}>{agent.name} · {agent.modelName}</option>)}
-          </select>
-        </label>
-        <label>Agent B
-          <select value={agentB} onChange={event => setAgentB(event.target.value)}>
-            <option value="">Select agent</option>
-            {readyAgents.map(agent => <option value={agent.id} key={agent.id}>{agent.name} · {agent.modelName}</option>)}
-          </select>
-        </label>
+        <MultiSelectDropdown
+          label="Agents"
+          options={agentOptions}
+          selectedValues={selectedAgentIds}
+          onChange={setSelectedAgentIds}
+          allOptionLabel={`All Ready Agents (${readyAgents.length})`}
+          placeholder="Select agents"
+          pluralNoun="agents"
+        />
       </div>
       <div className="task-form-actions">
         <button
           className="primary-button"
-          disabled={!taskId || !agentA || !agentB || agentA === agentB || busy}
+          disabled={!taskId || selectedAgentIds.length === 0 || busy}
           onClick={executeAgents}
         >
-          {busy ? 'Queueing…' : 'Execute two agents'}
+          {busy ? 'Queueing…' : 'Execute agents'}
         </button>
       </div>
     </section>
 
-    {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute two configured agents to compare submissions.</div>}
+    {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute configured agents to compare submissions.</div>}
 
     {benchmark?.assignments?.map(assignment => {
       const execution = assignment.executions?.[0];
@@ -3689,5 +3741,13 @@ function BenchmarksPage() {
 }
 
 export default function App() {
-  return <Shell />;
+  return (
+    <ProjectProvider apiUrl={apiUrl}>
+      <Routes>
+        <Route path="/ide/analysis/:analysisId" element={<IdePage apiUrl={apiUrl} mode="analysis" />} />
+        <Route path="/ide/reference/:referenceId" element={<IdePage apiUrl={apiUrl} mode="reference" />} />
+        <Route path="*" element={<Shell />} />
+      </Routes>
+    </ProjectProvider>
+  );
 }

@@ -96,16 +96,24 @@ export function InBrowserIdeModal({
   githubUrl,
   fileTree,
   initialFilePath,
+  fileEndpoint,
+  rawFileEndpoint,
+  subtitleBadge,
+  statusbarLabel,
   onClose,
 }: {
-  apiUrl: string;
-  analysisId: string;
+  apiUrl?: string;
+  analysisId?: string;
   repoFullName: string;
-  commitSha: string;
+  commitSha?: string;
   githubUrl?: string;
   fileTree: FileTreeNode[];
   initialFilePath?: string;
-  onClose: () => void;
+  fileEndpoint?: string;
+  rawFileEndpoint?: string;
+  subtitleBadge?: string;
+  statusbarLabel?: string;
+  onClose?: () => void;
 }) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [fileQuery, setFileQuery] = useState('');
@@ -115,6 +123,11 @@ export function InBrowserIdeModal({
   const [theme, setTheme] = useState<'vs-dark' | 'light'>('vs-dark');
   const [wordWrap, setWordWrap] = useState<'off' | 'on'>('off');
   const [copied, setCopied] = useState(false);
+
+  const resolvedFileEndpoint = fileEndpoint ?? `${apiUrl}/analyses/${analysisId}/file`;
+  const resolvedRawEndpoint = rawFileEndpoint ?? `${apiUrl}/analyses/${analysisId}/file/raw`;
+  const badgeText = subtitleBadge ?? (commitSha ? commitSha.slice(0, 12) : 'workspace');
+  const footerStatusText = statusbarLabel ?? (commitSha ? `Snapshot ${commitSha.slice(0, 8)} (local scratchpad)` : 'Workspace (local scratchpad)');
 
   const filteredTree = useMemo(
     () => filterFileTree(fileTree, fileQuery.trim().toLowerCase()),
@@ -147,7 +160,7 @@ export function InBrowserIdeModal({
     const existing = tabs.find(tab => tab.path === filePath);
     if (existing) return;
 
-    fetch(`${apiUrl}/analyses/${analysisId}/file?path=${encodeURIComponent(filePath)}`)
+    fetch(`${resolvedFileEndpoint}?path=${encodeURIComponent(filePath)}`)
       .then(async response => {
         const text = await response.text();
         if (!response.ok) {
@@ -221,6 +234,7 @@ export function InBrowserIdeModal({
   }, []);
 
   useEffect(() => {
+    if (!onClose) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
@@ -262,7 +276,7 @@ export function InBrowserIdeModal({
     activeTab.content !== activeTab.originalContent,
   );
   const rawUrl = activeTab
-    ? `${apiUrl}/analyses/${analysisId}/file/raw?path=${encodeURIComponent(activeTab.path)}`
+    ? `${resolvedRawEndpoint}?path=${encodeURIComponent(activeTab.path)}`
     : '';
 
   const copyContent = async () => {
@@ -285,9 +299,8 @@ export function InBrowserIdeModal({
     );
   };
 
-  return (
-    <div className="ide-backdrop" role="dialog" aria-modal="true" aria-label={`In-browser IDE for ${repoFullName}`}>
-      <div className={`ide-shell ${theme === 'light' ? 'ide-light' : ''}`}>
+  const shell = (
+      <div className={`ide-shell ${onClose ? '' : 'ide-fullwindow'} ${theme === 'light' ? 'ide-light' : ''}`}>
         <header className="ide-topbar">
           <div className="ide-topbar-left">
             <button
@@ -302,7 +315,7 @@ export function InBrowserIdeModal({
               <Code2 size={16} />
               <strong>{repoFullName}</strong>
             </span>
-            <code className="ide-commit-pill">{commitSha.slice(0, 12)}</code>
+            <code className="ide-commit-pill">{badgeText}</code>
             {githubUrl && (
               <a
                 href={githubUrl}
@@ -347,9 +360,11 @@ export function InBrowserIdeModal({
             >
               {theme === 'vs-dark' ? <Sun size={16} /> : <Moon size={16} />}
             </button>
-            <button type="button" className="ide-close-btn" onClick={onClose} aria-label="Close IDE">
-              <X size={16} /> Close IDE
-            </button>
+            {onClose && (
+              <button type="button" className="ide-close-btn" onClick={onClose} aria-label="Close IDE">
+                <X size={16} /> Close IDE
+              </button>
+            )}
           </div>
         </header>
 
@@ -473,10 +488,18 @@ export function InBrowserIdeModal({
           <div className="ide-statusbar-right">
             {activeTab && <span>{activeTab.size.toLocaleString()} bytes</span>}
             <span>{activeLanguage}</span>
-            <span>Snapshot {commitSha.slice(0, 8)} (local scratchpad)</span>
+            <span>{footerStatusText}</span>
           </div>
         </footer>
       </div>
-    </div>
   );
+
+  if (onClose) {
+    return (
+      <div className="ide-backdrop" role="dialog" aria-modal="true" aria-label={`In-browser IDE for ${repoFullName}`}>
+        {shell}
+      </div>
+    );
+  }
+  return shell;
 }

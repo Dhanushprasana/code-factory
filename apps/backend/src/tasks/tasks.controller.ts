@@ -7,8 +7,10 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   StreamableFile,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { createReadStream, promises as fs } from 'fs';
 import { HarborPackageService } from './harbor-package.service';
 import { HarborRunnerService } from './harbor-runner.service';
@@ -112,6 +114,31 @@ export class TasksController {
       type: 'application/gzip',
       disposition: `attachment; filename="${archive.filename}"`,
     });
+  }
+
+  @Get('references/:id/workspace/tree')
+  getReferenceWorkspaceTree(@Param('id') referenceId: string) {
+    return this.referenceSolutions.getWorkspaceTree(referenceId);
+  }
+
+  @Get('references/:id/workspace/file')
+  getReferenceWorkspaceFile(
+    @Param('id') referenceId: string,
+    @Query('path') filePath?: string,
+  ) {
+    return this.referenceSolutions.getWorkspaceFileContent(referenceId, filePath);
+  }
+
+  @Get('references/:id/workspace/file/raw')
+  async getReferenceWorkspaceRawFile(
+    @Param('id') referenceId: string,
+    @Query('path') filePath: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const { stream, mimeType, fileName } = await this.referenceSolutions.getWorkspaceRawFileStream(referenceId, filePath);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `inline; filename="${fileName.replace(/"/g, '')}"`);
+    return new StreamableFile(stream);
   }
 
   @Post('references/:id/validation/execute')

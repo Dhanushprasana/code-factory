@@ -594,6 +594,26 @@ describe('ReferenceSolutionsService review gates', () => {
       const archive = await service.createWorkspaceArchive('reference-1');
       expect(archive.filename).toBe('reference-reference-1-workspace.tar.gz');
       expect(fs.statSync(archive.path).size).toBeGreaterThan(0);
+
+      const tree = await service.getWorkspaceTree('reference-1');
+      expect(tree.referenceId).toBe('reference-1');
+      expect(tree.entries).toEqual(
+        expect.arrayContaining([
+          { path: 'repositories/repo-1/src/index.js', type: 'file' },
+          { path: 'repositories/repo-1/tests/reference.test.js', type: 'file' },
+        ]),
+      );
+
+      const fileResult = await service.getWorkspaceFileContent(
+        'reference-1',
+        'repositories/repo-1/src/index.js',
+      );
+      expect(fileResult.binary).toBe(false);
+      expect(fileResult.content?.replace(/\r\n/g, '\n')).toBe("export const value = 'new';\n");
+
+      await expect(
+        service.getWorkspaceFileContent('reference-1', '../outside.txt'),
+      ).rejects.toThrow();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

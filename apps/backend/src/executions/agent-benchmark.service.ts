@@ -73,12 +73,13 @@ export class AgentBenchmarkService {
     const agentIds = Array.isArray(input.agentIds)
       ? input.agentIds.filter((value): value is string => typeof value === 'string')
       : [];
-    if (agentIds.length !== 2 || new Set(agentIds).size !== 2) {
-      throw new BadRequestException('Select exactly two different coding agents.');
+    const uniqueAgentIds = Array.from(new Set(agentIds));
+    if (uniqueAgentIds.length === 0 || uniqueAgentIds.length !== agentIds.length) {
+      throw new BadRequestException('Select at least one unique coding agent.');
     }
-    const selectedAgents = await Promise.all(agentIds.map((id) => this.agents.findOneBy({ id })));
+    const selectedAgents = await Promise.all(uniqueAgentIds.map((id) => this.agents.findOneBy({ id })));
     if (selectedAgents.some((agent) => !agent || agent.status !== 'ready')) {
-      throw new BadRequestException('Both selected agents must exist and be ready.');
+      throw new BadRequestException('All selected agents must exist and be ready.');
     }
     const agents = selectedAgents as AgentEntity[];
     const baseline = task.baselineManifest;

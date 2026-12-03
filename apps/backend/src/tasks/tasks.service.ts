@@ -66,6 +66,7 @@ interface SaveTaskInput {
   constraints?: unknown;
   affectedModules?: unknown;
   targetFiles?: unknown;
+  evidence?: unknown;
 }
 
 interface TaskSuggestionResponse {
@@ -402,6 +403,7 @@ export class TasksService {
       constraints: input.constraints ?? current.constraints,
       affected_modules: input.affectedModules ?? current.affectedModules,
       target_files: input.targetFiles ?? current.targetFiles ?? [],
+      evidence: input.evidence ?? current.evidence,
     };
     const content = this.normalizeTask(changes);
     Object.assign(task, content);

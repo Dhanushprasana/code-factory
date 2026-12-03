@@ -433,14 +433,7 @@ export class ReferenceSolutionsService {
   }
 
   async createWorkspaceArchive(referenceId: string) {
-    const reference = await this.findReference(referenceId);
-    if (reference.validation.apply_status !== 'applied') {
-      throw new BadRequestException('Apply the patches to a review workspace before downloading it.');
-    }
-    const workspaceRoot = this.workspacePath(reference.id);
-    if (!fs.existsSync(workspaceRoot)) {
-      throw new BadRequestException('The applied review workspace is no longer available.');
-    }
+    const { reference, workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
     const archivePath = `${workspaceRoot}-${randomUUID()}.tar.gz`;
     this.assertStoragePath(archivePath);
     await execFileAsync('tar', [
@@ -453,6 +446,135 @@ export class ReferenceSolutionsService {
     return {
       path: archivePath,
       filename: `reference-${reference.id}-workspace.tar.gz`,
+    };
+  }
+
+  async getWorkspaceTree(referenceId: string) {
+    const { reference, workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
+    const workspace = reference.validation.workspace as {
+      applied_at?: string;
+      repositories?: Array<{
+        repository_id?: string;
+        repository_name?: string;
+        directory?: string;
+      }>;
+    } | undefined;
+
+    const entries: Array<{ path: string; type: 'file' | 'directory' }> = [];
+    const maxEntries = 25_000;
+    const walk = (dirPath: string, relativeBase: string) => {
+      if (entries.length >= maxEntries) return;
+      const dirEntries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const entry of dirEntries) {
+        if (entries.length >= maxEntries) break;
+        if (entry.isSymbolicLink()) continue;
+        if (entry.name === '.git' || entry.name === 'node_modules') continue;
+        const relPath = relativeBase ? `${relativeBase}/${entry.name}` : entry.name;
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          entries.push({ path: relPath, type: 'directory' });
+          walk(fullPath, relPath);
+        } else if (entry.isFile()) {
+          entries.push({ path: relPath, type: 'file' });
+        }
+      }
+    };
+    walk(workspaceRoot, '');
+
+    return {
+      referenceId: reference.id,
+      taskId: reference.taskId,
+      appliedAt: workspace?.applied_at ?? null,
+      repositories: (workspace?.repositories ?? []).map((repo) => ({
+        repositoryId: repo.repository_id ?? '',
+        repositoryName: repo.repository_name ?? repo.repository_id ?? '',
+        directory: repo.directory ?? '',
+      })),
+      entries,
+    };
+  }
+
+  async getWorkspaceFileContent(referenceId: string, filePath?: string) {
+    const { targetPath, relativePath, stat } = await this.resolveWorkspaceFile(referenceId, filePath);
+    const maxBytes = 512 * 1024;
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const buffer = Buffer.alloc(bytesToRead);
+    const fd = fs.openSync(targetPath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, bytesToRead, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const binary = buffer.includes(0);
+    return {
+      path: relativePath,
+      size: stat.size,
+      truncated: stat.size > maxBytes,
+      binary,
+      content: binary ? null : buffer.toString('utf8'),
+    };
+  }
+
+  async getWorkspaceRawFileStream(referenceId: string, filePath?: string) {
+    const { targetPath } = await this.resolveWorkspaceFile(referenceId, filePath);
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.bmp': 'image/bmp',
+      '.avif': 'image/avif',
+      '.pdf': 'application/pdf',
+    };
+    return {
+      stream: fs.createReadStream(targetPath),
+      mimeType: mimeMap[ext] ?? 'application/octet-stream',
+      fileName: path.basename(targetPath),
+    };
+  }
+
+  private async requireAppliedWorkspace(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    if (reference.validation.apply_status !== 'applied') {
+      throw new BadRequestException('Apply the patches to a review workspace before opening it.');
+    }
+    const workspaceRoot = this.workspacePath(reference.id);
+    this.assertStoragePath(workspaceRoot);
+    if (!fs.existsSync(workspaceRoot)) {
+      throw new NotFoundException('The applied review workspace is no longer available.');
+    }
+    return { reference, workspaceRoot: path.resolve(workspaceRoot) };
+  }
+
+  private async resolveWorkspaceFile(referenceId: string, filePath?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+
+    const { workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
+    const targetPath = path.resolve(workspaceRoot, normalizedInput);
+    const relative = path.relative(workspaceRoot, targetPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new BadRequestException('File path must stay within the review workspace directory.');
+    }
+    if (!fs.existsSync(targetPath)) {
+      throw new NotFoundException('File was not found in this review workspace.');
+    }
+    const stat = fs.statSync(targetPath);
+    if (!stat.isFile()) {
+      throw new BadRequestException('Selected path is not a file.');
+    }
+    return {
+      targetPath,
+      relativePath: relative.replace(/\\/g, '/'),
+      stat,
     };
   }
 
