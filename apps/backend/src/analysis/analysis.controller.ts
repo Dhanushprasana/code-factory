@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
 import { AnalysisService } from './analysis.service';
 
 @Controller()
@@ -36,7 +36,7 @@ export class AnalysisController {
   @Post('analyses/:id/features')
   extractFeatures(
     @Param('id') analysisId: string,
-    @Body() body: { provider?: unknown } | null = {},
+    @Body() body: { provider?: unknown; llmConfigId?: unknown } | null = {},
   ) {
     return this.analysisService.extractFeaturesWithLlm(analysisId, body);
   }
@@ -49,5 +49,13 @@ export class AnalysisController {
   @Get('analyses/:id/context.md')
   async getContextMarkdown(@Param('id') analysisId: string) {
     return this.analysisService.getContextMarkdown(analysisId);
+  }
+
+  @Get('analyses/:id/file')
+  getFileContent(
+    @Param('id') analysisId: string,
+    @Query('path') filePath?: string,
+  ) {
+    return this.analysisService.getFileContent(analysisId, filePath);
   }
 }

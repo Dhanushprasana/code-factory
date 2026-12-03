@@ -111,6 +111,8 @@ class TaskGenerationRequest(BaseModel):
     operation_id: str | None = None
     project_id: str
     provider: TaskProvider
+    model: str | None = None
+    base_url: str | None = None
     user_idea: str | None = Field(default=None, max_length=1000)
     category: str = "feature"
     difficulty: str = "medium"
@@ -748,8 +750,12 @@ def resolve_provider_settings(
     provider: TaskProvider,
     api_key_override: str | None = None,
     feature_extraction: bool = False,
+    model_override: str | None = None,
+    base_url_override: str | None = None,
 ) -> tuple[str | None, str, str]:
     """Return (api_key, model, base_url) for openrouter, antigravity, or ollama."""
+    explicit_model = model_override.strip() if isinstance(model_override, str) and model_override.strip() else None
+    explicit_base_url = base_url_override.strip() if isinstance(base_url_override, str) and base_url_override.strip() else None
     if provider == "openrouter":
         api_key = (api_key_override or os.getenv("OPENROUTER_API_KEY", "")).strip()
         if not api_key:
@@ -761,11 +767,11 @@ def resolve_provider_settings(
                 ),
             )
         model_setting = "OPENROUTER_FEATURE_MODEL" if feature_extraction else "OPENROUTER_MODEL"
-        model = _env_setting(
+        model = explicit_model or _env_setting(
             model_setting,
             _env_setting("OPENROUTER_MODEL", "google/gemini-flash-1.5-8b"),
         )
-        base_url = _env_setting("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+        base_url = explicit_base_url or _env_setting("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
         return api_key, model, base_url
     if provider == "antigravity":
         api_key = (
@@ -781,19 +787,19 @@ def resolve_provider_settings(
                     "Set it in apps/backend/.env and start Docker Compose with --env-file apps/backend/.env."
                 ),
             )
-        model = _env_setting("ANTIGRAVITY_MODEL", "gemini-flash-lite-latest")
-        base_url = _env_setting(
+        model = explicit_model or _env_setting("ANTIGRAVITY_MODEL", "gemini-flash-lite-latest")
+        base_url = explicit_base_url or _env_setting(
             "ANTIGRAVITY_BASE_URL",
             "https://generativelanguage.googleapis.com/v1beta/openai",
         )
         return api_key, model, base_url
     return (
         None,
-        _env_setting(
+        explicit_model or _env_setting(
             "OLLAMA_FEATURE_MODEL" if feature_extraction else "OLLAMA_MODEL",
             _env_setting("OLLAMA_MODEL", "qwen2.5:7b"),
         ),
-        _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1"),
+        explicit_base_url or _env_setting("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1"),
     )
 
 
@@ -801,7 +807,12 @@ async def generate_task_suggestions(
     request: TaskGenerationRequest,
     api_key_override: str | None = None,
 ) -> TaskGenerationResponse:
-    api_key, model, base_url = resolve_provider_settings(request.provider, api_key_override)
+    api_key, model, base_url = resolve_provider_settings(
+        request.provider,
+        api_key_override,
+        model_override=request.model,
+        base_url_override=request.base_url,
+    )
     token_budget = int(os.getenv("TASK_CONTEXT_TOKEN_BUDGET", "10000"))
     output_token_budget = int(os.getenv("TASK_OUTPUT_TOKEN_BUDGET", "3000"))
     context, manifest = build_task_context(
@@ -829,6 +840,9 @@ async def generate_task_suggestions(
                 GapAnalysisRequest(
                     repository_name=first_repo.get("repository", ""),
                     provider=request.provider,
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
                     task_category=request.category,
                     scope_filter=request.scope_filter,
                     user_idea=request.user_idea,
@@ -936,6 +950,9 @@ async def generate_task_suggestions(
                     verify_task_candidate(
                         TaskVerificationRequest(
                             provider=request.provider,
+                            model=model,
+                            base_url=base_url,
+                            api_key=api_key,
                             task=candidate.model_dump(exclude={"verification"}),
                             scope_filter=request.scope_filter,
                             task_categories=request.task_categories or [request.category],

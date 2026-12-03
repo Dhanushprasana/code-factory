@@ -8,10 +8,12 @@ import { AnalysisService } from './analysis.service';
 import { VectorContextService } from './vector-context.service';
 import { RepositoryEntity } from '../repositories/entities/repository.entity';
 import { RepositorySnapshotEntity } from '../repositories/entities/repository-snapshot.entity';
+import { LlmConfigsModule } from '../llm-configs/llm-configs.module';
 
 @Module({
   imports: [
     BullModule.registerQueue({ name: 'repository-analysis' }),
+    LlmConfigsModule,
     TypeOrmModule.forFeature([
       RepositoryAnalysisEntity,
       RepositoryEntity,

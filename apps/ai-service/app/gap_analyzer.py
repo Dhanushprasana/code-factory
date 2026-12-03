@@ -34,6 +34,9 @@ class GapAnalysisOutput(BaseModel):
 class GapAnalysisRequest(BaseModel):
     repository_name: str
     provider: Literal["openrouter", "ollama", "antigravity"] = "openrouter"
+    model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
     task_category: str = "feature"
     scope_filter: Literal["core_library", "all"] = "core_library"
     user_idea: str | None = Field(default=None, max_length=1000)
@@ -50,7 +53,12 @@ def _gap_response_schema() -> dict[str, Any]:
 
 async def analyze_gaps(request: GapAnalysisRequest) -> dict[str, Any]:
     """Identify concrete functional gaps from feature inventory and module scopes."""
-    api_key, model, base_url = _resolve_provider_config(request.provider)
+    api_key, model, base_url = _resolve_provider_config(
+        request.provider,
+        api_key_override=request.api_key,
+        model_override=request.model,
+        base_url_override=request.base_url,
+    )
 
     filtered_modules = [
         m for m in request.modules

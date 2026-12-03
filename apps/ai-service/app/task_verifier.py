@@ -31,6 +31,9 @@ class TaskVerificationResult(BaseModel):
 
 class TaskVerificationRequest(BaseModel):
     provider: Literal["openrouter", "ollama", "antigravity"] = "openrouter"
+    model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
     task: dict[str, Any]
     scope_filter: Literal["core_library", "all"] = "core_library"
     task_categories: list[str] = Field(default_factory=list)
@@ -47,7 +50,12 @@ def _verification_response_schema() -> dict[str, Any]:
 
 async def verify_task_candidate(request: TaskVerificationRequest) -> dict[str, Any]:
     """Verify a generated task against source evidence, feature inventory, and scope rules."""
-    api_key, model, base_url = _resolve_provider_config(request.provider)
+    api_key, model, base_url = _resolve_provider_config(
+        request.provider,
+        api_key_override=request.api_key,
+        model_override=request.model,
+        base_url_override=request.base_url,
+    )
 
     bounded_chunks = [
         {

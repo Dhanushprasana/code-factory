@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FileCode2, Play, RefreshCw, Trophy } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { MultiSelectDropdown } from './MultiSelectDropdown';
 
 export interface HarborAgentSummary {
   id: string;
@@ -53,8 +54,10 @@ export function LeaderboardPage({
   const [agents, setAgents] = useState<HarborAgentSummary[]>([]);
   const [packages, setPackages] = useState<HarborPackageItem[]>([]);
   const [runs, setRuns] = useState<HarborRunEntry[]>([]);
-  const [selectedAgentId, setSelectedAgentId] = useState<string>('all');
-  const [selectedPackageId, setSelectedPackageId] = useState<string>('all');
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
+  const [selectedPackageIds, setSelectedPackageIds] = useState<string[]>([]);
+  const initializedAgentsRef = useRef(false);
+  const initializedPackagesRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [runningRequest, setRunningRequest] = useState(false);
   const [notice, setNotice] = useState('');
@@ -69,9 +72,27 @@ export function LeaderboardPage({
         fetch(`${apiUrl}/harbor-packages`).then(r => (r.ok ? r.json() : [])),
         fetch(`${apiUrl}/harbor/runs`).then(r => (r.ok ? r.json() : [])),
       ]);
-      setAgents(Array.isArray(agentsRes) ? agentsRes : []);
-      setPackages(Array.isArray(packagesRes) ? packagesRes : []);
+      const nextAgents: HarborAgentSummary[] = Array.isArray(agentsRes) ? agentsRes : [];
+      const nextPackages: HarborPackageItem[] = Array.isArray(packagesRes) ? packagesRes : [];
+      setAgents(nextAgents);
+      setPackages(nextPackages);
       setRuns(Array.isArray(runsRes) ? runsRes : []);
+
+      if (!initializedAgentsRef.current && nextAgents.length > 0) {
+        initializedAgentsRef.current = true;
+        setSelectedAgentIds(nextAgents.filter(a => a.status === 'ready').map(a => a.id));
+      } else {
+        const validIds = new Set(nextAgents.map(a => a.id));
+        setSelectedAgentIds(prev => prev.filter(id => validIds.has(id)));
+      }
+
+      if (!initializedPackagesRef.current && nextPackages.length > 0) {
+        initializedPackagesRef.current = true;
+        setSelectedPackageIds(nextPackages.map(p => p.packageId));
+      } else {
+        const validPkgIds = new Set(nextPackages.map(p => p.packageId));
+        setSelectedPackageIds(prev => prev.filter(id => validPkgIds.has(id)));
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load leaderboard data.');
     } finally {
@@ -93,18 +114,21 @@ export function LeaderboardPage({
     return () => window.clearInterval(timer);
   }, [runs, apiUrl]);
 
-  const handleRunHarbor = async (agentIdOverride?: string) => {
+  const handleRunHarbor = async (agentIdsOverride?: string[] | 'all') => {
     setError('');
     setNotice('');
     setRunningRequest(true);
-    const targetId = agentIdOverride ?? selectedAgentId;
+    const targetAgentIds = agentIdsOverride === 'all'
+      ? ['all']
+      : (agentIdsOverride ?? selectedAgentIds);
+    const targetPackageIds = selectedPackageIds.length > 0 ? selectedPackageIds : ['all'];
     try {
       const res = await fetch(`${apiUrl}/harbor/run`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: targetId,
-          packageId: selectedPackageId,
+          agentIds: targetAgentIds,
+          packageIds: targetPackageIds,
         }),
       });
       const body = await res.json().catch(() => null);
@@ -114,9 +138,9 @@ export function LeaderboardPage({
       const started = Array.isArray(body) ? (body as HarborRunEntry[]) : [];
       setRuns(prev => [...started, ...prev]);
       setNotice(
-        targetId === 'all'
-          ? `Started Harbor evaluation across ${started.length} ready agent(s).`
-          : `Started Harbor evaluation for "${started[0]?.agentName ?? 'selected agent'}".`,
+        started.length === 1 && agentIdsOverride !== 'all'
+          ? `Started Harbor evaluation for "${started[0]?.agentName ?? 'selected agent'}".`
+          : `Started Harbor evaluation across ${started.length} agent(s).`,
       );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not start Harbor run.');
@@ -162,8 +186,32 @@ export function LeaderboardPage({
     });
   }, [agents, runs]);
 
-  const readyCount = agents.filter(a => a.status === 'ready').length;
+  const readyAgentIds = useMemo(
+    () => agents.filter(a => a.status === 'ready').map(a => a.id),
+    [agents],
+  );
+  const readyCount = readyAgentIds.length;
   const topScore = leaderboardRows[0]?.avgScore ?? 0;
+
+  const agentOptions = useMemo(
+    () =>
+      agents.map(agent => ({
+        value: agent.id,
+        label: agent.name,
+        sublabel: `${agent.provider} · ${agent.status}`,
+      })),
+    [agents],
+  );
+
+  const packageOptions = useMemo(
+    () =>
+      packages.map(pkg => ({
+        value: pkg.packageId,
+        label: pkg.title,
+        sublabel: pkg.packageId,
+      })),
+    [packages],
+  );
 
   return (
     <div className="page leaderboard-page">
@@ -221,33 +269,30 @@ export function LeaderboardPage({
           </div>
         </div>
         <div className="harbor-launcher-controls">
-          <label>
-            Target Agent
-            <select value={selectedAgentId} onChange={e => setSelectedAgentId(e.target.value)}>
-              <option value="all">All Ready Agents ({readyCount})</option>
-              {agents.map(agent => (
-                <option key={agent.id} value={agent.id}>
-                  {agent.name} ({agent.provider} · {agent.status})
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Harbor Package
-            <select value={selectedPackageId} onChange={e => setSelectedPackageId(e.target.value)}>
-              <option value="all">All Finalized Packages ({packages.length})</option>
-              {packages.map(pkg => (
-                <option key={pkg.packageId} value={pkg.packageId}>
-                  {pkg.title} ({pkg.packageId})
-                </option>
-              ))}
-            </select>
-          </label>
+          <MultiSelectDropdown
+            label="Target Agent"
+            options={agentOptions}
+            selectedValues={selectedAgentIds}
+            onChange={setSelectedAgentIds}
+            allOptionLabel={`All Ready Agents (${readyCount})`}
+            allMatchValues={readyAgentIds}
+            placeholder="Select agents…"
+            pluralNoun="agents"
+          />
+          <MultiSelectDropdown
+            label="Harbor Package"
+            options={packageOptions}
+            selectedValues={selectedPackageIds}
+            onChange={setSelectedPackageIds}
+            allOptionLabel={`All Finalized Packages (${packages.length})`}
+            placeholder="Select packages…"
+            pluralNoun="packages"
+          />
           <button
             type="button"
             className="primary-button"
             onClick={() => handleRunHarbor()}
-            disabled={agents.length === 0 || packages.length === 0 || runningRequest}
+            disabled={selectedAgentIds.length === 0 || selectedPackageIds.length === 0 || runningRequest}
           >
             <Play size={15} /> {runningRequest ? 'Starting…' : 'Run Harbor'}
           </button>
@@ -316,7 +361,7 @@ export function LeaderboardPage({
                         type="button"
                         className="secondary-button compact-button"
                         disabled={packages.length === 0 || runningRequest}
-                        onClick={() => handleRunHarbor(row.agent.id)}
+                        onClick={() => handleRunHarbor([row.agent.id])}
                       >
                         <Play size={12} /> Run Harbor
                       </button>

@@ -4,9 +4,14 @@ jest.mock('@nestjs/bullmq', () => ({
 
 import {
   BadGatewayException,
+  BadRequestException,
   GatewayTimeoutException,
+  NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { ConfigService } from '@nestjs/config';
 import type { Queue } from 'bullmq';
 import type { Repository } from 'typeorm';
@@ -147,5 +152,67 @@ describe('AnalysisService feature extraction', () => {
         body: expect.stringContaining('"provider":"openrouter"'),
       }),
     );
+  });
+});
+
+describe('AnalysisService file content lookup', () => {
+  let tempRoot: string;
+  let snapshotDir: string;
+  let service: AnalysisService;
+
+  beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'analysis-file-test-'));
+    snapshotDir = path.join(tempRoot, 'snapshot-1');
+    fs.mkdirSync(path.join(snapshotDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(snapshotDir, 'src', 'index.ts'), 'export const hello = "world";\n', 'utf8');
+
+    const analysis = {
+      id: 'analysis-id',
+      repositoryId: 'repository-id',
+      snapshotId: 'snapshot-id',
+      commitSha: 'abc1234',
+      status: 'completed',
+    } as RepositoryAnalysisEntity;
+
+    const queryBuilder = {
+      addSelect: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      getOne: jest.fn().mockResolvedValue({ checkoutPath: snapshotDir }),
+    };
+
+    service = new AnalysisService(
+      {} as Queue,
+      { get: jest.fn() } as unknown as ConfigService,
+      { findOneBy: jest.fn().mockResolvedValue(analysis) } as unknown as Repository<RepositoryAnalysisEntity>,
+      {} as unknown as Repository<RepositoryEntity>,
+      { createQueryBuilder: jest.fn().mockReturnValue(queryBuilder) } as unknown as Repository<RepositorySnapshotEntity>,
+    );
+    (service as unknown as { storagePath: string }).storagePath = tempRoot;
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('reads file contents from the pinned snapshot checkout', async () => {
+    const result = await service.getFileContent('analysis-id', 'src/index.ts');
+
+    expect(result).toEqual({
+      path: 'src/index.ts',
+      size: 30,
+      truncated: false,
+      binary: false,
+      content: 'export const hello = "world";\n',
+    });
+  });
+
+  it('rejects empty or traversing file paths', async () => {
+    await expect(service.getFileContent('analysis-id', '')).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.getFileContent('analysis-id', '../secret.txt')).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('returns not found for missing files', async () => {
+    await expect(service.getFileContent('analysis-id', 'src/missing.ts')).rejects.toBeInstanceOf(NotFoundException);
   });
 });

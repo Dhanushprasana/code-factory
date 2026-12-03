@@ -59,6 +59,8 @@ class FeatureExtractionRequest(BaseModel):
     commit_sha: str
     repository_name: str
     provider: TaskProvider = "openrouter"
+    model: str | None = None
+    base_url: str | None = None
     summary: dict[str, Any] = Field(default_factory=dict)
     vector_chunks: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -135,11 +137,15 @@ def _resolve_provider_config(
     provider: TaskProvider,
     api_key_override: str | None = None,
     feature_extraction: bool = False,
+    model_override: str | None = None,
+    base_url_override: str | None = None,
 ) -> tuple[str | None, str, str]:
     return resolve_provider_settings(
         provider,
         api_key_override=api_key_override,
         feature_extraction=feature_extraction,
+        model_override=model_override,
+        base_url_override=base_url_override,
     )
 
 
@@ -224,6 +230,8 @@ async def extract_features_from_chunks(
         request.provider,
         api_key_override,
         feature_extraction=True,
+        model_override=request.model,
+        base_url_override=request.base_url,
     )
     compact_summary, bounded_chunks = _prepare_feature_inputs(request)
 
@@ -316,6 +324,8 @@ async def extract_feature_inventory(
         request.provider,
         api_key_override,
         feature_extraction=True,
+        model_override=request.model,
+        base_url_override=request.base_url,
     )
     compact_summary, bounded_chunks = _prepare_feature_inputs(request)
 

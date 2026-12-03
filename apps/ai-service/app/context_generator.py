@@ -90,21 +90,27 @@ async def generate_repository_context_markdown(
     repository_path: str,
     summary: dict[str, Any] | None = None,
     report: dict[str, Any] | None = None,
-    model: str = DEFAULT_NEMOTRON_MODEL,
+    model: str | None = None,
     api_key: str | None = None,
-    base_url: str = DEFAULT_OPENROUTER_BASE_URL,
+    base_url: str | None = None,
+    provider: str = "openrouter",
 ) -> dict[str, Any]:
     summary = summary or {}
     report = report or {}
     root = Path(repository_path).resolve()
 
-    if not api_key:
-        api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail="OpenRouter requires OPENROUTER_API_KEY. Configure it in apps/backend/.env.",
-        )
+    from app.task_factory import resolve_provider_settings
+
+    normalized_provider = provider if provider in {"openrouter", "antigravity", "ollama"} else "openrouter"
+    resolved_api_key, resolved_model, resolved_base_url = resolve_provider_settings(
+        normalized_provider,  # type: ignore[arg-type]
+        api_key_override=api_key,
+        model_override=model,
+        base_url_override=base_url,
+    )
+    api_key = resolved_api_key
+    model = resolved_model
+    base_url = resolved_base_url
 
     # 1. Harvest grounded repository evidence
     readme_snippet = _find_readmes(root)
@@ -222,10 +228,11 @@ List environment variables required and shell commands to install, build, test, 
 Ensure the markdown is crisp, formatted with standard GitHub-flavored Markdown, with no placeholders or generic filler text.
 Write the Markdown directly now:"""
 
-    headers = {
+    headers: dict[str, str] = {
         "content-type": "application/json",
-        "authorization": f"Bearer {api_key}",
     }
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
 
     try:
         async with httpx.AsyncClient(

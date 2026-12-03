@@ -21,6 +21,8 @@ import { CreateTaskFactoryTables1710000000002 } from './database/migrations/1710
 import { ReferenceSolutions1795280500000 } from './database/migrations/1795280500000-ReferenceSolutions';
 import { AddContextToRepositoryAnalyses1795280800000 } from './database/migrations/1795280800000-AddContextToRepositoryAnalyses';
 import { ReferenceSolutionModificationsAndSolveScript1795280900000 } from './database/migrations/1795280900000-ReferenceSolutionModificationsAndSolveScript';
+import { CreateLlmConfigs1795281000000 } from './database/migrations/1795281000000-CreateLlmConfigs';
+import { LlmConfigsModule } from './llm-configs/llm-configs.module';
 
 @Module({
   imports: [
@@ -54,6 +56,7 @@ import { ReferenceSolutionModificationsAndSolveScript1795280900000 } from './dat
           VectorAndGraphContext1795280700000,
           AddContextToRepositoryAnalyses1795280800000,
           ReferenceSolutionModificationsAndSolveScript1795280900000,
+          CreateLlmConfigs1795281000000,
         ],
         migrationsRun: true,
         synchronize: true,
@@ -69,6 +72,7 @@ import { ReferenceSolutionModificationsAndSolveScript1795280900000 } from './dat
     AgentsModule,
     TasksModule,
     AgentsBenchmarkModule,
+    LlmConfigsModule,
   ],
   controllers: [AppController],
 })

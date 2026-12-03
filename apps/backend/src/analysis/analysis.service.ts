@@ -19,6 +19,7 @@ import { RepositoryAnalysisEntity } from './entities/repository-analysis.entity'
 import { RepositoryEntity } from '../repositories/entities/repository.entity';
 import { RepositorySnapshotEntity } from '../repositories/entities/repository-snapshot.entity';
 import { AnalyzedChunkInput, AnalyzedGraphInput, VectorContextService } from './vector-context.service';
+import { LlmConfigsService, ResolvedLlmConfig } from '../llm-configs/llm-configs.service';
 
 interface AnalysisServiceResponse {
   operation_id: string;
@@ -50,6 +51,8 @@ export class AnalysisService {
     private readonly snapshots: Repository<RepositorySnapshotEntity>,
     @Optional()
     private readonly vectorContext?: VectorContextService,
+    @Optional()
+    private readonly llmConfigs?: LlmConfigsService,
   ) {}
 
   async startAnalysis(
@@ -236,34 +239,52 @@ export class AnalysisService {
             chunks: result.chunks,
             graph: result.report.graph as AnalyzedGraphInput | undefined,
           });
-          const hasOpenRouter = Boolean(this.config.get<string>('OPENROUTER_API_KEY')?.trim());
-          const hasAntigravity = Boolean(
-            this.config.get<string>('ANTIGRAVITY_API_KEY')?.trim()
-            || this.config.get<string>('GEMINI_API_KEY')?.trim(),
-          );
-          const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
-          if (
-            hasOpenRouter
-            || hasAntigravity
-            || configuredProvider === 'openrouter'
-            || configuredProvider === 'ollama'
-            || configuredProvider === 'antigravity'
-          ) {
-            try {
-              const autoProvider = configuredProvider === 'ollama'
-                ? 'ollama'
-                : configuredProvider === 'antigravity' || (!hasOpenRouter && hasAntigravity)
-                  ? 'antigravity'
-                  : 'openrouter';
-              await this.extractFeaturesWithLlm(analysis.id, {
-                provider: autoProvider,
-              });
-            } catch (featureError) {
-              this.logger.warn(
-                `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${
-                  featureError instanceof Error ? featureError.message : String(featureError)
-                }`,
-              );
+          if (this.llmConfigs) {
+            const selectedLlm = await this.llmConfigs.getSelectedResolved();
+            if (selectedLlm.provider === 'ollama' || Boolean(selectedLlm.apiKey)) {
+              try {
+                await this.extractFeaturesWithLlm(analysis.id, {
+                  llmConfigId: selectedLlm.id,
+                  provider: selectedLlm.provider,
+                });
+              } catch (featureError) {
+                this.logger.warn(
+                  `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${
+                    featureError instanceof Error ? featureError.message : String(featureError)
+                  }`,
+                );
+              }
+            }
+          } else {
+            const hasOpenRouter = Boolean(this.config.get<string>('OPENROUTER_API_KEY')?.trim());
+            const hasAntigravity = Boolean(
+              this.config.get<string>('ANTIGRAVITY_API_KEY')?.trim()
+              || this.config.get<string>('GEMINI_API_KEY')?.trim(),
+            );
+            const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
+            if (
+              hasOpenRouter
+              || hasAntigravity
+              || configuredProvider === 'openrouter'
+              || configuredProvider === 'ollama'
+              || configuredProvider === 'antigravity'
+            ) {
+              try {
+                const autoProvider = configuredProvider === 'ollama'
+                  ? 'ollama'
+                  : configuredProvider === 'antigravity' || (!hasOpenRouter && hasAntigravity)
+                    ? 'antigravity'
+                    : 'openrouter';
+                await this.extractFeaturesWithLlm(analysis.id, {
+                  provider: autoProvider,
+                });
+              } catch (featureError) {
+                this.logger.warn(
+                  `Could not run automatic LLM feature extraction for analysis ${analysis.id}: ${
+                    featureError instanceof Error ? featureError.message : String(featureError)
+                  }`,
+                );
+              }
             }
           }
         } catch (vectorError) {
@@ -300,7 +321,7 @@ export class AnalysisService {
 
   async extractFeaturesWithLlm(
     analysisId: string,
-    input: { provider?: unknown } | null = {},
+    input: { provider?: unknown; llmConfigId?: unknown } | null = {},
   ) {
     const analysis = await this.findAnalysis(analysisId);
     if (analysis.status !== 'completed' || !analysis.summary || !analysis.report) {
@@ -309,12 +330,25 @@ export class AnalysisService {
     if (!this.vectorContext) {
       throw new ServiceUnavailableException('Vector context storage is not available.');
     }
+    const requestedLlmConfigId = typeof input?.llmConfigId === 'string' && input.llmConfigId.trim()
+      ? input.llmConfigId.trim()
+      : undefined;
     const requestedProvider = input?.provider;
+    let resolvedLlm: ResolvedLlmConfig | null = null;
     let provider: 'openrouter' | 'ollama' | 'antigravity';
-    if (requestedProvider === 'openrouter' || requestedProvider === 'ollama' || requestedProvider === 'antigravity') {
+    if (requestedLlmConfigId && this.llmConfigs) {
+      resolvedLlm = await this.llmConfigs.resolveById(requestedLlmConfigId);
+      provider = resolvedLlm.provider;
+    } else if (requestedProvider === 'openrouter' || requestedProvider === 'ollama' || requestedProvider === 'antigravity') {
       provider = requestedProvider;
+      if (this.llmConfigs) {
+        resolvedLlm = this.llmConfigs.resolveFromEnv(provider);
+      }
     } else if (requestedProvider !== undefined) {
       throw new BadRequestException('Provider must be openrouter, antigravity, or ollama.');
+    } else if (this.llmConfigs) {
+      resolvedLlm = await this.llmConfigs.getSelectedResolved();
+      provider = resolvedLlm.provider;
     } else {
       const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
       if (configuredProvider === 'ollama' || configuredProvider === 'antigravity') {
@@ -367,10 +401,10 @@ export class AnalysisService {
       this.config.get<string>('ANTIGRAVITY_API_KEY')
       || this.config.get<string>('GEMINI_API_KEY')
     )?.trim();
-    if (provider === 'openrouter' && openRouterApiKey) {
-      featureHeaders.authorization = `Bearer ${openRouterApiKey}`;
-    } else if (provider === 'antigravity' && antigravityApiKey) {
-      featureHeaders.authorization = `Bearer ${antigravityApiKey}`;
+    const effectiveApiKey = resolvedLlm?.apiKey
+      ?? (provider === 'openrouter' ? openRouterApiKey : provider === 'antigravity' ? antigravityApiKey : undefined);
+    if (provider !== 'ollama' && effectiveApiKey) {
+      featureHeaders.authorization = `Bearer ${effectiveApiKey}`;
     }
     let response: Response;
     try {
@@ -383,6 +417,8 @@ export class AnalysisService {
           commit_sha: analysis.commitSha,
           repository_name: repository?.fullName ?? analysis.repositoryId,
           provider,
+          ...(resolvedLlm?.model ? { model: resolvedLlm.model } : {}),
+          ...(resolvedLlm?.baseUrl ? { base_url: resolvedLlm.baseUrl } : {}),
           summary: summaryWithApis,
           vector_chunks: vectorChunks,
         }),
@@ -427,6 +463,8 @@ export class AnalysisService {
           commit_sha: analysis.commitSha,
           repository_name: repository?.fullName ?? analysis.repositoryId,
           provider,
+          ...(resolvedLlm?.model ? { model: resolvedLlm.model } : {}),
+          ...(resolvedLlm?.baseUrl ? { base_url: resolvedLlm.baseUrl } : {}),
           summary: summaryWithApis,
           vector_chunks: vectorChunks,
         }),
@@ -535,9 +573,21 @@ export class AnalysisService {
 
       const serviceUrl = this.config.get<string>('AI_SERVICE_URL', 'http://localhost:8000')
         .replace(/\/+$/, '');
+      const selectedLlm = this.llmConfigs
+        ? await this.llmConfigs.getSelectedResolved()
+        : {
+          provider: 'openrouter' as const,
+          model: this.config.get<string>('OPENROUTER_MODEL')?.trim() || 'nvidia/nemotron-3.5-super-vl:free',
+          baseUrl: this.config.get<string>('OPENROUTER_BASE_URL')?.trim() || 'https://openrouter.ai/api/v1',
+          apiKey: this.config.get<string>('OPENROUTER_API_KEY')?.trim() || undefined,
+        };
+      const contextHeaders: Record<string, string> = { 'content-type': 'application/json' };
+      if (selectedLlm.provider !== 'ollama' && selectedLlm.apiKey) {
+        contextHeaders.authorization = `Bearer ${selectedLlm.apiKey}`;
+      }
       const response = await fetch(`${serviceUrl}/api/v1/context/generate`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: contextHeaders,
         body: JSON.stringify({
           repository_path: snapshot.checkoutPath,
           repository_id: analysis.repositoryId,
@@ -545,8 +595,9 @@ export class AnalysisService {
           commit_sha: analysis.commitSha,
           summary: analysis.summary ?? {},
           report: analysis.report ?? {},
-          model: 'nvidia/nemotron-3.5-super-vl:free',
-          provider: 'openrouter',
+          model: selectedLlm.model,
+          provider: selectedLlm.provider,
+          base_url: selectedLlm.baseUrl,
         }),
         signal: AbortSignal.timeout(4 * 60 * 1000),
       });
@@ -597,6 +648,63 @@ export class AnalysisService {
       throw new NotFoundException('Context markdown has not been generated for this analysis yet.');
     }
     return analysis.contextMarkdown;
+  }
+
+  async getFileContent(analysisId: string, filePath?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+
+    const analysis = await this.findAnalysis(analysisId);
+    const snapshot = await this.snapshots
+      .createQueryBuilder('snapshot')
+      .addSelect('snapshot.checkoutPath')
+      .where('snapshot.id = :snapshotId', { snapshotId: analysis.snapshotId })
+      .andWhere('snapshot.repositoryId = :repositoryId', {
+        repositoryId: analysis.repositoryId,
+      })
+      .andWhere('snapshot.status = :status', { status: 'ready' })
+      .getOne();
+
+    if (!snapshot?.checkoutPath || !fs.existsSync(snapshot.checkoutPath)) {
+      throw new NotFoundException('The ready repository snapshot checkout is no longer available.');
+    }
+    this.assertStoragePath(snapshot.checkoutPath);
+
+    const checkoutRoot = path.resolve(snapshot.checkoutPath);
+    const targetPath = path.resolve(checkoutRoot, normalizedInput);
+    const relative = path.relative(checkoutRoot, targetPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new BadRequestException('File path must stay within the snapshot directory.');
+    }
+    if (!fs.existsSync(targetPath)) {
+      throw new NotFoundException('File was not found in this snapshot.');
+    }
+    const stat = fs.statSync(targetPath);
+    if (!stat.isFile()) {
+      throw new BadRequestException('Selected path is not a file.');
+    }
+
+    const maxBytes = 512 * 1024;
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const buffer = Buffer.alloc(bytesToRead);
+    const fd = fs.openSync(targetPath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, bytesToRead, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const binary = buffer.includes(0);
+    return {
+      path: relative.replace(/\\/g, '/'),
+      size: stat.size,
+      truncated: stat.size > maxBytes,
+      binary,
+      content: binary ? null : buffer.toString('utf8'),
+    };
   }
 
   private toAnalysisSummary(analysis: RepositoryAnalysisEntity) {

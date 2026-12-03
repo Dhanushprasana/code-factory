@@ -20,6 +20,23 @@ const AGENT_CREDENTIAL_REFERENCES = new Set([
   'OPENROUTER_API_KEY',
 ]);
 
+export interface HarborPackageSummaryRef {
+  packageId: string;
+  title: string;
+}
+
+export interface HarborPackageRunArtifacts {
+  packageId: string;
+  title: string;
+  status: 'queued' | 'running' | 'passed' | 'failed';
+  score: number | null;
+  error: string | null;
+  containerName: string | null;
+  gitDiff: string;
+  changedFiles: string[];
+  files: Array<{ path: string; size: number; content: string }>;
+}
+
 export interface HarborRunSummary {
   id: string;
   jobId: string;
@@ -29,6 +46,7 @@ export interface HarborRunSummary {
   harborAgent: string;
   modelName: string;
   packageId: string | null;
+  packages?: HarborPackageSummaryRef[];
   taskTitle: string;
   status: 'queued' | 'running' | 'passed' | 'failed';
   passedTasks: number;
@@ -57,28 +75,67 @@ export class HarborRunnerService {
     return path.join(this.storagePath, 'harbor-jobs');
   }
 
-  async startRun(input: { agentId?: string; packageId?: string }): Promise<HarborRunSummary[]> {
+  async startRun(input: {
+    agentId?: string;
+    agentIds?: string[];
+    packageId?: string;
+    packageIds?: string[];
+  }): Promise<HarborRunSummary[]> {
     const allAgents = await this.agents.find({ order: { createdAt: 'DESC' } });
-    const targetAgents = !input.agentId || input.agentId === 'all'
-      ? allAgents.filter((a) => a.status === 'ready')
-      : allAgents.filter((a) => a.id === input.agentId);
+    let targetAgents: AgentEntity[];
+    if (Array.isArray(input.agentIds)) {
+      const requestedAgentIds = input.agentIds.filter((id) => typeof id === 'string' && id.trim());
+      if (requestedAgentIds.includes('all')) {
+        targetAgents = allAgents.filter((a) => a.status === 'ready');
+      } else if (requestedAgentIds.length === 0) {
+        throw new BadRequestException('Select at least one agent to run Harbor.');
+      } else {
+        const idSet = new Set(requestedAgentIds);
+        targetAgents = allAgents.filter((a) => idSet.has(a.id));
+      }
+    } else {
+      targetAgents = !input.agentId || input.agentId === 'all'
+        ? allAgents.filter((a) => a.status === 'ready')
+        : allAgents.filter((a) => a.id === input.agentId);
+    }
 
     if (!targetAgents.length) {
+      const isAll = Array.isArray(input.agentIds)
+        ? input.agentIds.includes('all')
+        : !input.agentId || input.agentId === 'all';
       throw new BadRequestException(
-        !input.agentId || input.agentId === 'all'
+        isAll
           ? 'No ready agents found. Register or set an agent to Ready in Settings.'
-          : 'Selected agent was not found.',
+          : 'Selected agent(s) were not found.',
       );
     }
 
     const packages = await this.harborPackages.listPackages();
-    const targetPackages = !input.packageId || input.packageId === 'all'
-      ? packages
-      : packages.filter((p) => p.packageId === input.packageId);
+    let targetPackages;
+    if (Array.isArray(input.packageIds)) {
+      const requestedPackageIds = input.packageIds.filter((id) => typeof id === 'string' && id.trim());
+      if (requestedPackageIds.includes('all')) {
+        targetPackages = packages;
+      } else if (requestedPackageIds.length === 0) {
+        throw new BadRequestException('Select at least one Harbor package to run.');
+      } else {
+        const pkgSet = new Set(requestedPackageIds);
+        targetPackages = packages.filter((p) => pkgSet.has(p.packageId));
+      }
+    } else {
+      targetPackages = !input.packageId || input.packageId === 'all'
+        ? packages
+        : packages.filter((p) => p.packageId === input.packageId);
+    }
 
     if (!targetPackages.length) {
+      const isAllPackages = Array.isArray(input.packageIds)
+        ? input.packageIds.includes('all')
+        : !input.packageId || input.packageId === 'all';
       throw new BadRequestException(
-        'No finalized Harbor packages found. Finalize an approved task first.',
+        isAllPackages
+          ? 'No finalized Harbor packages found. Finalize an approved task first.'
+          : 'Selected Harbor package(s) were not found.',
       );
     }
 
@@ -154,7 +211,14 @@ export class HarborRunnerService {
       const startedAt = new Date().toISOString();
       const taskTitle = targetPackages.length === 1
         ? targetPackages[0].title
-        : `All packages (${targetPackages.length})`;
+        : targetPackages.length === packages.length
+          ? `All packages (${targetPackages.length})`
+          : `${targetPackages.length} selected packages`;
+
+      const selectedPackages: HarborPackageSummaryRef[] = targetPackages.map((pkg) => ({
+        packageId: pkg.packageId,
+        title: pkg.title,
+      }));
 
       await fs.promises.writeFile(
         path.join(jobDir, 'meta.json'),
@@ -166,6 +230,7 @@ export class HarborRunnerService {
           harborAgent,
           modelName,
           packageId: targetPackages.length === 1 ? targetPackages[0].packageId : null,
+          packages: selectedPackages,
           taskTitle,
           totalTasks: targetPackages.length,
           startedAt,
@@ -203,6 +268,7 @@ export class HarborRunnerService {
         harborAgent,
         modelName,
         packageId: targetPackages.length === 1 ? targetPackages[0].packageId : null,
+        packages: selectedPackages,
         taskTitle,
         status: 'running',
         passedTasks: 0,
@@ -406,6 +472,7 @@ export class HarborRunnerService {
     gitDiff: string;
     changedFiles: string[];
     files: Array<{ path: string; size: number; content: string }>;
+    packages: HarborPackageRunArtifacts[];
   }> {
     if (!/^[a-zA-Z0-9_-]+$/.test(jobId)) {
       throw new BadRequestException('Invalid Harbor job identifier.');
@@ -415,15 +482,27 @@ export class HarborRunnerService {
       throw new BadRequestException('Harbor job was not found.');
     }
 
+    const meta = this.readJsonSafe(path.join(jobDir, 'meta.json'));
+    const statusJson = this.readJsonSafe(path.join(jobDir, 'status.json'));
+    const jobYamlText = this.readTextSafe(path.join(jobDir, 'job.yaml')) ?? '';
+    const selectedPackages = await this.resolveSelectedPackages(meta, jobYamlText);
+
     let gitDiff = this.readTextSafe(path.join(jobDir, 'agent_diff.patch')) ?? '';
-    if (!gitDiff) {
+    let packageDiffs: Record<string, string> = {};
+    if (!gitDiff || selectedPackages.length > 1) {
       try {
         const runnerUrl = this.config.get<string>('HARBOR_RUNNER_URL', 'http://harbor:8020').replace(/\/+$/, '');
         const res = await undiciRequest(`${runnerUrl}/runs/${jobId}/diff`, { method: 'GET' });
         if (res.statusCode >= 200 && res.statusCode < 300) {
-          const body = (await res.body.json()) as { git_diff?: string };
-          if (typeof body.git_diff === 'string') {
+          const body = (await res.body.json()) as {
+            git_diff?: string;
+            package_diffs?: Record<string, string>;
+          };
+          if (!gitDiff && typeof body.git_diff === 'string') {
             gitDiff = body.git_diff;
+          }
+          if (body.package_diffs && typeof body.package_diffs === 'object') {
+            packageDiffs = body.package_diffs;
           }
         }
       } catch {
@@ -470,15 +549,18 @@ export class HarborRunnerService {
     }
 
     let containerName: string | null = null;
+    let livePackageId: string | null = null;
     try {
       const runnerUrl = this.config.get<string>('HARBOR_RUNNER_URL', 'http://harbor:8020').replace(/\/+$/, '');
       const liveRes = await undiciRequest(`${runnerUrl}/runs/${jobId}/live-logs`, { method: 'GET' });
       if (liveRes.statusCode >= 200 && liveRes.statusCode < 300) {
         const liveBody = (await liveRes.body.json()) as {
           container_name?: string | null;
+          package_id?: string | null;
           files?: Array<{ path: string; size: number; content: string }>;
         };
         containerName = typeof liveBody.container_name === 'string' ? liveBody.container_name : null;
+        livePackageId = typeof liveBody.package_id === 'string' ? liveBody.package_id : null;
         if (Array.isArray(liveBody.files)) {
           for (const liveFile of liveBody.files) {
             if (liveFile?.path && typeof liveFile.content === 'string') {
@@ -491,7 +573,205 @@ export class HarborRunnerService {
       // Ignore if harbor container is offline.
     }
 
-    return { jobId, containerName, gitDiff, changedFiles, files };
+    const jobResultJson = this.findResultJson(path.join(jobDir, 'runs'));
+    const isJobFinished = Boolean(jobResultJson?.finished_at) ||
+      statusJson?.status === 'completed' ||
+      statusJson?.status === 'failed';
+
+    const packageSpaces = this.buildPackageSpaces({
+      selectedPackages,
+      files,
+      packageDiffs,
+      fallbackJobDiff: selectedPackages.length <= 1 ? gitDiff : '',
+      containerName,
+      livePackageId,
+      isJobFinished,
+      jobFailed: statusJson?.status === 'failed',
+    });
+
+    return { jobId, containerName, gitDiff, changedFiles, files, packages: packageSpaces };
+  }
+
+  private async resolveSelectedPackages(
+    meta: Record<string, any> | null,
+    jobYamlText: string,
+  ): Promise<HarborPackageSummaryRef[]> {
+    const allPackages = await this.harborPackages.listPackages().catch(() => []);
+    const titleById = new Map<string, string>(
+      allPackages.map((p): [string, string] => [p.packageId, p.title]),
+    );
+    const result: HarborPackageSummaryRef[] = [];
+    const seen = new Set<string>();
+
+    const add = (packageId: unknown, title?: unknown) => {
+      if (typeof packageId !== 'string') return;
+      const id = packageId.trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const resolvedTitle =
+        (typeof title === 'string' && title.trim()) ||
+        titleById.get(id) ||
+        id;
+      result.push({ packageId: id, title: resolvedTitle });
+    };
+
+    if (Array.isArray(meta?.packages)) {
+      for (const item of meta.packages) {
+        if (item && typeof item === 'object') {
+          add((item as Record<string, any>).packageId, (item as Record<string, any>).title);
+        }
+      }
+    }
+
+    if (typeof meta?.packageId === 'string') {
+      add(meta.packageId, meta.taskTitle);
+    }
+
+    for (const match of jobYamlText.matchAll(/harbor-packages\/([^\s]+)/g)) {
+      if (match[1]) {
+        add(match[1]);
+      }
+    }
+
+    return result;
+  }
+
+  private matchFilePackageId(
+    filePath: string,
+    selectedPackages: HarborPackageSummaryRef[],
+    livePackageId: string | null,
+  ): string | null {
+    if (filePath.startsWith('live/')) {
+      if (livePackageId) return livePackageId;
+      return selectedPackages.length === 1 ? selectedPackages[0].packageId : null;
+    }
+
+    const trialMatch = /^runs\/[^/]+\/([^/]+)\//.exec(filePath);
+    if (!trialMatch?.[1]) {
+      return null;
+    }
+    const trialDir = trialMatch[1];
+    for (const pkg of selectedPackages) {
+      if (
+        trialDir === pkg.packageId ||
+        trialDir.startsWith(`${pkg.packageId}__`) ||
+        trialDir.includes(pkg.packageId)
+      ) {
+        return pkg.packageId;
+      }
+    }
+    return selectedPackages.length === 1 ? selectedPackages[0].packageId : null;
+  }
+
+  private buildPackageSpaces(input: {
+    selectedPackages: HarborPackageSummaryRef[];
+    files: Array<{ path: string; size: number; content: string }>;
+    packageDiffs: Record<string, string>;
+    fallbackJobDiff: string;
+    containerName: string | null;
+    livePackageId: string | null;
+    isJobFinished: boolean;
+    jobFailed: boolean;
+  }): HarborPackageRunArtifacts[] {
+    const {
+      selectedPackages,
+      files,
+      packageDiffs,
+      fallbackJobDiff,
+      containerName,
+      livePackageId,
+      isJobFinished,
+      jobFailed,
+    } = input;
+
+    const filesByPkg = new Map<string, Array<{ path: string; size: number; content: string }>>();
+    for (const pkg of selectedPackages) {
+      filesByPkg.set(pkg.packageId, []);
+    }
+
+    for (const file of files) {
+      const matchedPkgId = this.matchFilePackageId(file.path, selectedPackages, livePackageId);
+      if (matchedPkgId && filesByPkg.has(matchedPkgId)) {
+        filesByPkg.get(matchedPkgId)!.push(file);
+      }
+    }
+
+    return selectedPackages.map((pkg) => {
+      const pkgFiles = filesByPkg.get(pkg.packageId) ?? [];
+      const patchFile = pkgFiles.find((f) => f.path.endsWith('/agent_diff.patch'));
+      let pkgDiff = patchFile?.content?.trim()
+        ? patchFile.content
+        : (packageDiffs[pkg.packageId] ?? fallbackJobDiff ?? '');
+
+      const { changedFiles, fallbackDiff } = this.extractChangesFromLogs(pkgDiff, pkgFiles);
+      if (!pkgDiff && fallbackDiff) {
+        pkgDiff = fallbackDiff;
+      }
+
+      const trialResultFile = pkgFiles.find((f) => /^runs\/[^/]+\/[^/]+\/result\.json$/.test(f.path));
+      const rewardFile = pkgFiles.find((f) => f.path.endsWith('/verifier/reward.txt'));
+      const exceptionFile = pkgFiles.find((f) => f.path.endsWith('/exception.txt'));
+
+      let status: HarborPackageRunArtifacts['status'] = isJobFinished ? (jobFailed ? 'failed' : 'queued') : 'queued';
+      let score: number | null = null;
+      let error: string | null = null;
+
+      if (exceptionFile?.content?.trim()) {
+        const lines = exceptionFile.content.trim().split(/\r?\n/).filter(Boolean);
+        error = lines[lines.length - 1] ?? null;
+      }
+
+      if (trialResultFile) {
+        try {
+          const parsed = JSON.parse(trialResultFile.content) as Record<string, any>;
+          const rewards = parsed?.verifier_result?.rewards as Record<string, any> | undefined;
+          const rewardVal = typeof rewards?.reward === 'number'
+            ? rewards.reward
+            : typeof parsed?.reward === 'number'
+              ? parsed.reward
+              : null;
+          if (rewardVal !== null) {
+            score = Math.round(rewardVal * 100);
+          }
+          if (parsed?.exception_info) {
+            status = 'failed';
+            if (!error && typeof parsed.exception_info?.exception_message === 'string') {
+              error = parsed.exception_info.exception_message;
+            }
+          } else if (parsed?.finished_at) {
+            status = (score ?? 0) > 0 ? 'passed' : 'failed';
+          } else {
+            status = 'running';
+          }
+        } catch {
+          // Ignore malformed partial result.json
+        }
+      } else if (rewardFile?.content?.trim()) {
+        const numeric = Number.parseFloat(rewardFile.content.trim());
+        if (Number.isFinite(numeric)) {
+          score = Math.round(numeric * 100);
+          status = score > 0 ? 'passed' : 'failed';
+        }
+      } else if (error) {
+        status = 'failed';
+      } else if (livePackageId === pkg.packageId || (pkgFiles.length > 0 && !isJobFinished)) {
+        status = 'running';
+      }
+
+      const isActivePkg = livePackageId === pkg.packageId || (selectedPackages.length === 1 && Boolean(containerName));
+
+      return {
+        packageId: pkg.packageId,
+        title: pkg.title,
+        status,
+        score,
+        error,
+        containerName: isActivePkg ? containerName : null,
+        gitDiff: pkgDiff,
+        changedFiles,
+        files: pkgFiles,
+      };
+    });
   }
 
   private extractChangesFromLogs(

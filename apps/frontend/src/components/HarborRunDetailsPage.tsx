@@ -3,12 +3,39 @@ import { ArrowLeft, FileCode2, RefreshCw, Terminal } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import type { HarborRunEntry } from './LeaderboardPage';
 
+interface HarborPackageRunArtifacts {
+  packageId: string;
+  title: string;
+  status: 'queued' | 'running' | 'passed' | 'failed';
+  score: number | null;
+  error: string | null;
+  containerName: string | null;
+  gitDiff: string;
+  changedFiles: string[];
+  files: Array<{ path: string; size: number; content: string }>;
+}
+
 interface HarborRunArtifactsResponse {
   jobId: string;
   containerName?: string | null;
   gitDiff: string;
   changedFiles?: string[];
   files: Array<{ path: string; size: number; content: string }>;
+  packages?: HarborPackageRunArtifacts[];
+}
+
+const JOB_RUNNER_TAB_ID = '__runner__';
+
+function pickPreferredFilePath(files: Array<{ path: string }>, current?: string): string {
+  if (current && files.some(f => f.path === current)) return current;
+  const preferred =
+    files.find(f => f.path.endsWith('verifier/test-stdout.txt'))
+    ?? files.find(f => f.path === 'live/logs/verifier/test-stdout.txt')
+    ?? files.find(f => f.path === 'live/logs/agent/antigravity-stream.jsonl')
+    ?? files.find(f => f.path.endsWith('exception.txt'))
+    ?? files.find(f => f.path === 'runner.log')
+    ?? files[0];
+  return preferred?.path ?? '';
 }
 
 export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
@@ -20,6 +47,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [activeTab, setActiveTab] = useState<'logs' | 'diff'>('logs');
+  const [activePackageId, setActivePackageId] = useState<string>('');
   const [selectedFilePath, setSelectedFilePath] = useState<string>('');
   const [autoScroll, setAutoScroll] = useState(true);
   const logViewerRef = useRef<HTMLDivElement | null>(null);
@@ -46,18 +74,17 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
       setRun(foundRun);
       setArtifacts(artifactsRes);
 
+      const packageSpaces = artifactsRes.packages ?? [];
+      if (packageSpaces.length > 1) {
+        setActivePackageId(current => {
+          if (current === JOB_RUNNER_TAB_ID) return current;
+          if (current && packageSpaces.some(p => p.packageId === current)) return current;
+          return packageSpaces[0].packageId;
+        });
+      }
+
       const files = artifactsRes.files ?? [];
-      setSelectedFilePath(current => {
-        if (current && files.some(f => f.path === current)) return current;
-        const preferred =
-          files.find(f => f.path.endsWith('verifier/test-stdout.txt'))
-          ?? files.find(f => f.path === 'live/logs/verifier/test-stdout.txt')
-          ?? files.find(f => f.path === 'live/logs/agent/antigravity-stream.jsonl')
-          ?? files.find(f => f.path.endsWith('exception.txt'))
-          ?? files.find(f => f.path === 'runner.log')
-          ?? files[0];
-        return preferred?.path ?? '';
-      });
+      setSelectedFilePath(current => pickPreferredFilePath(files, current));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load Harbor run details.');
     } finally {
@@ -79,10 +106,43 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
     return () => window.clearInterval(timer);
   }, [isRunning, jobId, apiUrl]);
 
+  const packageSpaces = artifacts?.packages ?? [];
+  const hasMultiplePackages = packageSpaces.length > 1;
+
+  const activePackageSpace = useMemo(() => {
+    if (!hasMultiplePackages) return null;
+    if (activePackageId === JOB_RUNNER_TAB_ID) return null;
+    return packageSpaces.find(p => p.packageId === activePackageId) ?? packageSpaces[0] ?? null;
+  }, [hasMultiplePackages, packageSpaces, activePackageId]);
+
+  const jobLevelFiles = useMemo(() => {
+    const allFiles = artifacts?.files ?? [];
+    if (!hasMultiplePackages) return allFiles;
+    const packageFilePaths = new Set(packageSpaces.flatMap(pkg => pkg.files.map(f => f.path)));
+    return allFiles.filter(f => !packageFilePaths.has(f.path));
+  }, [artifacts?.files, hasMultiplePackages, packageSpaces]);
+
+  const scopedFiles = useMemo(() => {
+    if (!hasMultiplePackages) return artifacts?.files ?? [];
+    if (activePackageId === JOB_RUNNER_TAB_ID) return jobLevelFiles;
+    return activePackageSpace?.files ?? [];
+  }, [hasMultiplePackages, artifacts?.files, activePackageId, jobLevelFiles, activePackageSpace]);
+
+  const scopedGitDiff = hasMultiplePackages
+    ? (activePackageId === JOB_RUNNER_TAB_ID ? '' : (activePackageSpace?.gitDiff ?? ''))
+    : (artifacts?.gitDiff ?? '');
+
+  const scopedChangedFiles = hasMultiplePackages
+    ? (activePackageId === JOB_RUNNER_TAB_ID ? [] : (activePackageSpace?.changedFiles ?? []))
+    : (artifacts?.changedFiles ?? []);
+
+  useEffect(() => {
+    setSelectedFilePath(current => pickPreferredFilePath(scopedFiles, current));
+  }, [activePackageId, scopedFiles]);
+
   const activeFile = useMemo(() => {
-    const files = artifacts?.files ?? [];
-    return files.find(f => f.path === selectedFilePath) ?? files[0] ?? null;
-  }, [artifacts?.files, selectedFilePath]);
+    return scopedFiles.find(f => f.path === selectedFilePath) ?? scopedFiles[0] ?? null;
+  }, [scopedFiles, selectedFilePath]);
 
   useEffect(() => {
     if (autoScroll && activeTab === 'logs' && logViewerRef.current) {
@@ -141,7 +201,108 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
         </div>
       )}
 
+      {hasMultiplePackages && (
+        <nav
+          className="filter-pills"
+          role="tablist"
+          aria-label="Selected packages"
+          style={{ flexWrap: 'wrap', gap: '8px' }}
+        >
+          {packageSpaces.map((pkg, index) => {
+            const isSelected = activePackageSpace?.packageId === pkg.packageId && activePackageId !== JOB_RUNNER_TAB_ID;
+            const statusColor =
+              pkg.status === 'passed'
+                ? '#12b76a'
+                : pkg.status === 'failed'
+                  ? '#f04438'
+                  : pkg.status === 'running'
+                    ? '#1570ef'
+                    : '#98a2b3';
+            return (
+              <button
+                key={pkg.packageId}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                className={`pill-button ${isSelected ? 'active' : ''}`}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
+                onClick={() => setActivePackageId(pkg.packageId)}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    backgroundColor: statusColor,
+                    flexShrink: 0,
+                  }}
+                />
+                <span>{pkg.title || `Package ${index + 1}`}</span>
+                <span style={{ fontSize: '0.75rem', opacity: 0.78 }}>
+                  {pkg.score !== null ? `${pkg.score}%` : pkg.status}
+                </span>
+              </button>
+            );
+          })}
+          {jobLevelFiles.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activePackageId === JOB_RUNNER_TAB_ID}
+              className={`pill-button ${activePackageId === JOB_RUNNER_TAB_ID ? 'active' : ''}`}
+              style={{ cursor: 'pointer' }}
+              onClick={() => setActivePackageId(JOB_RUNNER_TAB_ID)}
+            >
+              Job Runner ({jobLevelFiles.length})
+            </button>
+          )}
+        </nav>
+      )}
+
       <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        {hasMultiplePackages && activePackageSpace && activePackageId !== JOB_RUNNER_TAB_ID && (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '10px',
+              padding: '10px 12px',
+              borderRadius: '8px',
+              background: '#f8fafc',
+              border: '1px solid #eaecf0',
+            }}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+              <strong style={{ fontSize: '0.95rem', color: '#101828' }}>{activePackageSpace.title}</strong>
+              <code style={{ fontSize: '0.75rem', color: '#667085' }}>{activePackageSpace.packageId}</code>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.82rem', color: '#475467' }}>
+              <span>
+                Status: <strong>{activePackageSpace.status}</strong>
+              </span>
+              {activePackageSpace.score !== null && (
+                <span>
+                  Score: <strong style={{ color: activePackageSpace.score > 0 ? '#247044' : undefined }}>{activePackageSpace.score}%</strong>
+                </span>
+              )}
+              {activePackageSpace.containerName && (
+                <span>
+                  Container: <code>{activePackageSpace.containerName}</code>
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {hasMultiplePackages && activePackageSpace?.error && activePackageId !== JOB_RUNNER_TAB_ID && (
+          <div className="inline-notice error" role="alert">
+            {activePackageSpace.error}
+          </div>
+        )}
+
         <div className="panel-head" style={{ alignItems: 'center' }}>
           <div className="filter-pills" role="tablist" aria-label="Run inspection view">
             <button
@@ -152,18 +313,20 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               onClick={() => setActiveTab('logs')}
             >
               <Terminal size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
-              Live Logs &amp; Test Results ({artifacts?.files?.length ?? 0})
+              Live Logs &amp; Test Results ({scopedFiles.length})
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'diff'}
-              className={`pill-button ${activeTab === 'diff' ? 'active' : ''}`}
-              onClick={() => setActiveTab('diff')}
-            >
-              <FileCode2 size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
-              Diff ({artifacts?.changedFiles?.length ?? 0} files)
-            </button>
+            {(!hasMultiplePackages || activePackageId !== JOB_RUNNER_TAB_ID) && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'diff'}
+                className={`pill-button ${activeTab === 'diff' ? 'active' : ''}`}
+                onClick={() => setActiveTab('diff')}
+              >
+                <FileCode2 size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
+                Diff ({scopedChangedFiles.length} files)
+              </button>
+            )}
           </div>
 
           {activeTab === 'logs' && (
@@ -178,10 +341,10 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           <div className="empty-state compact">Loading live logs, test results, and diff…</div>
         ) : !artifacts ? (
           <div className="empty-state compact">No artifacts available for this run yet.</div>
-        ) : activeTab === 'logs' ? (
+        ) : activeTab === 'logs' || (hasMultiplePackages && activePackageId === JOB_RUNNER_TAB_ID) ? (
           <>
             <div className="diff-file-tabs" style={{ overflowX: 'auto', flexWrap: 'wrap' }}>
-              {(artifacts.files ?? []).map(file => {
+              {scopedFiles.map(file => {
                 const label = file.path.replace(/^runs\/[^/]+\/[^/]+\//, '');
                 return (
                   <button
@@ -206,7 +369,9 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
                 </pre>
               ) : (
                 <div className="empty-state compact" style={{ color: '#98a2b3' }}>
-                  No log or test output files captured yet.
+                  {hasMultiplePackages && activePackageSpace
+                    ? `No log or test output files captured yet for ${activePackageSpace.title}.`
+                    : 'No log or test output files captured yet.'}
                 </div>
               )}
             </div>
@@ -217,8 +382,8 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#475467', alignSelf: 'center', marginRight: '6px' }}>
                 Changed files:
               </span>
-              {artifacts.changedFiles?.length ? (
-                artifacts.changedFiles.map(filePath => (
+              {scopedChangedFiles.length ? (
+                scopedChangedFiles.map(filePath => (
                   <span key={filePath} className="diff-file-tab selected" style={{ cursor: 'default' }}>
                     <code>{filePath}</code>
                   </span>
@@ -228,8 +393,8 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               )}
             </div>
             <div className="solve-script-viewer" style={{ maxHeight: '65vh', minHeight: '360px', overflowY: 'auto' }}>
-              {artifacts.gitDiff ? (
-                artifacts.gitDiff.split('\n').map((line, idx) => (
+              {scopedGitDiff ? (
+                scopedGitDiff.split('\n').map((line, idx) => (
                   <div
                     className={`diff-line ${line.startsWith('+') && !line.startsWith('+++') ? 'diff-line-add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-line-delete' : ''}`}
                     style={{
@@ -249,9 +414,9 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
                 ))
               ) : (
                 <div className="empty-state compact" style={{ color: '#98a2b3' }}>
-                  {artifacts.changedFiles?.length
+                  {scopedChangedFiles.length
                     ? 'Diff patch unavailable, but changed files are listed above.'
-                    : 'No workspace changes captured for this run.'}
+                    : 'No workspace changes captured for this package.'}
                 </div>
               )}
             </div>

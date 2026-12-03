@@ -249,8 +249,9 @@ class ContextGenerationRequest(BaseModel):
     commit_sha: str | None = None
     summary: dict = Field(default_factory=dict)
     report: dict = Field(default_factory=dict)
-    model: str = DEFAULT_NEMOTRON_MODEL
+    model: str | None = None
     provider: str = "openrouter"
+    base_url: str | None = None
 
 
 class ContextGenerationResponse(BaseModel):
@@ -260,7 +261,10 @@ class ContextGenerationResponse(BaseModel):
 
 
 @app.post("/api/v1/context/generate", response_model=ContextGenerationResponse)
-async def generate_context(request: ContextGenerationRequest) -> ContextGenerationResponse:
+async def generate_context(
+    request: ContextGenerationRequest,
+    authorization: str | None = Header(default=None),
+) -> ContextGenerationResponse:
     allowed_root = os.getenv("REPOSITORY_SCAN_ROOT")
     if allowed_root:
         try:
@@ -288,7 +292,10 @@ async def generate_context(request: ContextGenerationRequest) -> ContextGenerati
         repository_path=request.repository_path,
         summary=request.summary,
         report=request.report,
-        model=request.model or DEFAULT_NEMOTRON_MODEL,
+        provider=request.provider,
+        model=request.model,
+        api_key=_bearer_api_key(authorization),
+        base_url=request.base_url,
     )
     return ContextGenerationResponse(
         context_markdown=result["context_markdown"],

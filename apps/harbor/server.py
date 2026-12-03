@@ -30,22 +30,48 @@ def _safe_job_dir(job_id: str) -> Path:
     return JOBS_ROOT / job_id
 
 
-def _resolve_package_repo(job_dir: Path) -> Path | None:
+def _resolve_package_ids(job_dir: Path) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(pkg_id: str | None) -> None:
+        if isinstance(pkg_id, str):
+            trimmed = pkg_id.strip()
+            if trimmed and trimmed not in seen:
+                seen.add(trimmed)
+                found.append(trimmed)
+
     meta_path = job_dir / "meta.json"
-    package_id: str | None = None
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(meta.get("packageId"), str) and meta["packageId"].strip():
-                package_id = meta["packageId"].strip()
+            if isinstance(meta.get("packages"), list):
+                for item in meta["packages"]:
+                    if isinstance(item, dict):
+                        add(item.get("packageId"))
+            add(meta.get("packageId"))
         except Exception:
             pass
-    if not package_id:
-        yaml_path = job_dir / "job.yaml"
-        if yaml_path.is_file():
-            match = re.search(r"harbor-packages/([^\s]+)", yaml_path.read_text(encoding="utf-8", errors="replace"))
-            if match:
-                package_id = match.group(1).strip()
+
+    yaml_path = job_dir / "job.yaml"
+    if yaml_path.is_file():
+        yaml_text = yaml_path.read_text(encoding="utf-8", errors="replace")
+        for match in re.finditer(r"harbor-packages/([^\s]+)", yaml_text):
+            add(match.group(1))
+
+    return found
+
+
+def _match_trial_package_id(trial_name: str, package_ids: list[str]) -> str | None:
+    for pkg_id in package_ids:
+        if trial_name == pkg_id or trial_name.startswith(f"{pkg_id}__") or pkg_id in trial_name:
+            return pkg_id
+    if len(package_ids) == 1:
+        return package_ids[0]
+    return None
+
+
+def _resolve_package_repo(package_id: str | None) -> Path | None:
     if not package_id:
         return None
     repo_dir = Path(f"/workspace/storage/harbor-packages/{package_id}/environment/repo")
@@ -72,85 +98,113 @@ def _find_trial_container(trial_name: str) -> str | None:
     return None
 
 
-def _capture_trial_git_diff(job_dir: Path) -> str:
-    diff_path = job_dir / "agent_diff.patch"
-    if diff_path.is_file():
-        existing = diff_path.read_text(encoding="utf-8", errors="replace")
+def _capture_single_trial_diff(trial_dir: Path, baseline_repo: Path | None) -> str:
+    trial_diff_path = trial_dir / "agent_diff.patch"
+    if trial_diff_path.is_file():
+        existing = trial_diff_path.read_text(encoding="utf-8", errors="replace")
         if existing.strip():
             return existing
 
-    runs_dir = job_dir / "runs"
-    if not runs_dir.is_dir():
-        return ""
+    container_name = _find_trial_container(trial_dir.name) or f"{trial_dir.name.lower()}__env-main-1"
+    try:
+        proc = subprocess.run(
+            [
+                "docker", "exec", container_name, "sh", "-c",
+                (
+                    "if [ -d /workspace/.git ]; then "
+                    "FIRST=$(git -C /workspace rev-list --max-parents=0 HEAD 2>/dev/null | head -n 1); "
+                    "if [ -n \"$FIRST\" ]; then git -C /workspace diff \"$FIRST\"; else git -C /workspace diff; fi; "
+                    "fi"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            trial_diff_path.write_text(proc.stdout, encoding="utf-8")
+            return proc.stdout
+    except Exception:
+        pass
 
-    baseline_repo = _resolve_package_repo(job_dir)
-
-    for run_dir in runs_dir.iterdir():
-        if not run_dir.is_dir():
-            continue
-        for trial_dir in run_dir.iterdir():
-            if not trial_dir.is_dir():
-                continue
-            container_name = _find_trial_container(trial_dir.name) or f"{trial_dir.name.lower()}__env-main-1"
-            try:
-                proc = subprocess.run(
+    if baseline_repo is not None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="harbor-diff-"))
+        try:
+            ws_copy = tmp_dir / "workspace"
+            cp_proc = subprocess.run(
+                ["docker", "cp", f"{container_name}:/workspace", str(ws_copy)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if cp_proc.returncode == 0 and ws_copy.is_dir():
+                diff_proc = subprocess.run(
                     [
-                        "docker", "exec", container_name, "sh", "-c",
-                        (
-                            "if [ -d /workspace/.git ]; then "
-                            "FIRST=$(git -C /workspace rev-list --max-parents=0 HEAD 2>/dev/null | head -n 1); "
-                            "if [ -n \"$FIRST\" ]; then git -C /workspace diff \"$FIRST\"; else git -C /workspace diff; fi; "
-                            "fi"
-                        ),
+                        "diff", "-ruN",
+                        "--exclude=node_modules",
+                        "--exclude=.git",
+                        "--exclude=dist",
+                        "--exclude=build",
+                        "--exclude=__pycache__",
+                        "--exclude=.venv",
+                        "--exclude=.next",
+                        "--exclude=coverage",
+                        str(baseline_repo),
+                        str(ws_copy),
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=30,
                 )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    diff_path.write_text(proc.stdout, encoding="utf-8")
-                    return proc.stdout
-            except Exception:
-                pass
+                if diff_proc.returncode in (0, 1) and diff_proc.stdout.strip():
+                    normalized = diff_proc.stdout.replace(f"{baseline_repo}/", "a/").replace(f"{ws_copy}/", "b/")
+                    trial_diff_path.write_text(normalized, encoding="utf-8")
+                    return normalized
+        except Exception:
+            pass
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-            if baseline_repo is not None:
-                tmp_dir = Path(tempfile.mkdtemp(prefix="harbor-diff-"))
-                try:
-                    ws_copy = tmp_dir / "workspace"
-                    cp_proc = subprocess.run(
-                        ["docker", "cp", f"{container_name}:/workspace", str(ws_copy)],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if cp_proc.returncode == 0 and ws_copy.is_dir():
-                        diff_proc = subprocess.run(
-                            [
-                                "diff", "-ruN",
-                                "--exclude=node_modules",
-                                "--exclude=.git",
-                                "--exclude=dist",
-                                "--exclude=build",
-                                "--exclude=__pycache__",
-                                "--exclude=.venv",
-                                "--exclude=.next",
-                                "--exclude=coverage",
-                                str(baseline_repo),
-                                str(ws_copy),
-                            ],
-                            capture_output=True,
-                            text=True,
-                            timeout=30,
-                        )
-                        if diff_proc.returncode in (0, 1) and diff_proc.stdout.strip():
-                            normalized = diff_proc.stdout.replace(f"{baseline_repo}/", "a/").replace(f"{ws_copy}/", "b/")
-                            diff_path.write_text(normalized, encoding="utf-8")
-                            return normalized
-                except Exception:
-                    pass
-                finally:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
     return ""
+
+
+def _capture_all_trial_diffs(job_dir: Path) -> tuple[str, dict[str, str]]:
+    runs_dir = job_dir / "runs"
+    package_diffs: dict[str, str] = {}
+    package_ids = _resolve_package_ids(job_dir)
+
+    if runs_dir.is_dir():
+        for run_dir in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+            if not run_dir.is_dir():
+                continue
+            for trial_dir in sorted(run_dir.iterdir(), key=lambda p: p.name):
+                if not trial_dir.is_dir():
+                    continue
+                pkg_id = _match_trial_package_id(trial_dir.name, package_ids)
+                baseline_repo = _resolve_package_repo(pkg_id)
+                diff_text = _capture_single_trial_diff(trial_dir, baseline_repo)
+                if diff_text.strip():
+                    key = pkg_id or trial_dir.name
+                    package_diffs[key] = diff_text
+
+    diff_path = job_dir / "agent_diff.patch"
+    if package_diffs:
+        first_or_combined = next(iter(package_diffs.values()))
+        if not diff_path.is_file() or not diff_path.read_text(encoding="utf-8", errors="replace").strip():
+            diff_path.write_text(first_or_combined, encoding="utf-8")
+        return first_or_combined, package_diffs
+
+    if diff_path.is_file():
+        existing = diff_path.read_text(encoding="utf-8", errors="replace")
+        if existing.strip():
+            return existing, package_diffs
+
+    return "", package_diffs
+
+
+def _capture_trial_git_diff(job_dir: Path) -> str:
+    git_diff, _ = _capture_all_trial_diffs(job_dir)
+    return git_diff
 
 
 def _execute_harbor(job_id: str, job_dir: Path, yaml_path: Path, extra_env: dict[str, str]) -> None:
@@ -221,7 +275,8 @@ def start_run(request: RunJobRequest) -> dict[str, Any]:
     return {"job_id": request.job_id, "status": "running"}
 
 
-def _find_trial_container_for_job(job_dir: Path) -> str | None:
+def _find_trial_container_for_job(job_dir: Path) -> tuple[str | None, str | None]:
+    package_ids = _resolve_package_ids(job_dir)
     runs_dir = job_dir / "runs"
     if runs_dir.is_dir():
         for run_dir in runs_dir.iterdir():
@@ -231,28 +286,23 @@ def _find_trial_container_for_job(job_dir: Path) -> str | None:
                 if trial_dir.is_dir():
                     found = _find_trial_container(trial_dir.name)
                     if found:
-                        return found
+                        return found, _match_trial_package_id(trial_dir.name, package_ids)
 
-    meta_path = job_dir / "meta.json"
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
-            pkg_id = meta.get("packageId")
-            if isinstance(pkg_id, str) and len(pkg_id) >= 12:
-                found = _find_trial_container(pkg_id[:24])
-                if found:
-                    return found
-        except Exception:
-            pass
-    return None
+    for pkg_id in package_ids:
+        if len(pkg_id) >= 12:
+            found = _find_trial_container(pkg_id[:24])
+            if found:
+                return found, pkg_id
+    return None, None
 
 
 @app.get("/runs/{job_id}/diff")
-def get_run_diff(job_id: str) -> dict[str, str]:
+def get_run_diff(job_id: str) -> dict[str, Any]:
     job_dir = _safe_job_dir(job_id)
     if not job_dir.is_dir():
         raise HTTPException(status_code=404, detail="Harbor job not found.")
-    return {"job_id": job_id, "git_diff": _capture_trial_git_diff(job_dir)}
+    git_diff, package_diffs = _capture_all_trial_diffs(job_dir)
+    return {"job_id": job_id, "git_diff": git_diff, "package_diffs": package_diffs}
 
 
 @app.get("/runs/{job_id}/live-logs")
@@ -261,10 +311,10 @@ def get_run_live_logs(job_id: str) -> dict[str, Any]:
     if not job_dir.is_dir():
         raise HTTPException(status_code=404, detail="Harbor job not found.")
 
-    container_name = _find_trial_container_for_job(job_dir)
+    container_name, active_package_id = _find_trial_container_for_job(job_dir)
     live_files: list[dict[str, Any]] = []
     if not container_name:
-        return {"job_id": job_id, "container_name": None, "files": live_files}
+        return {"job_id": job_id, "container_name": None, "package_id": None, "files": live_files}
 
     # Capture container stdout/stderr + live /logs files inside the running trial container
     try:
@@ -322,4 +372,9 @@ def get_run_live_logs(job_id: str) -> dict[str, Any]:
     except Exception:
         pass
 
-    return {"job_id": job_id, "container_name": container_name, "files": live_files}
+    return {
+        "job_id": job_id,
+        "container_name": container_name,
+        "package_id": active_package_id,
+        "files": live_files,
+    }

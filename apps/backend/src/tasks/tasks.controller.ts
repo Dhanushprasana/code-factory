@@ -150,7 +150,15 @@ export class TasksController {
   }
 
   @Post('harbor/run')
-  startHarborRun(@Body() body: { agentId?: string; packageId?: string } = {}) {
+  startHarborRun(
+    @Body()
+    body: {
+      agentId?: string;
+      agentIds?: string[];
+      packageId?: string;
+      packageIds?: string[];
+    } = {},
+  ) {
     return this.harborRunner.startRun(body);
   }
 }

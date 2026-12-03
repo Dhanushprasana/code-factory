@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { In, Repository } from 'typeorm';
 import { VectorContextService } from '../analysis/vector-context.service';
+import { LlmConfigsService, ResolvedLlmConfig } from '../llm-configs/llm-configs.service';
 import { ProjectEntity } from '../projects/entities/project.entity';
 import { ProjectRepositoryEntity } from '../repositories/entities/project-repository.entity';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
@@ -40,6 +41,7 @@ const TASK_CATEGORIES = [
 const TASK_DIFFICULTIES = ['easy', 'medium', 'hard'] as const;
 
 interface SuggestTasksInput {
+  llmConfigId?: unknown;
   provider?: unknown;
   analysisIds?: unknown;
   userIdea?: unknown;
@@ -104,6 +106,8 @@ export class TasksService {
     private readonly versions: Repository<TaskVersionEntity>,
     @Optional()
     private readonly vectorContext?: VectorContextService,
+    @Optional()
+    private readonly llmConfigs?: LlmConfigsService,
   ) {}
 
   async getProjectContext(projectId: string) {
@@ -199,11 +203,23 @@ export class TasksService {
         repository.vector_chunks = semanticBySnapshot[snapshotId] ?? [];
       }
     }
+    const resolvedLlm: ResolvedLlmConfig | null = validated.llmConfigId && this.llmConfigs
+      ? await this.llmConfigs.resolveById(validated.llmConfigId)
+      : validated.provider && this.llmConfigs
+        ? this.llmConfigs.resolveFromEnv(validated.provider)
+        : null;
+    const effectiveProvider = resolvedLlm?.provider ?? validated.provider;
+    if (!effectiveProvider) {
+      throw new BadRequestException('Choose an LLM configuration or provider for task generation.');
+    }
+
     const generation = await this.generations.save(this.generations.create({
       projectId,
       status: 'running',
       input: {
-        provider: validated.provider,
+        llmConfigId: resolvedLlm?.id ?? null,
+        provider: effectiveProvider,
+        model: resolvedLlm?.model ?? null,
         analysisIds: validated.analysisIds,
         userIdea: validated.userIdea,
         category: validated.category,
@@ -225,10 +241,10 @@ export class TasksService {
         this.config.get<string>('ANTIGRAVITY_API_KEY')
         || this.config.get<string>('GEMINI_API_KEY')
       )?.trim();
-      if (validated.provider === 'openrouter' && openRouterApiKey) {
-        headers.authorization = `Bearer ${openRouterApiKey}`;
-      } else if (validated.provider === 'antigravity' && antigravityApiKey) {
-        headers.authorization = `Bearer ${antigravityApiKey}`;
+      const effectiveApiKey = resolvedLlm?.apiKey
+        ?? (effectiveProvider === 'openrouter' ? openRouterApiKey : effectiveProvider === 'antigravity' ? antigravityApiKey : undefined);
+      if (effectiveProvider !== 'ollama' && effectiveApiKey) {
+        headers.authorization = `Bearer ${effectiveApiKey}`;
       }
       const aiRequestTimeout = AbortSignal.timeout(420_000);
       let response: Response;
@@ -239,7 +255,9 @@ export class TasksService {
           body: JSON.stringify({
             operation_id: generation.id,
             project_id: projectId,
-            provider: validated.provider,
+            provider: effectiveProvider,
+            ...(resolvedLlm?.model ? { model: resolvedLlm.model } : {}),
+            ...(resolvedLlm?.baseUrl ? { base_url: resolvedLlm.baseUrl } : {}),
             user_idea: validated.userIdea,
             category: validated.category,
             difficulty: validated.difficulty,
@@ -459,9 +477,15 @@ export class TasksService {
   }
 
   private validateSuggestionInput(input: SuggestTasksInput) {
-    const provider = input.provider;
-    if (provider !== 'openrouter' && provider !== 'ollama' && provider !== 'antigravity') {
-      throw new BadRequestException('Choose OpenRouter, Antigravity, or Ollama as the task-generation provider.');
+    const llmConfigId = typeof input.llmConfigId === 'string' && input.llmConfigId.trim()
+      ? input.llmConfigId.trim()
+      : undefined;
+    const rawProvider = input.provider;
+    let provider: TaskProvider | undefined;
+    if (rawProvider === 'openrouter' || rawProvider === 'ollama' || rawProvider === 'antigravity') {
+      provider = rawProvider;
+    } else if (!llmConfigId) {
+      throw new BadRequestException('Choose an LLM configuration or provider for task generation.');
     }
     if (!Array.isArray(input.analysisIds) || input.analysisIds.length < 1 || input.analysisIds.length > 10) {
       throw new BadRequestException('Select between 1 and 10 completed repository analyses.');
@@ -497,6 +521,7 @@ export class TasksService {
       : [];
     const verifyTasks = input.verifyTasks !== false;
     return {
+      llmConfigId,
       provider,
       analysisIds,
       userIdea: typeof input.userIdea === 'string' ? input.userIdea.trim() : '',

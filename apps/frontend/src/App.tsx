@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Boxes,
   CheckCircle2,
@@ -481,16 +481,22 @@ function AnalysisPage() {
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
   const [analysisView, setAnalysisView] = useState<
-    'overview' | 'existing_features' | 'features' | 'structure' | 'modules' | 'context'
+    'overview' | 'existing_features' | 'structure' | 'tests' | 'modules'
   >('overview');
-  const [generatingContext, setGeneratingContext] = useState(false);
-  const [contextCopied, setContextCopied] = useState(false);
-  const [rawView, setRawView] = useState(false);
-  const [featureQuery, setFeatureQuery] = useState('');
-  const [featureLayer, setFeatureLayer] = useState('all');
+  const [testQuery, setTestQuery] = useState('');
+  const [selectedTestFilePath, setSelectedTestFilePath] = useState('');
+  const [fileContentState, setFileContentState] = useState<{
+    path: string;
+    loading: boolean;
+    error: string;
+    content: string | null;
+    binary: boolean;
+    truncated: boolean;
+    size: number;
+  } | null>(null);
   const [existingFeatureQuery, setExistingFeatureQuery] = useState('');
   const [existingFeatureCategory, setExistingFeatureCategory] = useState('all');
-  const [featureProvider, setFeatureProvider] = useState<'auto' | 'openrouter' | 'antigravity' | 'ollama'>('openrouter');
+  const [activeLlm, setActiveLlm] = useState<LlmConfig | null>(null);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -499,8 +505,9 @@ function AnalysisPage() {
 
   useEffect(() => {
     setAnalysisView('overview');
-    setFeatureQuery('');
-    setFeatureLayer('all');
+    setTestQuery('');
+    setSelectedTestFilePath('');
+    setFileContentState(null);
     setExistingFeatureQuery('');
     setExistingFeatureCategory('all');
     setFileQuery('');
@@ -508,6 +515,17 @@ function AnalysisPage() {
     setSelectedAreaId('');
     setSelectedFilePath('');
   }, [analysisId]);
+
+  useEffect(() => {
+    let active = true;
+    request<LlmConfig[]>(`${apiUrl}/llm-configs`)
+      .then(items => {
+        if (!active) return;
+        setActiveLlm(items.find(item => item.isSelected) ?? items[0] ?? null);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -575,9 +593,7 @@ function AnalysisPage() {
         setError('');
         if (
           result.status === 'queued' ||
-          result.status === 'running' ||
-          result.contextStatus === 'queued' ||
-          result.contextStatus === 'running'
+          result.status === 'running'
         ) {
           timer = window.setTimeout(load, 1500);
         }
@@ -594,42 +610,6 @@ function AnalysisPage() {
 
   const selectedAssociation = associations.find(item => item.repositoryId === repositoryId);
 
-  const triggerContextGeneration = async () => {
-    if (!analysis?.id) return;
-    setGeneratingContext(true);
-    setError('');
-    try {
-      const result = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}/context`, {
-        method: 'POST',
-      });
-      setAnalysis(current => current ? { ...current, ...result, contextStatus: 'running' } : result);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not trigger context generation.');
-    } finally {
-      setGeneratingContext(false);
-    }
-  };
-
-  const copyContextMarkdown = () => {
-    if (!analysis?.contextMarkdown) return;
-    navigator.clipboard.writeText(analysis.contextMarkdown);
-    setContextCopied(true);
-    setTimeout(() => setContextCopied(false), 2000);
-  };
-
-  const downloadContextMarkdown = () => {
-    if (!analysis?.contextMarkdown) return;
-    const blob = new Blob([analysis.contextMarkdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const repoName = (selectedAssociation?.repository.fullName || 'repository').replace(/[\/\\]/g, '-');
-    link.download = `${repoName}-CONTEXT.md`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
   const startAnalysis = async () => {
     if (!selectedAssociation?.selectedCommitSha) return;
     setStarting(true);
@@ -691,6 +671,8 @@ function AnalysisPage() {
   const apiRoutes = Array.isArray(summary?.api_routes) ? summary.api_routes : [];
   const databaseEntities = Array.isArray(summary?.database_entities) ? summary.database_entities : [];
   const testFiles = Array.isArray(report?.tests?.files) ? report.tests.files : [];
+  const declaredTestSymbols = Array.isArray(report?.tests?.declared_test_symbols) ? report.tests.declared_test_symbols : [];
+  const visibleTestFiles = testFiles.filter((file: string) => file.toLowerCase().includes(testQuery.trim().toLowerCase()));
   const fileTree = useMemo(() => buildFileTree(directoryTree), [directoryTree]);
   const filteredFileTree = useMemo(() => filterFileTree(fileTree, fileQuery.trim().toLowerCase()), [fileTree, fileQuery]);
   const featureAreas = useMemo<FeatureArea[]>(() => {
@@ -724,20 +706,17 @@ function AnalysisPage() {
       documented: true,
     }));
   }, [modules, directoryTree, apiRoutes, databaseEntities, testFiles, features]);
-  const visibleAreas = featureAreas.filter(area => {
-    const queryMatches = `${area.name} ${area.path}`.toLowerCase().includes(featureQuery.trim().toLowerCase());
-    const layerMatches = featureLayer === 'all'
-      || (featureLayer === 'api' && area.routeCount > 0)
-      || (featureLayer === 'data' && area.entityCount > 0)
-      || (featureLayer === 'tests' && area.testFileCount > 0);
-    return queryMatches && layerMatches;
-  });
   const selectedArea = featureAreas.find(area => area.id === selectedAreaId) ?? featureAreas[0];
   const selectedTreeNode = findFileTreeNode(fileTree, selectedFilePath);
   const selectedRoutes = selectedTreeNode?.type === 'file' ? apiRoutes.filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedEntities = selectedTreeNode?.type === 'file' ? databaseEntities.filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedSymbols = selectedTreeNode?.type === 'file' ? (report?.symbols ?? []).filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedModule = featureAreas.filter(area => !area.documented && (selectedFilePath === area.path || selectedFilePath.startsWith(`${area.path}/`))).sort((a, b) => b.path.length - a.path.length)[0];
+  const activePreviewPath = analysisView === 'structure' && selectedTreeNode?.type === 'file'
+    ? selectedFilePath
+    : analysisView === 'tests'
+      ? selectedTestFilePath
+      : '';
   const moduleConnections = useMemo<ModuleConnection[]>(() => {
     const nodeById = new Map((graph?.nodes ?? []).map((node: any) => [node.id, node]));
     const moduleForFile = (filePath?: string) => {
@@ -766,6 +745,63 @@ function AnalysisPage() {
     }
   }, [featureAreas, selectedAreaId]);
 
+  useEffect(() => {
+    if (testFiles.length && (!selectedTestFilePath || !testFiles.includes(selectedTestFilePath))) {
+      setSelectedTestFilePath(testFiles[0]);
+    } else if (!testFiles.length && selectedTestFilePath) {
+      setSelectedTestFilePath('');
+    }
+  }, [testFiles, selectedTestFilePath]);
+
+  useEffect(() => {
+    if (!analysis?.id || !activePreviewPath) {
+      setFileContentState(null);
+      return;
+    }
+    let active = true;
+    setFileContentState({
+      path: activePreviewPath,
+      loading: true,
+      error: '',
+      content: null,
+      binary: false,
+      truncated: false,
+      size: 0,
+    });
+    request<{
+      path: string;
+      size: number;
+      truncated: boolean;
+      binary: boolean;
+      content: string | null;
+    }>(`${apiUrl}/analyses/${analysis.id}/file?path=${encodeURIComponent(activePreviewPath)}`)
+      .then(result => {
+        if (!active) return;
+        setFileContentState({
+          path: result.path,
+          loading: false,
+          error: '',
+          content: result.content,
+          binary: result.binary,
+          truncated: result.truncated,
+          size: result.size,
+        });
+      })
+      .catch(reason => {
+        if (!active) return;
+        setFileContentState({
+          path: activePreviewPath,
+          loading: false,
+          error: reason instanceof Error ? reason.message : 'Could not load file contents.',
+          content: null,
+          binary: false,
+          truncated: false,
+          size: 0,
+        });
+      });
+    return () => { active = false; };
+  }, [analysis?.id, activePreviewPath]);
+
   const toggleDirectory = (path: string) => {
     setExpandedPaths(current => {
       const next = new Set(current);
@@ -773,10 +809,6 @@ function AnalysisPage() {
       else next.add(path);
       return next;
     });
-  };
-  const selectFeatureArea = (id: string) => {
-    setSelectedAreaId(id);
-    setAnalysisView('modules');
   };
   const extractAiFeatures = async () => {
     if (!analysis) return;
@@ -786,7 +818,7 @@ function AnalysisPage() {
       const updated = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}/features`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(featureProvider === 'auto' ? {} : { provider: featureProvider }),
+        body: JSON.stringify(activeLlm ? { llmConfigId: activeLlm.id } : {}),
       });
       setAnalysis(updated);
     } catch (reason) {
@@ -855,10 +887,9 @@ function AnalysisPage() {
                 {([
                   ['overview', 'Overview'],
                   ['existing_features', 'Existing features', activeExistingFeatures.length],
-                  ['features', 'Feature map', featureAreas.length],
                   ['structure', 'File structure'],
+                  ['tests', 'Tests', testFiles.length],
                   ['modules', 'Module map', featureAreas.length],
-                  ['context', 'Context file'],
                 ] as const).map(([id, label, count]) => <button
                   type="button"
                   key={id}
@@ -950,12 +981,11 @@ function AnalysisPage() {
                       <option value="all">All categories</option>
                       {existingFeatureCategories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
                     </select>
-                    <select aria-label="Select LLM provider for feature extraction" value={featureProvider} onChange={event => setFeatureProvider(event.target.value as 'auto' | 'openrouter' | 'antigravity' | 'ollama')}>
-                      <option value="auto">Automatic (OpenRouter by default)</option>
-                      <option value="openrouter">OpenRouter (API key required)</option>
-                      <option value="antigravity">Antigravity (API key required)</option>
-                      <option value="ollama">Ollama (local)</option>
-                    </select>
+                    {activeLlm && (
+                      <Link to="/settings" className="status gray" style={{ textDecoration: 'none', whiteSpace: 'nowrap' }} title="Change active LLM in Settings">
+                        LLM: {activeLlm.name} ({activeLlm.model})
+                      </Link>
+                    )}
                     <button type="button" className="secondary-button" onClick={extractAiFeatures} disabled={extractingFeatures}>
                       {extractingFeatures ? 'Extracting…' : aiExistingFeatures.length > 0 ? 'Refresh AI descriptions' : 'Generate AI descriptions'}
                     </button>
@@ -1064,32 +1094,6 @@ function AnalysisPage() {
                 </div>}
               </section>}
 
-              {analysisView === 'features' && <section id="analysis-panel-features" role="tabpanel" aria-labelledby="analysis-tab-features" className="analysis-feature-view">
-                <div className="analysis-view-intro">
-                  <div><span className="eyebrow">Source-grounded map</span><h2>Feature map</h2><p>Areas are grouped from detected source folders. They are structural evidence, not AI-assigned product capabilities.</p></div>
-                  <div className="analysis-feature-filters">
-                    <input type="search" aria-label="Filter feature areas" placeholder="Filter feature areas" value={featureQuery} onChange={event => setFeatureQuery(event.target.value)} />
-                    <select aria-label="Filter feature areas by evidence" value={featureLayer} onChange={event => setFeatureLayer(event.target.value)}>
-                      <option value="all">All areas</option><option value="api">Has API routes</option><option value="data">Has entities</option><option value="tests">Has test files</option>
-                    </select>
-                  </div>
-                </div>
-                {featureAreas.some(area => area.documented) && <div className="inline-notice">No source modules were detected. These fallback areas come from README headings only.</div>}
-                <div className="analysis-feature-grid">
-                  {visibleAreas.map(area => <button type="button" className={`analysis-feature-card ${selectedAreaId === area.id ? 'selected' : ''}`} key={area.id} onClick={() => selectFeatureArea(area.id)}>
-                    <span className="analysis-feature-card-heading"><strong>{area.name}</strong><span className="status gray">{area.documented ? 'README' : 'Source module'}</span></span>
-                    <code>{area.path}</code>
-                    <div className="analysis-feature-stats"><span><b>{area.fileCount}</b> files</span><span><b>{area.routeCount}</b> routes</span><span><b>{area.entityCount}</b> entities</span></div>
-                    <small>{area.testFileCount} test files · Select to inspect relationships</small>
-                  </button>)}
-                  {!visibleAreas.length && <div className="empty-state compact">No feature areas match these filters.</div>}
-                </div>
-                {features.length > 0 && <section className="panel analysis-card">
-                  <div className="panel-head"><div><span className="eyebrow">Repository documentation</span><h2>README headings</h2></div><span>Documentation signals only</span></div>
-                  <div className="analysis-card-body"><div className="tag-list">{features.slice(0, 30).map((item: any, index: number) => <span className="analysis-tag" key={`${item.name ?? item}-${index}`}>{item.name ?? item}</span>)}</div></div>
-                </section>}
-              </section>}
-
               {analysisView === 'structure' && <div id="analysis-panel-structure" role="tabpanel" aria-labelledby="analysis-tab-structure" className="file-explorer-layout">
                 <section className="panel file-tree-panel">
                   <div className="panel-head"><div><span className="eyebrow">Pinned snapshot</span><h2>Project files</h2></div><span>{directoryTree.length.toLocaleString()} entries</span></div>
@@ -1109,16 +1113,103 @@ function AnalysisPage() {
                         ? <p>{countTreeFiles(selectedTreeNode)} files are listed under this folder in the bounded snapshot tree.</p>
                         : <>
                           <p>{selectedModule ? `Source area: ${selectedModule.name} (${selectedModule.path}).` : 'This path is present in the selected pinned snapshot.'} {testFiles.includes(selectedFilePath) ? 'Detected as a test file.' : ''}</p>
+                          <h3>File contents</h3>
+                          {fileContentState?.loading
+                            ? <p className="analysis-hint">Loading file contents…</p>
+                            : fileContentState?.error
+                              ? <div className="inline-notice error">{fileContentState.error}</div>
+                              : fileContentState?.binary
+                                ? <p className="analysis-hint">Binary file ({fileContentState.size.toLocaleString()} bytes) — preview is not available.</p>
+                                : fileContentState?.content !== null && fileContentState?.content !== undefined
+                                  ? <>
+                                    <pre className="file-content-code"><code>{fileContentState.content}</code></pre>
+                                    {fileContentState.truncated && <p className="analysis-hint">Showing the first 512 KB of {fileContentState.size.toLocaleString()} bytes.</p>}
+                                  </>
+                                  : null}
                           <h3>Detected symbols ({selectedSymbols.length})</h3>
                           {selectedSymbols.length ? <div className="tag-list">{selectedSymbols.slice(0, 24).map((symbol: any, index: number) => <span className="analysis-tag" key={`${symbol.name}-${symbol.start_line}-${index}`}>{symbol.kind} · {symbol.name}</span>)}</div> : <p>No symbols were parsed from this file.</p>}
                           <h3>API routes</h3>{selectedRoutes.length ? selectedRoutes.map((route: any, index: number) => <div className="analysis-reference" key={`${route.method}-${route.line}-${index}`}><strong>{route.method} {route.path || '(path not resolved)'}</strong><code>line {route.line}</code></div>) : <p>No route declarations detected in this file.</p>}
                           <h3>Database entities</h3>{selectedEntities.length ? selectedEntities.map((entity: any, index: number) => <div className="analysis-reference" key={`${entity.name}-${entity.line}-${index}`}><strong>{entity.name}</strong><code>line {entity.line}</code></div>) : <p>No entity declarations detected in this file.</p>}
                         </>}
-                      <p className="analysis-hint">File contents are not displayed. This view only presents metadata extracted from the pinned snapshot.</p>
-                    </> : <p>Select a folder or file to inspect its location and analysis evidence.</p>}
+                    </> : <p>Select a folder or file to inspect its contents and analysis evidence.</p>}
                   </div>
                 </section>
               </div>}
+
+              {analysisView === 'tests' && <section id="analysis-panel-tests" role="tabpanel" aria-labelledby="analysis-tab-tests" className="analysis-tests-view">
+                <div className="analysis-view-intro">
+                  <div>
+                    <span className="eyebrow">Test suite inventory</span>
+                    <h2>Tests</h2>
+                    <p>Detected test files, declared test symbols, and test runner commands from the pinned snapshot.</p>
+                  </div>
+                  <div className="tag-list">
+                    <span className="analysis-tag">{testFiles.length} test files</span>
+                    <span className="analysis-tag">{declaredTestSymbols.length} test symbols</span>
+                    <span className="analysis-tag">Coverage: {report?.tests?.coverage_available ? 'Available' : 'Not collected'}</span>
+                  </div>
+                </div>
+                {(summary.test_commands ?? []).length > 0 && <section className="panel analysis-card" style={{ marginBottom: '13px' }}>
+                  <div className="panel-head"><div><span className="eyebrow">Detected runners</span><h2>Test commands</h2></div><span>{(summary.test_commands ?? []).length} detected</span></div>
+                  <div className="analysis-card-body"><div className="tag-list">{(summary.test_commands ?? []).map((cmd: string) => <code className="analysis-tag" key={cmd}>{cmd}</code>)}</div></div>
+                </section>}
+                {testFiles.length ? <div className="file-explorer-layout">
+                  <section className="panel file-tree-panel">
+                    <div className="panel-head"><div><span className="eyebrow">Detected test files</span><h2>Test files</h2></div><span>{visibleTestFiles.length} shown</span></div>
+                    <div className="file-tree-search"><input type="search" aria-label="Filter test files" placeholder="Filter test files" value={testQuery} onChange={event => setTestQuery(event.target.value)} /></div>
+                    <div className="file-tree-list" role="listbox" aria-label="Detected test files">
+                      {visibleTestFiles.length
+                        ? visibleTestFiles.map((file: string) => {
+                          const symbolCount = declaredTestSymbols.filter((symbol: any) => symbol.file_path === file).length;
+                          const fileName = file.split('/').pop() ?? file;
+                          return <button
+                            type="button"
+                            key={file}
+                            role="option"
+                            aria-selected={selectedTestFilePath === file}
+                            className={`tree-node ${selectedTestFilePath === file ? 'selected' : ''}`}
+                            onClick={() => setSelectedTestFilePath(file)}
+                            title={file}
+                          >
+                            <span className="tree-name">{fileName}</span>
+                            <span className="tree-count">{symbolCount > 0 ? `${symbolCount} tests` : file}</span>
+                          </button>;
+                        })
+                        : <div className="empty-state compact">No test files match this filter.</div>}
+                    </div>
+                  </section>
+                  <section className="panel file-detail-panel">
+                    <div className="panel-head"><div><span className="eyebrow">Test file</span><h2>{selectedTestFilePath ? selectedTestFilePath.split('/').pop() : 'Select a test file'}</h2></div><span className="status gray">Test file</span></div>
+                    <div className="analysis-card-body">
+                      {selectedTestFilePath ? <>
+                        <code className="file-detail-path">{selectedTestFilePath}</code>
+                        {(() => {
+                          const fileTestSymbols = declaredTestSymbols.filter((symbol: any) => symbol.file_path === selectedTestFilePath);
+                          return <>
+                            <h3>Declared test symbols ({fileTestSymbols.length})</h3>
+                            {fileTestSymbols.length
+                              ? <div className="tag-list">{fileTestSymbols.slice(0, 40).map((symbol: any, index: number) => <span className="analysis-tag" key={`${symbol.name}-${symbol.start_line}-${index}`}>{symbol.kind} · {symbol.name}{symbol.start_line ? ` (L${symbol.start_line})` : ''}</span>)}</div>
+                              : <p>No individual test symbols were parsed from this file.</p>}
+                          </>;
+                        })()}
+                        <h3>File contents</h3>
+                        {fileContentState?.loading
+                          ? <p className="analysis-hint">Loading file contents…</p>
+                          : fileContentState?.error
+                            ? <div className="inline-notice error">{fileContentState.error}</div>
+                            : fileContentState?.binary
+                              ? <p className="analysis-hint">Binary file ({fileContentState.size.toLocaleString()} bytes) — preview is not available.</p>
+                              : fileContentState?.content !== null && fileContentState?.content !== undefined
+                                ? <>
+                                  <pre className="file-content-code"><code>{fileContentState.content}</code></pre>
+                                  {fileContentState.truncated && <p className="analysis-hint">Showing the first 512 KB of {fileContentState.size.toLocaleString()} bytes.</p>}
+                                </>
+                                : null}
+                      </> : <p>Select a test file to inspect its symbols and contents.</p>}
+                    </div>
+                  </section>
+                </div> : <div className="empty-state compact">No test files were detected in this repository snapshot.</div>}
+              </section>}
 
               {analysisView === 'modules' && <section id="analysis-panel-modules" role="tabpanel" aria-labelledby="analysis-tab-modules" className="analysis-module-view">
                 <div className="analysis-view-intro">
@@ -1130,7 +1221,7 @@ function AnalysisPage() {
                     {featureAreas.length
                       ? <ModuleMapSvg areas={featureAreas} connections={moduleConnections} selectedAreaId={selectedArea?.id ?? ''} onSelect={setSelectedAreaId} />
                       : <div className="empty-state compact">No modules or README areas are available for this snapshot.</div>}
-                    {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the feature map to browse the full detected list.</p>}
+                    {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the file structure tab to browse all folders.</p>}
                     {!moduleConnections.length && <p className="analysis-hint">No cross-module calls were statically resolved for this snapshot.</p>}
                     <div className="module-map-legend"><span><i className="containment-key" />Folder containment</span><span><i className="dependency-key" />Resolved cross-module calls</span></div>
                   </div>
@@ -1143,104 +1234,9 @@ function AnalysisPage() {
                       <h4>Resolved relationships</h4>
                       {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => <div className="analysis-reference" key={`${edge.source}-${edge.target}`}><strong>{edge.source === selectedArea.id ? 'Calls' : 'Called by'}</strong><code>{edge.source === selectedArea.id ? edge.target : edge.source} · {edge.calls}</code></div>)}
                       {!moduleConnections.some(edge => edge.source === selectedArea.id || edge.target === selectedArea.id) && <p>No cross-module call edge was resolved for this area.</p>}
-                      <button type="button" className="secondary-button" onClick={() => setAnalysisView('features')}>Browse feature map</button>
                     </> : <p>Select a module node to inspect its evidence.</p>}
                   </aside>
                 </div>
-              </section>}
-
-              {analysisView === 'context' && <section id="analysis-panel-context" role="tabpanel" aria-labelledby="analysis-tab-context" className="analysis-context-view">
-                <div className="analysis-view-intro context-view-intro">
-                  <div>
-                    <span className="eyebrow">Repository Blueprint & Knowledge</span>
-                    <h2>Context file (<code>CONTEXT.md</code>)</h2>
-                    <p>Comprehensive architecture, feature inventory, data models, and API interfaces synthesized with NVIDIA Nemotron 3.5 Super VL.</p>
-                  </div>
-                  <div className="context-view-actions">
-                    {analysis.contextStatus === 'completed' && analysis.contextMarkdown && <>
-                      <button type="button" className="secondary-button" onClick={() => setRawView(!rawView)}>
-                        {rawView ? 'Rendered View' : 'Raw Markdown'}
-                      </button>
-                      <button type="button" className="secondary-button" onClick={copyContextMarkdown}>
-                        {contextCopied ? 'Copied!' : 'Copy Markdown'}
-                      </button>
-                      <button type="button" className="secondary-button" onClick={downloadContextMarkdown}>
-                        Download .md
-                      </button>
-                      <button type="button" className="secondary-button" disabled={generatingContext} onClick={triggerContextGeneration}>
-                        Regenerate
-                      </button>
-                    </>}
-                    {(!analysis.contextMarkdown && analysis.contextStatus !== 'running' && analysis.contextStatus !== 'queued') && (
-                      <button type="button" className="primary-button" disabled={generatingContext} onClick={triggerContextGeneration}>
-                        {generatingContext ? 'Requesting...' : 'Generate Context File'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {(analysis.contextStatus === 'running' || analysis.contextStatus === 'queued') && (
-                  <div className="context-status-bar in-progress">
-                    <div className="context-status-bar-info">
-                      <div className="context-spinner" />
-                      <div>
-                        <strong>Synthesizing repository context...</strong>
-                        <p style={{ margin: '3px 0 0', fontSize: '11px', color: '#475467' }}>
-                          Analyzing grounded AST symbols, manifest dependencies, endpoints, and architecture using <code>nvidia/nemotron-3.5-super-vl:free</code>. This view will update automatically.
-                        </p>
-                      </div>
-                    </div>
-                    <span className="status amber" style={{ textTransform: 'uppercase', fontSize: '10px' }}>In Progress</span>
-                  </div>
-                )}
-
-                {analysis.contextStatus === 'failed' && (
-                  <div className="context-status-bar failed">
-                    <div>
-                      <strong>Context generation failed</strong>
-                      <p style={{ margin: '3px 0 0', fontSize: '11px' }}>{analysis.contextError || 'An error occurred while generating repository context.'}</p>
-                    </div>
-                    <button type="button" className="primary-button" onClick={triggerContextGeneration} disabled={generatingContext}>
-                      Retry
-                    </button>
-                  </div>
-                )}
-
-                {analysis.contextMarkdown ? (
-                  <div className="context-markdown-container">
-                    <div className="context-markdown-toolbar">
-                      <span><strong>CONTEXT.md</strong> &bull; Generated with NVIDIA Nemotron 3.5 Super VL</span>
-                      <span>{analysis.contextMarkdown.length} characters &bull; ~{Math.round(analysis.contextMarkdown.length / 4)} tokens</span>
-                    </div>
-                    {rawView ? (
-                      <textarea
-                        className="context-markdown-raw"
-                        readOnly
-                        value={analysis.contextMarkdown}
-                      />
-                    ) : (
-                      <div className="context-markdown-body">
-                        <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: 0, fontFamily: 'inherit', background: 'transparent', color: 'inherit', padding: 0 }}>
-                          {analysis.contextMarkdown}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  analysis.contextStatus !== 'running' && analysis.contextStatus !== 'queued' && (
-                    <div className="empty-state compact" style={{ padding: '40px 20px', textAlign: 'center' }}>
-                      <p style={{ fontSize: '14px', fontWeight: 600, color: '#344054', marginBottom: '8px' }}>
-                        No context file generated yet for this snapshot.
-                      </p>
-                      <p style={{ fontSize: '12px', color: '#667085', maxWidth: '480px', margin: '0 auto 16px' }}>
-                        Generate a comprehensive, single-file Markdown blueprint containing executive summary, system design, feature matrix, data schemas, and runtime instructions.
-                      </p>
-                      <button type="button" className="primary-button" onClick={triggerContextGeneration} disabled={generatingContext}>
-                        Generate Context File (.md)
-                      </button>
-                    </div>
-                  )
-                )}
               </section>}
             </>}
       </section>}
@@ -1389,7 +1385,25 @@ interface Agent {
   updatedAt: string;
 }
 
+type LlmConfig = {
+  id: string;
+  name: string;
+  provider: 'openrouter' | 'antigravity' | 'ollama';
+  model: string;
+  baseUrl: string | null;
+  isSelected: boolean;
+  hasApiKey: boolean;
+  envKeyConfigured: boolean;
+  envKeyName: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
 function SettingsPage() {
+  const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
+  const [llmLoading, setLlmLoading] = useState(false);
+  const [llmModalOpen, setLlmModalOpen] = useState(false);
+  const [editingLlm, setEditingLlm] = useState<LlmConfig | null>(null);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'offline'>('all');
@@ -1413,9 +1427,52 @@ function SettingsPage() {
     }
   };
 
+  const loadLlmConfigs = async () => {
+    setLlmLoading(true);
+    try {
+      const data = await request<LlmConfig[]>(`${apiUrl}/llm-configs`);
+      setLlmConfigs(data);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not load LLM configurations.');
+    } finally {
+      setLlmLoading(false);
+    }
+  };
+
   useEffect(() => {
+    loadLlmConfigs();
     loadAgents();
   }, []);
+
+  const handleSelectLlm = async (id: string) => {
+    setError('');
+    setNotice('');
+    try {
+      const updated = await request<LlmConfig[]>(`${apiUrl}/llm-configs/${id}/select`, {
+        method: 'POST',
+      });
+      setLlmConfigs(updated);
+      const selected = updated.find(item => item.id === id);
+      if (selected) {
+        setNotice(`Active platform LLM set to "${selected.name}" (${selected.provider} · ${selected.model}).`);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not select LLM configuration.');
+    }
+  };
+
+  const handleDeleteLlm = async (llm: LlmConfig) => {
+    if (!window.confirm(`Delete LLM "${llm.name}"?`)) {
+      return;
+    }
+    try {
+      await request(`${apiUrl}/llm-configs/${llm.id}`, { method: 'DELETE' });
+      await loadLlmConfigs();
+      setNotice(`LLM "${llm.name}" deleted.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to delete LLM configuration.');
+    }
+  };
 
   const handleSeedDefaults = async () => {
     setSeeding(true);
@@ -1526,6 +1583,112 @@ function SettingsPage() {
 
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       {notice && <div className="inline-notice" role="status">{notice}</div>}
+
+      <section className="llm-config-section">
+        <div className="panel-head">
+          <div>
+            <span className="eyebrow">Platform LLM</span>
+            <h2>Default LLM Selection</h2>
+            <p className="form-hint" style={{ marginTop: 4 }}>
+              Select one LLM below. It will be used for all LLM steps before task generation (feature extraction, inventory, and context generation). On the Task Generation page, you can pick any configured LLM from the dropdown.
+            </p>
+          </div>
+          <button
+            className="primary-button"
+            onClick={() => {
+              setEditingLlm(null);
+              setLlmModalOpen(true);
+            }}
+          >
+            <Plus size={16} /> Add LLM
+          </button>
+        </div>
+        {llmLoading ? (
+          <div className="empty-state compact">Loading LLM configurations…</div>
+        ) : llmConfigs.length === 0 ? (
+          <div className="empty-state compact">No LLMs configured yet. Add an LLM to get started.</div>
+        ) : (
+          <div className="llm-radio-grid" role="radiogroup" aria-label="Default platform LLM">
+            {llmConfigs.map(llm => (
+              <div
+                key={llm.id}
+                role="radio"
+                aria-checked={llm.isSelected}
+                tabIndex={0}
+                className={`llm-radio-card ${llm.isSelected ? 'selected' : ''}`}
+                onClick={() => !llm.isSelected && handleSelectLlm(llm.id)}
+                onKeyDown={event => {
+                  if ((event.key === 'Enter' || event.key === ' ') && !llm.isSelected) {
+                    event.preventDefault();
+                    handleSelectLlm(llm.id);
+                  }
+                }}
+              >
+                <div className="llm-radio-card-head">
+                  <div className="llm-radio-title">
+                    <input
+                      type="radio"
+                      name="platform-default-llm"
+                      checked={llm.isSelected}
+                      onChange={() => handleSelectLlm(llm.id)}
+                      onClick={e => e.stopPropagation()}
+                      aria-label={`Select ${llm.name}`}
+                    />
+                    <div>
+                      <strong>{llm.name}</strong>
+                      <div className="agent-tags" style={{ marginTop: 4 }}>
+                        <span className="tag-badge provider">{llm.provider}</span>
+                        <span className="tag-badge">{llm.model}</span>
+                      </div>
+                    </div>
+                  </div>
+                  {llm.isSelected && <span className="status green">Active</span>}
+                </div>
+                <div className="llm-radio-meta">
+                  <span>
+                    {llm.provider === 'ollama'
+                      ? 'Local Ollama endpoint'
+                      : llm.hasApiKey
+                        ? 'Custom API key saved'
+                        : llm.envKeyConfigured
+                          ? `Using ${llm.envKeyName ?? 'backend .env'} (.env)`
+                          : `Missing ${llm.envKeyName ?? 'API key'} (.env)`}
+                  </span>
+                  {llm.baseUrl && <span>· {llm.baseUrl}</span>}
+                </div>
+                <div className="llm-radio-actions" onClick={e => e.stopPropagation()}>
+                  <span style={{ fontSize: 12, color: llm.isSelected ? '#4055ce' : '#667085', fontWeight: 600 }}>
+                    {llm.isSelected ? 'Selected for pre-task steps' : 'Click card to select'}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      style={{ height: 30, fontSize: 12, padding: '0 9px' }}
+                      onClick={() => {
+                        setEditingLlm(llm);
+                        setLlmModalOpen(true);
+                      }}
+                    >
+                      <Edit2 size={12} /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button danger-button"
+                      style={{ height: 30, fontSize: 12, padding: '0 9px' }}
+                      onClick={() => handleDeleteLlm(llm)}
+                      disabled={llmConfigs.length <= 1}
+                      title={llmConfigs.length <= 1 ? 'At least one LLM configuration is required' : 'Delete LLM'}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', maxWidth: '820px' }}>
         <div className="metric-card">
@@ -1705,6 +1868,165 @@ function SettingsPage() {
           }}
         />
       )}
+
+      {llmModalOpen && (
+        <LlmConfigModal
+          llm={editingLlm}
+          onClose={() => setLlmModalOpen(false)}
+          onSaved={() => {
+            setLlmModalOpen(false);
+            loadLlmConfigs();
+            setNotice(editingLlm ? `LLM "${editingLlm.name}" updated.` : 'New LLM configuration added.');
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function LlmConfigModal({
+  llm,
+  onClose,
+  onSaved,
+}: {
+  llm: LlmConfig | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const isEdit = Boolean(llm);
+  const [name, setName] = useState(llm?.name ?? '');
+  const [provider, setProvider] = useState<'openrouter' | 'antigravity' | 'ollama'>(llm?.provider ?? 'openrouter');
+  const [model, setModel] = useState(llm?.model ?? 'google/gemini-flash-1.5-8b');
+  const [baseUrl, setBaseUrl] = useState(llm?.baseUrl ?? '');
+  const [apiKey, setApiKey] = useState('');
+  const [isSelected, setIsSelected] = useState(llm?.isSelected ?? false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleProviderChange = (nextProvider: 'openrouter' | 'antigravity' | 'ollama') => {
+    setProvider(nextProvider);
+    if (!isEdit) {
+      if (nextProvider === 'openrouter') {
+        setModel('google/gemini-flash-1.5-8b');
+        setBaseUrl('https://openrouter.ai/api/v1');
+      } else if (nextProvider === 'antigravity') {
+        setModel('gemini-flash-lite-latest');
+        setBaseUrl('https://generativelanguage.googleapis.com/v1beta/openai');
+      } else {
+        setModel('qwen2.5:7b');
+        setBaseUrl('http://host.docker.internal:11434/v1');
+      }
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !model.trim()) {
+      setError('Name and model are required.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const payload: Record<string, unknown> = {
+        name: name.trim(),
+        provider,
+        model: model.trim(),
+        baseUrl: baseUrl.trim() || null,
+        isSelected,
+      };
+      if (apiKey.trim()) {
+        payload.apiKey = apiKey.trim();
+      }
+      await request(`${apiUrl}/llm-configs${isEdit ? `/${llm!.id}` : ''}`, {
+        method: isEdit ? 'PATCH' : 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      onSaved();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to save LLM configuration.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
+        <div className="modal-head">
+          <h2>{isEdit ? `Edit ${llm!.name}` : 'Add LLM Configuration'}</h2>
+          <button className="icon-button" onClick={onClose}><X size={18} /></button>
+        </div>
+        <form onSubmit={handleSubmit} className="modal-form">
+          {error && <div className="inline-notice error" role="alert">{error}</div>}
+          <label>
+            Display Name *
+            <input
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder="e.g. OpenRouter · Claude 3.5 Sonnet"
+              required
+            />
+          </label>
+          <div className="field-grid">
+            <label>
+              Provider *
+              <select
+                value={provider}
+                onChange={e => handleProviderChange(e.target.value as 'openrouter' | 'antigravity' | 'ollama')}
+              >
+                <option value="openrouter">OpenRouter</option>
+                <option value="antigravity">Antigravity (Gemini)</option>
+                <option value="ollama">Ollama (Local)</option>
+              </select>
+            </label>
+            <label>
+              Model *
+              <input
+                value={model}
+                onChange={e => setModel(e.target.value)}
+                placeholder="e.g. google/gemini-flash-1.5-8b"
+                required
+              />
+            </label>
+          </div>
+          <label>
+            Base URL (optional)
+            <input
+              value={baseUrl}
+              onChange={e => setBaseUrl(e.target.value)}
+              placeholder="Leave blank to use provider default"
+            />
+          </label>
+          {provider !== 'ollama' && (
+            <label>
+              API Key (optional — falls back to {provider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'ANTIGRAVITY_API_KEY or GEMINI_API_KEY'} in backend .env)
+              <input
+                type="password"
+                value={apiKey}
+                onChange={e => setApiKey(e.target.value)}
+                placeholder={isEdit && llm?.hasApiKey ? '•••••••• (leave blank to keep existing)' : 'sk-... (optional)'}
+              />
+            </label>
+          )}
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={e => setIsSelected(e.target.checked)}
+              style={{ width: 'auto' }}
+            />
+            <span>Set as active default LLM in Settings</span>
+          </label>
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
+            <button type="submit" className="primary-button" disabled={saving}>
+              {saving ? 'Saving…' : isEdit ? 'Save changes' : 'Add LLM'}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }
@@ -2168,7 +2490,8 @@ function TaskGeneratorPage() {
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [draft, setDraft] = useState<TaskCandidate | null>(null);
   const [idea, setIdea] = useState('');
-  const [provider, setProvider] = useState<TaskProvider | ''>('');
+  const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
+  const [selectedLlmId, setSelectedLlmId] = useState('');
   const [category, setCategory] = useState('feature');
   const [difficulty, setDifficulty] = useState('medium');
   const [scopeFilter, setScopeFilter] = useState<'core_library' | 'all'>('core_library');
@@ -2187,6 +2510,15 @@ function TaskGeneratorPage() {
         setProjectId(current => items.some(item => item.id === current) ? current : (items[0]?.id ?? ''));
       })
       .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load projects.'));
+    request<LlmConfig[]>(`${apiUrl}/llm-configs`)
+      .then(items => {
+        setLlmConfigs(items);
+        setSelectedLlmId(current => {
+          if (current && items.some(item => item.id === current)) return current;
+          return (items.find(item => item.isSelected) ?? items[0])?.id ?? '';
+        });
+      })
+      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load LLM configurations.'));
   }, []);
 
   useEffect(() => {
@@ -2235,8 +2567,9 @@ function TaskGeneratorPage() {
       setError('Select at least one component with a completed analysis for its pinned commit.');
       return;
     }
-    if (!provider) {
-      setError('Choose OpenRouter, Antigravity, or Ollama before generating task drafts.');
+    const selectedLlm = llmConfigs.find(item => item.id === selectedLlmId);
+    if (!selectedLlm) {
+      setError('Choose an LLM configuration before generating task drafts.');
       return;
     }
     setBusy(true);
@@ -2245,7 +2578,8 @@ function TaskGeneratorPage() {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          provider,
+          llmConfigId: selectedLlm.id,
+          provider: selectedLlm.provider,
           analysisIds: selectedAnalysisIds,
           userIdea: idea.trim() || undefined,
           category,
@@ -2364,34 +2698,24 @@ function TaskGeneratorPage() {
           <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
         </label>
         <label>Suggestions to generate<select value={count} onChange={event => setCount(Number(event.target.value))}><option value={1}>1</option><option value={2}>2</option><option value={3}>3</option><option value={4}>4</option><option value={5}>5</option></select></label>
-        <label>AI provider
-          <select value={provider} onChange={event => {
-            const value = event.target.value;
-            setProvider(value === 'openrouter' || value === 'antigravity' || value === 'ollama' ? value : '');
-          }}>
-            <option value="">Choose a provider…</option>
-            <option value="openrouter">OpenRouter (hosted models)</option>
-            <option value="antigravity">Antigravity (Gemini models)</option>
-            <option value="ollama">Ollama (local model)</option>
+        <label>AI provider / LLM
+          <select value={selectedLlmId} onChange={event => setSelectedLlmId(event.target.value)}>
+            <option value="">Choose an LLM…</option>
+            {llmConfigs.map(cfg => (
+              <option key={cfg.id} value={cfg.id}>
+                {cfg.name} ({cfg.provider} · {cfg.model}){cfg.isSelected ? ' ★ Settings default' : ''}
+              </option>
+            ))}
           </select>
         </label>
         <p className="form-hint">
-          OpenRouter and Antigravity need an API key in the backend environment (`OPENROUTER_API_KEY` or `ANTIGRAVITY_API_KEY`). Ollama needs a running local server and a pulled model. Source context goes only to the provider you select.
+          LLMs are configured on the <Link to="/settings">Settings page</Link>. Task generation uses the LLM selected in this dropdown; source context goes only to the selected provider.
         </p>
-        <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !provider}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
+        <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !selectedLlmId}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
         <p className="form-hint">Repository code is treated as untrusted input; ForgeBench does not execute it.</p>
       </section>
       <section className="panel task-guardrails">
-        <div className="panel-head"><div><span className="eyebrow">Review before saving</span><h2>Generation guardrails</h2></div><span className="status green">Enabled</span></div>
-        <ul className="task-guardrail-list">
-          <li><b>Commit pinned</b><span>Each draft records the selected repository snapshot and full commit SHA.</span></li>
-          <li><b>Source grounded</b><span>Context uses keyword, structure, and static graph retrieval from completed analysis reports.</span></li>
-          <li><b>Measurable criteria</b><span>Review requirements and acceptance criteria for observable behavior and edge cases.</span></li>
-          <li><b>Human editable</b><span>Generated wording is a draft. Edit it and save only after review.</span></li>
-          <li><b>No hidden claims</b><span>Source references and affected modules are validated against the retrieved snapshot context.</span></li>
-        </ul>
-        <div className="demo-notice">Choose OpenRouter or Antigravity for hosted models, or Ollama to keep repository context on your local model endpoint. Provider credentials and model names are configured separately in the backend environment.</div>
-        <div className="task-history">
+        <div className="task-history" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
           <div className="task-subhead"><strong><History size={15} /> Generation history</strong><span>{history.length} runs</span></div>
           {history.length ? <select aria-label="Load previous task generation" defaultValue="" onChange={event => event.target.value && loadGeneration(event.target.value)}>
             <option value="">Choose a previous generation…</option>
