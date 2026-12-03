@@ -39,7 +39,7 @@ ALLOWED_EXECUTABLES = {
     "uv", "go", "cargo", "rustc", "mvn", "gradle", "make", "cmake", "ctest",
     "ninja", "meson", "g++", "gcc", "clang", "clang++", "pkg-config", "git",
 }
-MAX_COMMANDS_PER_PHASE = 20
+MAX_COMMANDS_PER_PHASE = 40
 MAX_ARGUMENT_LENGTH = 512
 MAX_LOG_BYTES = 16_384
 MAX_PATCH_BYTES = 8 * 1024 * 1024
