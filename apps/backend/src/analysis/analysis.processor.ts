@@ -8,11 +8,11 @@ export class AnalysisProcessor extends WorkerHost {
     super();
   }
 
-  async process(job: Job<{ analysisId: string }>): Promise<void> {
+  async process(job: Job<{ analysisId: string; llmConfigId?: string }>): Promise<void> {
     if (job.name === 'generate-context') {
       await this.analysisService.processContextGeneration(job.data.analysisId);
     } else {
-      await this.analysisService.processAnalysis(job.data.analysisId);
+      await this.analysisService.processAnalysis(job.data.analysisId, job.data.llmConfigId);
     }
   }
 }

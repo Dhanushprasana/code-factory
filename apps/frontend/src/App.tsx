@@ -6,7 +6,9 @@ import {
   ClipboardList,
   ChevronRight,
   CircleGauge,
+  Code2,
   Edit2,
+  ExternalLink,
   FileCode2,
   FolderKanban,
   GitBranch,
@@ -30,6 +32,15 @@ import {
   type ReferenceModification,
   ReferenceSolutionViewer,
 } from './components/ReferenceSolutionViewer';
+import {
+  buildFileTree,
+  countTreeFiles,
+  FileTreeRows,
+  filterFileTree,
+  findFileTreeNode,
+  getFilePreviewKind,
+} from './components/FileTreeHelpers';
+import { InBrowserIdeModal } from './components/InBrowserIdeModal';
 
 const nav = [
   { to: '/', label: 'Overview', icon: CircleGauge },
@@ -78,6 +89,7 @@ type AnalysisRecord = {
   commitSha: string;
   status: string;
   analyzerVersion: string;
+  repository?: { fullName: string; cloneUrl: string; provider: string };
   createdAt: string;
   updatedAt?: string;
   errorMessage?: string | null;
@@ -87,13 +99,6 @@ type AnalysisRecord = {
   contextMarkdown?: string | null;
   contextStatus?: 'pending' | 'queued' | 'running' | 'completed' | 'failed' | null;
   contextError?: string | null;
-};
-
-type FileTreeNode = {
-  name: string;
-  path: string;
-  type: 'directory' | 'file';
-  children: FileTreeNode[];
 };
 
 type FeatureArea = {
@@ -113,110 +118,6 @@ type ModuleConnection = {
   target: string;
   calls: number;
 };
-
-function buildFileTree(entries: any[]): FileTreeNode[] {
-  type MutableNode = { name: string; path: string; type: 'directory' | 'file'; children: Map<string, MutableNode> };
-  const root = new Map<string, MutableNode>();
-  for (const entry of entries) {
-    const parts = String(entry.path ?? '').split('/').filter(Boolean);
-    let siblings = root;
-    let parentPath = '';
-    parts.forEach((name: string, index: number) => {
-      const path = parentPath ? `${parentPath}/${name}` : name;
-      const isFile = index === parts.length - 1 && entry.type === 'file';
-      let node = siblings.get(name);
-      if (!node) {
-        node = { name, path, type: isFile ? 'file' : 'directory', children: new Map() };
-        siblings.set(name, node);
-      }
-      if (!isFile) {
-        siblings = node.children;
-        parentPath = path;
-      }
-    });
-  }
-  const sortNodes = (nodes: FileTreeNode[]) => {
-    nodes.sort((left, right) => left.type === right.type
-      ? left.name.localeCompare(right.name)
-      : left.type === 'directory' ? -1 : 1);
-    nodes.forEach(node => sortNodes(node.children));
-    return nodes;
-  };
-  const convert = (nodes: Map<string, MutableNode>): FileTreeNode[] => sortNodes(
-    [...nodes.values()].map(node => ({
-      name: node.name,
-      path: node.path,
-      type: node.type,
-      children: convert(node.children),
-    })),
-  );
-  return convert(root);
-}
-
-function filterFileTree(nodes: FileTreeNode[], query: string): FileTreeNode[] {
-  if (!query) return nodes;
-  return nodes.flatMap(node => {
-    if (node.path.toLowerCase().includes(query)) return [node];
-    const children = filterFileTree(node.children, query);
-    return children.length ? [{ ...node, children }] : [];
-  });
-}
-
-function countTreeFiles(node: FileTreeNode): number {
-  return node.type === 'file' ? 1 : node.children.reduce((sum, child) => sum + countTreeFiles(child), 0);
-}
-
-function findFileTreeNode(nodes: FileTreeNode[], path: string): FileTreeNode | undefined {
-  for (const node of nodes) {
-    if (node.path === path) return node;
-    const child = findFileTreeNode(node.children, path);
-    if (child) return child;
-  }
-  return undefined;
-}
-
-function FileTreeRows({
-  nodes,
-  depth,
-  query,
-  expandedPaths,
-  selectedPath,
-  onToggle,
-  onSelect,
-}: {
-  nodes: FileTreeNode[];
-  depth: number;
-  query: string;
-  expandedPaths: Set<string>;
-  selectedPath: string;
-  onToggle: (path: string) => void;
-  onSelect: (node: FileTreeNode) => void;
-}) {
-  return <>{nodes.map(node => {
-    const isExpanded = query ? true : expandedPaths.has(node.path);
-    return <div key={node.path}>
-      <button
-        type="button"
-        role="treeitem"
-        className={`tree-node ${node.type} ${selectedPath === node.path ? 'selected' : ''}`}
-        style={{ paddingLeft: `${10 + depth * 15}px` }}
-        aria-level={depth + 1}
-        aria-selected={selectedPath === node.path}
-        aria-expanded={node.type === 'directory' ? isExpanded : undefined}
-        onClick={() => {
-          onSelect(node);
-          if (node.type === 'directory') onToggle(node.path);
-        }}
-      >
-        <span className="tree-caret">{node.type === 'directory' ? (isExpanded ? '▾' : '›') : '·'}</span>
-        <span className="tree-name">{node.name}</span>
-        {node.type === 'directory' && <span className="tree-count">{countTreeFiles(node)}</span>}
-      </button>
-      {node.type === 'directory' && isExpanded && node.children.length > 0 &&
-        <FileTreeRows nodes={node.children} depth={depth + 1} query={query} expandedPaths={expandedPaths} selectedPath={selectedPath} onToggle={onToggle} onSelect={onSelect} />}
-    </div>;
-  })}</>;
-}
 
 function ModuleMapSvg({
   areas,
@@ -496,7 +397,12 @@ function AnalysisPage() {
   } | null>(null);
   const [existingFeatureQuery, setExistingFeatureQuery] = useState('');
   const [existingFeatureCategory, setExistingFeatureCategory] = useState('all');
+  const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
   const [activeLlm, setActiveLlm] = useState<LlmConfig | null>(null);
+  const [selectedFeatureLlmId, setSelectedFeatureLlmId] = useState('');
+  const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
+  const [analyzeModelId, setAnalyzeModelId] = useState('');
+  const [ideOpen, setIdeOpen] = useState(false);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -514,6 +420,7 @@ function AnalysisPage() {
     setExpandedPaths(new Set());
     setSelectedAreaId('');
     setSelectedFilePath('');
+    setIdeOpen(false);
   }, [analysisId]);
 
   useEffect(() => {
@@ -521,7 +428,11 @@ function AnalysisPage() {
     request<LlmConfig[]>(`${apiUrl}/llm-configs`)
       .then(items => {
         if (!active) return;
-        setActiveLlm(items.find(item => item.isSelected) ?? items[0] ?? null);
+        setLlmConfigs(items);
+        const preferred = items.find(item => item.isSelected) ?? items[0] ?? null;
+        setActiveLlm(preferred);
+        setSelectedFeatureLlmId(current => current || preferred?.id || '');
+        setAnalyzeModelId(current => current || preferred?.id || '');
       })
       .catch(() => {});
     return () => { active = false; };
@@ -610,7 +521,13 @@ function AnalysisPage() {
 
   const selectedAssociation = associations.find(item => item.repositoryId === repositoryId);
 
-  const startAnalysis = async () => {
+  const openAnalyzeModal = () => {
+    if (!selectedAssociation?.selectedCommitSha) return;
+    setAnalyzeModelId(selectedFeatureLlmId || activeLlm?.id || llmConfigs[0]?.id || '');
+    setAnalyzeModalOpen(true);
+  };
+
+  const startAnalysis = async (chosenLlmConfigId?: string) => {
     if (!selectedAssociation?.selectedCommitSha) return;
     setStarting(true);
     setError('');
@@ -620,9 +537,16 @@ function AnalysisPage() {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ commitSha: selectedAssociation.selectedCommitSha }),
+          body: JSON.stringify({
+            commitSha: selectedAssociation.selectedCommitSha,
+            ...(chosenLlmConfigId ? { llmConfigId: chosenLlmConfigId } : {}),
+          }),
         },
       );
+      if (chosenLlmConfigId) {
+        setSelectedFeatureLlmId(chosenLlmConfigId);
+      }
+      setAnalyzeModalOpen(false);
       navigate(`/analysis/${result.id}`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not start repository analysis.');
@@ -815,10 +739,11 @@ function AnalysisPage() {
     setExtractingFeatures(true);
     setError('');
     try {
+      const llmId = selectedFeatureLlmId || activeLlm?.id;
       const updated = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}/features`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(activeLlm ? { llmConfigId: activeLlm.id } : {}),
+        body: JSON.stringify(llmId ? { llmConfigId: llmId } : {}),
       });
       setAnalysis(updated);
     } catch (reason) {
@@ -826,6 +751,60 @@ function AnalysisPage() {
     } finally {
       setExtractingFeatures(false);
     }
+  };
+
+  const repoFullName = analysis?.repository?.fullName ?? selectedAssociation?.repository.fullName ?? 'Repository analysis';
+  const rawCloneUrl = analysis?.repository?.cloneUrl;
+  const githubRepoUrl = rawCloneUrl && /^https?:\/\//i.test(rawCloneUrl)
+    ? rawCloneUrl.replace(/\.git$/i, '')
+    : repoFullName.includes('/')
+      ? `https://github.com/${repoFullName}`
+      : '';
+
+  const renderFileContentsPreview = (targetPath: string) => {
+    const previewKind = getFilePreviewKind(targetPath);
+    const rawFileUrl = analysis?.id
+      ? `${apiUrl}/analyses/${analysis.id}/file/raw?path=${encodeURIComponent(targetPath)}`
+      : '';
+    if (previewKind === 'image' && rawFileUrl) {
+      return (
+        <div className="file-preview-media">
+          <img src={rawFileUrl} alt={targetPath} />
+          {fileContentState?.size ? (
+            <p className="analysis-hint">Image preview ({fileContentState.size.toLocaleString()} bytes)</p>
+          ) : null}
+        </div>
+      );
+    }
+    if (previewKind === 'pdf' && rawFileUrl) {
+      return (
+        <div className="file-preview-pdf">
+          <iframe src={rawFileUrl} title={targetPath} />
+          <p className="analysis-hint">
+            PDF preview{fileContentState?.size ? ` (${fileContentState.size.toLocaleString()} bytes)` : ''} ·{' '}
+            <a href={rawFileUrl} target="_blank" rel="noopener noreferrer">Open PDF in new tab</a>
+          </p>
+        </div>
+      );
+    }
+    if (fileContentState?.loading) {
+      return <p className="analysis-hint">Loading file contents…</p>;
+    }
+    if (fileContentState?.error) {
+      return <div className="inline-notice error">{fileContentState.error}</div>;
+    }
+    if (fileContentState?.binary) {
+      return <p className="analysis-hint">Binary file ({fileContentState.size.toLocaleString()} bytes) — preview is not available.</p>;
+    }
+    if (fileContentState?.content !== null && fileContentState?.content !== undefined) {
+      return (
+        <>
+          <pre className="file-content-code"><code>{fileContentState.content}</code></pre>
+          {fileContentState.truncated && <p className="analysis-hint">Showing the first 512 KB of {fileContentState.size.toLocaleString()} bytes.</p>}
+        </>
+      );
+    }
+    return null;
   };
 
   return (
@@ -840,7 +819,7 @@ function AnalysisPage() {
             setRepositoryId('');
           }}><option value="">Select a project</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
           <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)}><option value="">Select a repository</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
-          <button className="primary-button" onClick={startAnalysis} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
+          <button className="primary-button" onClick={openAnalyzeModal} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
       </section>
@@ -861,8 +840,28 @@ function AnalysisPage() {
         <div className="analysis-repository-banner">
           <div className="analysis-banner-copy">
             <span className={`status ${analysis.status === 'completed' ? 'green' : analysis.status === 'failed' ? 'red' : 'amber'}`}>{analysis.status}</span>
-            <h2>{selectedAssociation?.repository.fullName ?? 'Repository analysis'}</h2>
+            <h2>{repoFullName}</h2>
             <p>Commit-pinned repository analysis · Analyzer {analysis.analyzerVersion}</p>
+            <div className="analysis-banner-actions">
+              {githubRepoUrl && (
+                <a
+                  href={githubRepoUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="analysis-banner-action"
+                >
+                  <ExternalLink size={13} /> View on GitHub
+                </a>
+              )}
+              <button
+                type="button"
+                className="analysis-banner-action primary"
+                onClick={() => setIdeOpen(true)}
+                disabled={analysis.status !== 'completed' || !directoryTree.length}
+              >
+                <Code2 size={13} /> Open in-browser IDE
+              </button>
+            </div>
           </div>
           <div className="analysis-repo-facts">
             <span><b>Commit</b>{analysis.commitSha.slice(0, 12)}</span>
@@ -877,12 +876,12 @@ function AnalysisPage() {
             ? <div className="inline-notice error">{analysis.errorMessage ?? 'Repository analysis failed.'}</div>
             : summary && report && <>
               {(analysis.warnings ?? []).length > 0 && <div className="inline-notice analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
-              <div className="analysis-metrics">
+              {/* <div className="analysis-metrics">
                 <div className="metric-card"><span>Files discovered</span><strong>{summary.file_count ?? '—'}</strong></div>
                 <div className="metric-card"><span>Source files parsed</span><strong>{summary.analyzed_source_file_count ?? '—'}</strong></div>
                 <div className="metric-card"><span>Symbols</span><strong>{Array.isArray(report.symbols) ? report.symbols.length : '—'}</strong></div>
                 <div className="metric-card"><span>API routes</span><strong>{summary.api_route_count ?? (Array.isArray(summary.api_routes) ? summary.api_routes.length : 0)}</strong></div>
-              </div>
+              </div> */}
               <div className="analysis-tabs" role="tablist" aria-label="Repository analysis views">
                 {([
                   ['overview', 'Overview'],
@@ -981,11 +980,22 @@ function AnalysisPage() {
                       <option value="all">All categories</option>
                       {existingFeatureCategories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
                     </select>
-                    {activeLlm && (
-                      <Link to="/settings" className="status gray" style={{ textDecoration: 'none', whiteSpace: 'nowrap' }} title="Change active LLM in Settings">
-                        LLM: {activeLlm.name} ({activeLlm.model})
-                      </Link>
-                    )}
+                    <select
+                      aria-label="Select LLM model for AI descriptions"
+                      value={selectedFeatureLlmId}
+                      onChange={event => setSelectedFeatureLlmId(event.target.value)}
+                      disabled={extractingFeatures || llmConfigs.length === 0}
+                    >
+                      {llmConfigs.length === 0 ? (
+                        <option value="">No LLM configured</option>
+                      ) : (
+                        llmConfigs.map(cfg => (
+                          <option key={cfg.id} value={cfg.id}>
+                            LLM: {cfg.name} ({cfg.model})
+                          </option>
+                        ))
+                      )}
+                    </select>
                     <button type="button" className="secondary-button" onClick={extractAiFeatures} disabled={extractingFeatures}>
                       {extractingFeatures ? 'Extracting…' : aiExistingFeatures.length > 0 ? 'Refresh AI descriptions' : 'Generate AI descriptions'}
                     </button>
@@ -1114,18 +1124,7 @@ function AnalysisPage() {
                         : <>
                           <p>{selectedModule ? `Source area: ${selectedModule.name} (${selectedModule.path}).` : 'This path is present in the selected pinned snapshot.'} {testFiles.includes(selectedFilePath) ? 'Detected as a test file.' : ''}</p>
                           <h3>File contents</h3>
-                          {fileContentState?.loading
-                            ? <p className="analysis-hint">Loading file contents…</p>
-                            : fileContentState?.error
-                              ? <div className="inline-notice error">{fileContentState.error}</div>
-                              : fileContentState?.binary
-                                ? <p className="analysis-hint">Binary file ({fileContentState.size.toLocaleString()} bytes) — preview is not available.</p>
-                                : fileContentState?.content !== null && fileContentState?.content !== undefined
-                                  ? <>
-                                    <pre className="file-content-code"><code>{fileContentState.content}</code></pre>
-                                    {fileContentState.truncated && <p className="analysis-hint">Showing the first 512 KB of {fileContentState.size.toLocaleString()} bytes.</p>}
-                                  </>
-                                  : null}
+                          {renderFileContentsPreview(selectedFilePath)}
                           <h3>Detected symbols ({selectedSymbols.length})</h3>
                           {selectedSymbols.length ? <div className="tag-list">{selectedSymbols.slice(0, 24).map((symbol: any, index: number) => <span className="analysis-tag" key={`${symbol.name}-${symbol.start_line}-${index}`}>{symbol.kind} · {symbol.name}</span>)}</div> : <p>No symbols were parsed from this file.</p>}
                           <h3>API routes</h3>{selectedRoutes.length ? selectedRoutes.map((route: any, index: number) => <div className="analysis-reference" key={`${route.method}-${route.line}-${index}`}><strong>{route.method} {route.path || '(path not resolved)'}</strong><code>line {route.line}</code></div>) : <p>No route declarations detected in this file.</p>}
@@ -1193,18 +1192,7 @@ function AnalysisPage() {
                           </>;
                         })()}
                         <h3>File contents</h3>
-                        {fileContentState?.loading
-                          ? <p className="analysis-hint">Loading file contents…</p>
-                          : fileContentState?.error
-                            ? <div className="inline-notice error">{fileContentState.error}</div>
-                            : fileContentState?.binary
-                              ? <p className="analysis-hint">Binary file ({fileContentState.size.toLocaleString()} bytes) — preview is not available.</p>
-                              : fileContentState?.content !== null && fileContentState?.content !== undefined
-                                ? <>
-                                  <pre className="file-content-code"><code>{fileContentState.content}</code></pre>
-                                  {fileContentState.truncated && <p className="analysis-hint">Showing the first 512 KB of {fileContentState.size.toLocaleString()} bytes.</p>}
-                                </>
-                                : null}
+                        {renderFileContentsPreview(selectedTestFilePath)}
                       </> : <p>Select a test file to inspect its symbols and contents.</p>}
                     </div>
                   </section>
@@ -1240,6 +1228,64 @@ function AnalysisPage() {
               </section>}
             </>}
       </section>}
+
+      {analyzeModalOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => !starting && setAnalyzeModalOpen(false)}>
+          <div className="modal" role="dialog" aria-modal="true" aria-label="Select model for AI feature descriptions" onMouseDown={event => event.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <span className="eyebrow">Snapshot analysis</span>
+                <h2>Choose AI model</h2>
+              </div>
+              <button className="icon-button" onClick={() => setAnalyzeModalOpen(false)} disabled={starting} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="analysis-hint" style={{ marginTop: 0 }}>
+              Select the LLM model to use for generating descriptions of existing AI features during repository analysis.
+            </p>
+            <label>
+              Model
+              <select
+                value={analyzeModelId}
+                onChange={event => setAnalyzeModelId(event.target.value)}
+                disabled={starting || llmConfigs.length === 0}
+              >
+                {llmConfigs.length === 0 ? (
+                  <option value="">No LLM configured (static analysis only)</option>
+                ) : (
+                  llmConfigs.map(cfg => (
+                    <option key={cfg.id} value={cfg.id}>
+                      {cfg.name} · {cfg.model}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <div className="modal-actions">
+              <button type="button" className="secondary-button" onClick={() => setAnalyzeModalOpen(false)} disabled={starting}>
+                Cancel
+              </button>
+              <button type="button" className="primary-button" onClick={() => void startAnalysis(analyzeModelId || undefined)} disabled={starting}>
+                {starting ? 'Starting…' : 'Start analysis'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {ideOpen && analysis && (
+        <InBrowserIdeModal
+          apiUrl={apiUrl}
+          analysisId={analysis.id}
+          repoFullName={repoFullName}
+          commitSha={analysis.commitSha}
+          githubUrl={githubRepoUrl || undefined}
+          fileTree={fileTree}
+          initialFilePath={selectedTreeNode?.type === 'file' ? selectedFilePath : undefined}
+          onClose={() => setIdeOpen(false)}
+        />
+      )}
     </div>
   );
 }

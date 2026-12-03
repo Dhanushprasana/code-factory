@@ -1,0 +1,482 @@
+import { useEffect, useMemo, useState } from 'react';
+import Editor from '@monaco-editor/react';
+import {
+  Check,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RotateCcw,
+  Sun,
+  Moon,
+  WrapText,
+  X,
+} from 'lucide-react';
+import {
+  FileTreeRows,
+  filterFileTree,
+  getFilePreviewKind,
+  type FileTreeNode,
+} from './FileTreeHelpers';
+
+type IdeTab = {
+  path: string;
+  name: string;
+  loading: boolean;
+  error: string;
+  originalContent: string | null;
+  content: string | null;
+  binary: boolean;
+  truncated: boolean;
+  size: number;
+};
+
+function inferMonacoLanguage(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  const base = lower.split('/').pop() ?? lower;
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile';
+  if (base === 'makefile') return 'makefile';
+  const dot = base.lastIndexOf('.');
+  const ext = dot >= 0 ? base.slice(dot) : '';
+  const map: Record<string, string> = {
+    '.ts': 'typescript',
+    '.tsx': 'typescript',
+    '.mts': 'typescript',
+    '.cts': 'typescript',
+    '.js': 'javascript',
+    '.jsx': 'javascript',
+    '.mjs': 'javascript',
+    '.cjs': 'javascript',
+    '.json': 'json',
+    '.jsonc': 'json',
+    '.py': 'python',
+    '.md': 'markdown',
+    '.mdx': 'markdown',
+    '.css': 'css',
+    '.scss': 'scss',
+    '.less': 'less',
+    '.html': 'html',
+    '.htm': 'html',
+    '.xml': 'xml',
+    '.svg': 'xml',
+    '.yml': 'yaml',
+    '.yaml': 'yaml',
+    '.sh': 'shell',
+    '.bash': 'shell',
+    '.zsh': 'shell',
+    '.ps1': 'powershell',
+    '.sql': 'sql',
+    '.rs': 'rust',
+    '.go': 'go',
+    '.java': 'java',
+    '.kt': 'kotlin',
+    '.c': 'c',
+    '.h': 'c',
+    '.cpp': 'cpp',
+    '.hpp': 'cpp',
+    '.cs': 'csharp',
+    '.rb': 'ruby',
+    '.php': 'php',
+    '.toml': 'ini',
+    '.ini': 'ini',
+    '.env': 'ini',
+    '.graphql': 'graphql',
+    '.gql': 'graphql',
+  };
+  return map[ext] ?? 'plaintext';
+}
+
+export function InBrowserIdeModal({
+  apiUrl,
+  analysisId,
+  repoFullName,
+  commitSha,
+  githubUrl,
+  fileTree,
+  initialFilePath,
+  onClose,
+}: {
+  apiUrl: string;
+  analysisId: string;
+  repoFullName: string;
+  commitSha: string;
+  githubUrl?: string;
+  fileTree: FileTreeNode[];
+  initialFilePath?: string;
+  onClose: () => void;
+}) {
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [fileQuery, setFileQuery] = useState('');
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
+  const [tabs, setTabs] = useState<IdeTab[]>([]);
+  const [activePath, setActivePath] = useState('');
+  const [theme, setTheme] = useState<'vs-dark' | 'light'>('vs-dark');
+  const [wordWrap, setWordWrap] = useState<'off' | 'on'>('off');
+  const [copied, setCopied] = useState(false);
+
+  const filteredTree = useMemo(
+    () => filterFileTree(fileTree, fileQuery.trim().toLowerCase()),
+    [fileTree, fileQuery],
+  );
+
+  const openFile = (filePath: string) => {
+    setActivePath(filePath);
+    setTabs(current => {
+      if (current.some(tab => tab.path === filePath)) {
+        return current;
+      }
+      const name = filePath.split('/').pop() ?? filePath;
+      return [
+        ...current,
+        {
+          path: filePath,
+          name,
+          loading: true,
+          error: '',
+          originalContent: null,
+          content: null,
+          binary: false,
+          truncated: false,
+          size: 0,
+        },
+      ];
+    });
+
+    const existing = tabs.find(tab => tab.path === filePath);
+    if (existing) return;
+
+    fetch(`${apiUrl}/analyses/${analysisId}/file?path=${encodeURIComponent(filePath)}`)
+      .then(async response => {
+        const text = await response.text();
+        if (!response.ok) {
+          let message = `Request failed (${response.status}).`;
+          try {
+            const parsed = text ? JSON.parse(text) : null;
+            if (parsed?.message) message = parsed.message;
+          } catch {
+            // ignore
+          }
+          throw new Error(message);
+        }
+        return JSON.parse(text) as {
+          path: string;
+          size: number;
+          truncated: boolean;
+          binary: boolean;
+          content: string | null;
+        };
+      })
+      .then(result => {
+        setTabs(current =>
+          current.map(tab =>
+            tab.path === filePath
+              ? {
+                ...tab,
+                loading: false,
+                error: '',
+                originalContent: result.content,
+                content: result.content,
+                binary: result.binary,
+                truncated: result.truncated,
+                size: result.size,
+              }
+              : tab,
+          ),
+        );
+      })
+      .catch(reason => {
+        setTabs(current =>
+          current.map(tab =>
+            tab.path === filePath
+              ? {
+                ...tab,
+                loading: false,
+                error: reason instanceof Error ? reason.message : 'Could not load file.',
+              }
+              : tab,
+          ),
+        );
+      });
+  };
+
+  useEffect(() => {
+    if (initialFilePath) {
+      openFile(initialFilePath);
+      return;
+    }
+    const findFirstFile = (nodes: FileTreeNode[]): string | undefined => {
+      for (const node of nodes) {
+        if (node.type === 'file') return node.path;
+        const found = findFirstFile(node.children);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const readme = findFirstFile(fileTree.filter(n => n.name.toLowerCase().startsWith('readme')));
+    const first = readme ?? findFirstFile(fileTree);
+    if (first) openFile(first);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const toggleDirectory = (path: string) => {
+    setExpandedPaths(current => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const closeTab = (pathToClose: string, event: React.MouseEvent) => {
+    event.stopPropagation();
+    setTabs(current => {
+      const next = current.filter(tab => tab.path !== pathToClose);
+      if (activePath === pathToClose) {
+        const idx = current.findIndex(tab => tab.path === pathToClose);
+        const fallback = next[Math.min(idx, next.length - 1)]?.path ?? '';
+        setActivePath(fallback);
+      }
+      return next;
+    });
+  };
+
+  const activeTab = tabs.find(tab => tab.path === activePath) ?? null;
+  const activeLanguage = activeTab ? inferMonacoLanguage(activeTab.path) : 'plaintext';
+  const activePreviewKind = activeTab ? getFilePreviewKind(activeTab.path) : null;
+  const isModified = Boolean(
+    activeTab &&
+    activeTab.content !== null &&
+    activeTab.originalContent !== null &&
+    activeTab.content !== activeTab.originalContent,
+  );
+  const rawUrl = activeTab
+    ? `${apiUrl}/analyses/${analysisId}/file/raw?path=${encodeURIComponent(activeTab.path)}`
+    : '';
+
+  const copyContent = async () => {
+    if (!activeTab?.content) return;
+    try {
+      await navigator.clipboard.writeText(activeTab.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const resetActiveFile = () => {
+    if (!activeTab || activeTab.originalContent === null) return;
+    setTabs(current =>
+      current.map(tab =>
+        tab.path === activeTab.path ? { ...tab, content: tab.originalContent } : tab,
+      ),
+    );
+  };
+
+  return (
+    <div className="ide-backdrop" role="dialog" aria-modal="true" aria-label={`In-browser IDE for ${repoFullName}`}>
+      <div className={`ide-shell ${theme === 'light' ? 'ide-light' : ''}`}>
+        <header className="ide-topbar">
+          <div className="ide-topbar-left">
+            <button
+              type="button"
+              className="ide-icon-btn"
+              onClick={() => setSidebarOpen(open => !open)}
+              title={sidebarOpen ? 'Hide file explorer' : 'Show file explorer'}
+            >
+              {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+            </button>
+            <span className="ide-brand">
+              <Code2 size={16} />
+              <strong>{repoFullName}</strong>
+            </span>
+            <code className="ide-commit-pill">{commitSha.slice(0, 12)}</code>
+            {githubUrl && (
+              <a
+                href={githubUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ide-top-link"
+                title="Open repository on GitHub"
+              >
+                GitHub <ExternalLink size={12} />
+              </a>
+            )}
+          </div>
+          <div className="ide-topbar-right">
+            {isModified && (
+              <button type="button" className="ide-action-btn" onClick={resetActiveFile} title="Reset edits to snapshot">
+                <RotateCcw size={14} /> Reset
+              </button>
+            )}
+            {activeTab?.content !== null && activeTab?.content !== undefined && (
+              <button type="button" className="ide-action-btn" onClick={copyContent} title="Copy file contents">
+                {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? 'Copied' : 'Copy'}
+              </button>
+            )}
+            {activeTab && (
+              <a href={rawUrl} download={activeTab.name} className="ide-action-btn" title="Download file">
+                <Download size={14} /> Download
+              </a>
+            )}
+            <button
+              type="button"
+              className="ide-icon-btn"
+              onClick={() => setWordWrap(w => (w === 'off' ? 'on' : 'off'))}
+              title={`Word wrap: ${wordWrap}`}
+            >
+              <WrapText size={16} />
+            </button>
+            <button
+              type="button"
+              className="ide-icon-btn"
+              onClick={() => setTheme(t => (t === 'vs-dark' ? 'light' : 'vs-dark'))}
+              title={theme === 'vs-dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            >
+              {theme === 'vs-dark' ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+            <button type="button" className="ide-close-btn" onClick={onClose} aria-label="Close IDE">
+              <X size={16} /> Close IDE
+            </button>
+          </div>
+        </header>
+
+        <div className="ide-workspace">
+          {sidebarOpen && (
+            <aside className="ide-sidebar">
+              <div className="ide-sidebar-head">Explorer</div>
+              <div className="ide-sidebar-search">
+                <input
+                  type="search"
+                  placeholder="Filter files…"
+                  value={fileQuery}
+                  onChange={event => setFileQuery(event.target.value)}
+                  aria-label="Filter IDE files"
+                />
+              </div>
+              <div className="ide-sidebar-tree" role="tree" aria-label="IDE file explorer">
+                {filteredTree.length ? (
+                  <FileTreeRows
+                    nodes={filteredTree}
+                    depth={0}
+                    query={fileQuery.trim()}
+                    expandedPaths={expandedPaths}
+                    selectedPath={activePath}
+                    onToggle={toggleDirectory}
+                    onSelect={node => {
+                      if (node.type === 'file') openFile(node.path);
+                    }}
+                  />
+                ) : (
+                  <div className="ide-empty-tree">No files match this filter.</div>
+                )}
+              </div>
+            </aside>
+          )}
+
+          <main className="ide-editor-area">
+            <div className="ide-tabs" role="tablist">
+              {tabs.map(tab => {
+                const dirty =
+                  tab.content !== null &&
+                  tab.originalContent !== null &&
+                  tab.content !== tab.originalContent;
+                return (
+                  <div
+                    key={tab.path}
+                    role="tab"
+                    aria-selected={tab.path === activePath}
+                    className={`ide-tab ${tab.path === activePath ? 'active' : ''}`}
+                    onClick={() => setActivePath(tab.path)}
+                    title={tab.path}
+                  >
+                    <span className="ide-tab-name">{tab.name}</span>
+                    {dirty && <span className="ide-tab-dirty" title="Modified in browser" />}
+                    <button
+                      type="button"
+                      className="ide-tab-close"
+                      onClick={event => closeTab(tab.path, event)}
+                      aria-label={`Close ${tab.name}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="ide-editor-body">
+              {!activeTab ? (
+                <div className="ide-placeholder">
+                  <Code2 size={36} />
+                  <p>Select a file from the explorer to open it in the IDE.</p>
+                </div>
+              ) : activeTab.loading ? (
+                <div className="ide-placeholder"><p>Loading {activeTab.path}…</p></div>
+              ) : activeTab.error ? (
+                <div className="ide-placeholder"><p className="ide-error">{activeTab.error}</p></div>
+              ) : activePreviewKind === 'image' ? (
+                <div className="ide-media-preview">
+                  <img src={rawUrl} alt={activeTab.path} />
+                </div>
+              ) : activePreviewKind === 'pdf' ? (
+                <iframe className="ide-pdf-preview" src={rawUrl} title={activeTab.path} />
+              ) : activeTab.binary ? (
+                <div className="ide-placeholder">
+                  <p>Binary file ({activeTab.size.toLocaleString()} bytes) — text editing is unavailable.</p>
+                  <a href={rawUrl} download={activeTab.name} className="ide-action-btn">
+                    <Download size={14} /> Download file
+                  </a>
+                </div>
+              ) : (
+                <Editor
+                  height="100%"
+                  path={activeTab.path}
+                  language={activeLanguage}
+                  theme={theme}
+                  value={activeTab.content ?? ''}
+                  onChange={value => {
+                    setTabs(current =>
+                      current.map(tab =>
+                        tab.path === activeTab.path ? { ...tab, content: value ?? '' } : tab,
+                      ),
+                    );
+                  }}
+                  options={{
+                    minimap: { enabled: true },
+                    fontSize: 13,
+                    wordWrap,
+                    scrollBeyondLastLine: false,
+                    automaticLayout: true,
+                    tabSize: 2,
+                  }}
+                />
+              )}
+            </div>
+          </main>
+        </div>
+
+        <footer className="ide-statusbar">
+          <span>{activeTab ? activeTab.path : 'No file selected'}</span>
+          <div className="ide-statusbar-right">
+            {activeTab && <span>{activeTab.size.toLocaleString()} bytes</span>}
+            <span>{activeLanguage}</span>
+            <span>Snapshot {commitSha.slice(0, 8)} (local scratchpad)</span>
+          </div>
+        </footer>
+      </div>
+    </div>
+  );
+}

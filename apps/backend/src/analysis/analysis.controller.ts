@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Res, StreamableFile } from '@nestjs/common';
+import type { Response } from 'express';
 import { AnalysisService } from './analysis.service';
 
 @Controller()
@@ -8,7 +9,7 @@ export class AnalysisController {
   @Post('repositories/:id/analyze')
   startAnalysis(
     @Param('id') repositoryId: string,
-    @Body() body: { commitSha?: unknown } | null = {},
+    @Body() body: { commitSha?: unknown; llmConfigId?: unknown } | null = {},
   ) {
     return this.analysisService.startAnalysis(repositoryId, body);
   }
@@ -57,5 +58,17 @@ export class AnalysisController {
     @Query('path') filePath?: string,
   ) {
     return this.analysisService.getFileContent(analysisId, filePath);
+  }
+
+  @Get('analyses/:id/file/raw')
+  async getRawFile(
+    @Param('id') analysisId: string,
+    @Query('path') filePath: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const { stream, mimeType, fileName } = await this.analysisService.getRawFileStream(analysisId, filePath);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `inline; filename="${fileName.replace(/"/g, '')}"`);
+    return new StreamableFile(stream);
   }
 }

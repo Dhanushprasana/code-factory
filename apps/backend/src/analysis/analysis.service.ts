@@ -57,7 +57,7 @@ export class AnalysisService {
 
   async startAnalysis(
     repositoryId: string,
-    input: { commitSha?: unknown } | null = {},
+    input: { commitSha?: unknown; llmConfigId?: unknown } | null = {},
   ) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new BadRequestException('Analysis request body must be an object.');
@@ -102,10 +102,20 @@ export class AnalysisService {
         warnings: [],
       }),
     );
+    const requestedLlmConfigId = typeof input.llmConfigId === 'string' && input.llmConfigId.trim()
+      ? input.llmConfigId.trim()
+      : undefined;
+    if (input.llmConfigId !== undefined && input.llmConfigId !== null && typeof input.llmConfigId !== 'string') {
+      throw new BadRequestException('llmConfigId must be a string.');
+    }
+    if (requestedLlmConfigId && this.llmConfigs) {
+      await this.llmConfigs.resolveById(requestedLlmConfigId);
+    }
+
     try {
       await this.analysisQueue.add(
         'analyze',
-        { analysisId: analysis.id },
+        { analysisId: analysis.id, ...(requestedLlmConfigId ? { llmConfigId: requestedLlmConfigId } : {}) },
         { jobId: analysis.id, attempts: 1, removeOnComplete: 100, removeOnFail: 100 },
       );
     } catch (error) {
@@ -138,8 +148,16 @@ export class AnalysisService {
 
   async getAnalysis(analysisId: string) {
     const analysis = await this.findAnalysis(analysisId);
+    const repository = await this.repositories.findOneBy({ id: analysis.repositoryId });
     return {
       ...this.toAnalysisSummary(analysis),
+      repository: repository
+        ? {
+          fullName: repository.fullName,
+          cloneUrl: repository.cloneUrl,
+          provider: repository.provider,
+        }
+        : undefined,
       summary: analysis.summary,
       report: analysis.report,
       warnings: analysis.warnings,
@@ -165,7 +183,7 @@ export class AnalysisService {
     return { analysisId, graph: graph ?? { nodes: [], edges: [] } };
   }
 
-  async processAnalysis(analysisId: string): Promise<void> {
+  async processAnalysis(analysisId: string, llmConfigId?: string): Promise<void> {
     const analysis = await this.findAnalysis(analysisId);
     if (analysis.status === 'completed') {
       return;
@@ -240,7 +258,9 @@ export class AnalysisService {
             graph: result.report.graph as AnalyzedGraphInput | undefined,
           });
           if (this.llmConfigs) {
-            const selectedLlm = await this.llmConfigs.getSelectedResolved();
+            const selectedLlm = llmConfigId
+              ? await this.llmConfigs.resolveById(llmConfigId)
+              : await this.llmConfigs.getSelectedResolved();
             if (selectedLlm.provider === 'ollama' || Boolean(selectedLlm.apiKey)) {
               try {
                 await this.extractFeaturesWithLlm(analysis.id, {
@@ -650,7 +670,7 @@ export class AnalysisService {
     return analysis.contextMarkdown;
   }
 
-  async getFileContent(analysisId: string, filePath?: string) {
+  private async resolveSnapshotFile(analysisId: string, filePath?: string) {
     const normalizedInput = typeof filePath === 'string'
       ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
       : '';
@@ -688,6 +708,16 @@ export class AnalysisService {
       throw new BadRequestException('Selected path is not a file.');
     }
 
+    return {
+      targetPath,
+      relativePath: relative.replace(/\\/g, '/'),
+      stat,
+    };
+  }
+
+  async getFileContent(analysisId: string, filePath?: string) {
+    const { targetPath, relativePath, stat } = await this.resolveSnapshotFile(analysisId, filePath);
+
     const maxBytes = 512 * 1024;
     const bytesToRead = Math.min(stat.size, maxBytes);
     const buffer = Buffer.alloc(bytesToRead);
@@ -699,11 +729,33 @@ export class AnalysisService {
     }
     const binary = buffer.includes(0);
     return {
-      path: relative.replace(/\\/g, '/'),
+      path: relativePath,
       size: stat.size,
       truncated: stat.size > maxBytes,
       binary,
       content: binary ? null : buffer.toString('utf8'),
+    };
+  }
+
+  async getRawFileStream(analysisId: string, filePath?: string) {
+    const { targetPath } = await this.resolveSnapshotFile(analysisId, filePath);
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.bmp': 'image/bmp',
+      '.avif': 'image/avif',
+      '.pdf': 'application/pdf',
+    };
+    return {
+      stream: fs.createReadStream(targetPath),
+      mimeType: mimeMap[ext] ?? 'application/octet-stream',
+      fileName: path.basename(targetPath),
     };
   }
 

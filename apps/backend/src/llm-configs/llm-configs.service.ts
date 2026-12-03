@@ -82,7 +82,7 @@ export class LlmConfigsService {
     const shouldSelect = input.isSelected === true || existingCount === 0;
 
     if (shouldSelect) {
-      await this.configs.update({}, { isSelected: false });
+      await this.configs.update({ isSelected: true }, { isSelected: false });
     }
 
     const created = await this.configs.save(
@@ -120,7 +120,7 @@ export class LlmConfigsService {
       existing.apiKey = this.optionalString(input.apiKey, 2000);
     }
     if (input.isSelected === true && !existing.isSelected) {
-      await this.configs.update({}, { isSelected: false });
+      await this.configs.update({ isSelected: true }, { isSelected: false });
       existing.isSelected = true;
     }
 
@@ -133,7 +133,7 @@ export class LlmConfigsService {
     if (!target) {
       throw new NotFoundException('LLM configuration not found.');
     }
-    await this.configs.update({}, { isSelected: false });
+    await this.configs.update({ isSelected: true }, { isSelected: false });
     target.isSelected = true;
     await this.configs.save(target);
     return this.list();
