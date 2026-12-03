@@ -331,8 +331,7 @@ export class AnalysisService {
           { analysisId: analysis.id },
           { attempts: 1, removeOnComplete: 100, removeOnFail: 100 },
         );
-        analysis.contextStatus = 'running';
-        await this.analyses.save(analysis);
+        await this.analyses.update({ id: analysis.id }, { contextStatus: 'running' });
       } catch (queueErr) {
         this.logger.warn(`Could not auto-enqueue context generation: ${this.errorMessage(queueErr)}`);
       }
