@@ -12,6 +12,7 @@ logger = logging.getLogger("ai_service.reference_factory")
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.analyzers.frontend_analyzer import PLAYWRIGHT_CURSOR_HELPER_TS
 from app.context_engine import build_task_context
 from app.patch_engine import (
     FileModification,
@@ -172,6 +173,50 @@ def _validate_patch_paths(patch: str) -> None:
             status_code=502,
             detail="The AI provider returned placeholder patch content instead of an implementation.",
         )
+
+
+def _has_frontend_context(request: ReferenceGenerationRequest) -> bool:
+    for repo in request.repositories:
+        fe = repo.summary.get("frontend_analysis")
+        if isinstance(fe, dict) and fe.get("has_frontend"):
+            return True
+    fe_markers = ("frontend/", "client/", "web/", "ui/", ".tsx", ".jsx", ".vue", ".svelte")
+    for path in [*request.task.target_files, *request.task.affected_modules]:
+        lowered = path.lower()
+        if any(marker in lowered for marker in fe_markers):
+            return True
+    return False
+
+
+def _with_playwright_cursor_helper(tests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Bundle playwright-cursor.ts alongside generated Playwright .spec.ts/.spec.js tests."""
+    playwright_tests = [
+        item for item in tests
+        if isinstance(item.get("file_path"), str)
+        and re.search(r"\.spec\.(ts|js|tsx|jsx)$", item["file_path"])
+    ]
+    if not playwright_tests:
+        return tests
+
+    first_spec = PurePosixPath(playwright_tests[0]["file_path"])
+    helper_path = (
+        f"{first_spec.parent.as_posix()}/playwright-cursor.ts"
+        if first_spec.parent.as_posix() != "."
+        else "playwright-cursor.ts"
+    )
+    if any(item.get("file_path") == helper_path for item in tests):
+        return tests
+
+    return [
+        *tests,
+        {
+            "repository_id": playwright_tests[0]["repository_id"],
+            "file_path": helper_path,
+            "test_type": "feature",
+            "purpose": "Playwright moving cursor overlay helper for visual FE E2E tests.",
+            "content": PLAYWRIGHT_CURSOR_HELPER_TS,
+        },
+    ]
 
 
 def _patch_repair_sources(request: ReferenceGenerationRequest) -> list[dict[str, str]]:
@@ -840,6 +885,17 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         if repo.context_markdown
     ]
 
+    frontend_prompt = (
+        "FRONTEND / PLAYWRIGHT REQUIREMENT: A frontend codebase is present in this repository. "
+        "For frontend behavior and UI flows, generate Playwright E2E test files (`*.spec.ts`, e.g. `e2e/<feature>.spec.ts`) "
+        "using `@playwright/test` (`import { test, expect } from '@playwright/test';`) configured for headless Chromium. "
+        "Import and use the moving cursor helper (`import { attachMovingCursor, moveCursorAndClick } from './playwright-cursor';`) "
+        "by calling `await attachMovingCursor(page);` in `beforeEach` and `await moveCursorAndClick(page, locator, 'label')` for clicks "
+        "so the moving cursor overlay is visible during headless Chromium runs. "
+        if _has_frontend_context(request)
+        else ""
+    )
+
     prompt = (
         common_prompt
         + "Return only a JSON object with `implementation_plan`, `modifications`, and `tests`. "
@@ -857,6 +913,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         + "Include public feature, regression, or acceptance test files as text, but do not include hidden tests. "
         + "Every entry in `tests` MUST use a NEW test file path that does not already exist in the repository; "
         + "if you need to modify an existing test file, do so in `modifications` and place a new test file in `tests`. "
+        + frontend_prompt
         + task_prompt
         + f"Target source files (complete exact contents): {json.dumps(loaded_sources, ensure_ascii=False)}. "
         + (f"Excluded oversized files (do not patch blindly): {json.dumps(excluded_sources, ensure_ascii=False)}. " if excluded_sources else "")
@@ -996,7 +1053,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
             "target_files": valid_target_files,
             "implementation_plan": [item.model_dump() for item in output.implementation_plan],
             "modifications": [item.model_dump() for item in current_modifications],
-            "tests": [item.model_dump() for item in output.tests],
+            "tests": _with_playwright_cursor_helper([item.model_dump() for item in output.tests]),
             "context_manifest": manifest,
             "error_message": first_err,
             "validation": {
@@ -1026,7 +1083,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         "file_changes": validation_result["file_changes"],
         "patches": validation_result["patches"],
         "solve_script": solve_script,
-        "tests": [item.model_dump() for item in output.tests],
+        "tests": _with_playwright_cursor_helper([item.model_dump() for item in output.tests]),
         "context_manifest": manifest,
         "validation": {
             "patch_validation": "passed",

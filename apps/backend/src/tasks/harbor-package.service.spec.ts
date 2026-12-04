@@ -160,4 +160,72 @@ describe('HarborPackageService', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('installs Playwright Chromium in Dockerfile and runs playwright test in test.sh for .spec.ts tests', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'harbor-pkg-pw-'));
+    const repoDir = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'package.json'),
+      JSON.stringify({ name: 'demo-fe', dependencies: { react: '^19.0.0' } }),
+    );
+
+    const task: Record<string, any> = {
+      id: 'task-pw',
+      currentVersion: 1,
+      title: 'Add FE smoke test',
+      description: 'Verify FE button interaction.',
+      category: 'ui_enhancement',
+      difficulty: 'easy',
+      status: 'draft',
+      requirements: ['Render button'],
+      acceptanceCriteria: ['Button click updates status'],
+      constraints: [],
+      baselineManifest: [{ repositoryId: 'repo-1', snapshotId: 'snap-1', commitSha: 'abc123' }],
+      updatedAt: new Date(),
+    };
+
+    const reference: Record<string, any> = {
+      id: 'ref-pw',
+      taskId: 'task-pw',
+      version: 1,
+      status: 'approved',
+      solveScript: '#!/usr/bin/env bash\nset -euo pipefail\n',
+      patches: [{ repository_id: 'repo-1', patch_diff: '' }],
+      tests: [{
+        repository_id: 'repo-1',
+        file_path: 'e2e/smoke.spec.ts',
+        content: 'import { test, expect } from "@playwright/test";\ntest("ok", async () => { expect(1).toBe(1); });\n',
+      }],
+      validation: {
+        workspace: {
+          repositories: [{ test_commands: [] }],
+        },
+      },
+    };
+
+    const service = new HarborPackageService(
+      { findOneBy: jest.fn().mockResolvedValue(task), find: jest.fn().mockResolvedValue([task]), save: jest.fn(async (v) => v) } as any,
+      { findOne: jest.fn().mockResolvedValue(reference), findOneBy: jest.fn().mockResolvedValue(reference) } as any,
+      {
+        createQueryBuilder: jest.fn(() => ({
+          addSelect: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          getOne: jest.fn().mockResolvedValue({ checkoutPath: repoDir }),
+        })),
+      } as any,
+    );
+    (service as any).storagePath = tmpRoot;
+
+    try {
+      const details = await service.finalizeTask('task-pw');
+      const dockerfile = details.files.find((f) => f.path === 'environment/Dockerfile')?.content ?? '';
+      expect(dockerfile).toContain('npx --yes playwright install --with-deps chromium');
+
+      const testSh = details.files.find((f) => f.path === 'tests/test.sh')?.content ?? '';
+      expect(testSh).toContain('npx --yes playwright test --reporter=list');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

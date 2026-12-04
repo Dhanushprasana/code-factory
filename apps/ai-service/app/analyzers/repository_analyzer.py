@@ -12,6 +12,10 @@ from typing import Any
 from tree_sitter_language_pack import get_parser
 
 
+from app.analyzers.frontend_analyzer import (
+    analyze_frontend_with_playwright_sync,
+    detect_frontend_targets,
+)
 from app.embeddings import embed_texts_sync
 
 ANALYZER_VERSION = "0.2.0"
@@ -1551,6 +1555,12 @@ def analyze_repository(
     if test_files and not test_commands:
         warnings.append("Test files were found, but no configured test command was detected.")
 
+    frontend_targets = detect_frontend_targets(root, files)
+    frontend_analysis = analyze_frontend_with_playwright_sync(root, frontend_targets)
+    for fe_warning in frontend_analysis.get("warnings", []):
+        if fe_warning not in warnings:
+            warnings.append(fe_warning)
+
     report = {
         "repository": {
             "repository_id": repository_id,
@@ -1595,6 +1605,7 @@ def analyze_repository(
         "existing_features": existing_features,
         "niche_details": niche_details,
         "scope_breakdown": scope_breakdown,
+        "frontend_analysis": frontend_analysis,
         "warnings": warnings,
     }
     summary = {
@@ -1624,6 +1635,7 @@ def analyze_repository(
         "file_count": len(files),
         "analyzed_source_file_count": analyzed_source_files,
         "imported_modules": sorted(imported_modules)[:500],
+        "frontend_analysis": frontend_analysis,
     }
     chunks = _build_code_chunks(
         root=root,

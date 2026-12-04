@@ -40,6 +40,7 @@ COPY apps/validation-runner/requirements.txt /tmp/runner-requirements.txt
 RUN corepack enable \
     && corepack prepare pnpm@9.15.0 --activate \
     && corepack prepare yarn@1.22.22 --activate \
+    && npx --yes playwright install --with-deps chromium || true \
     && chown -R node:node /home/node \
     && python3 -m venv /opt/runner-venv --system-site-packages \
     && /opt/runner-venv/bin/pip install --no-cache-dir -r /tmp/runner-requirements.txt

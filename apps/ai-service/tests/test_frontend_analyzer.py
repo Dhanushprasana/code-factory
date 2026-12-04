@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from app.analyzers.frontend_analyzer import (
+    MOVING_CURSOR_INIT_SCRIPT,
+    PLAYWRIGHT_CURSOR_HELPER_TS,
+    analyze_frontend_with_playwright_sync,
+    detect_frontend_targets,
+)
+from app.analyzers.repository_analyzer import analyze_repository
+from app.reference_factory import _with_playwright_cursor_helper
+
+
+def _create_sample_fe_repo(tmp_path: Path) -> Path:
+    fe_dir = tmp_path / "frontend"
+    (fe_dir / "src").mkdir(parents=True)
+    (fe_dir / "dist").mkdir(parents=True)
+    (fe_dir / "package.json").write_text(
+        json.dumps({
+            "name": "sample-fe",
+            "scripts": {"dev": "vite", "build": "vite build"},
+            "dependencies": {"react": "^19.0.0", "react-dom": "^19.0.0"},
+            "devDependencies": {"vite": "^6.0.0"},
+        }),
+        encoding="utf-8",
+    )
+    (fe_dir / "src" / "App.tsx").write_text(
+        'export function App() { return <Route path="/dashboard" />; }\n',
+        encoding="utf-8",
+    )
+    (fe_dir / "dist" / "index.html").write_text(
+        "<!doctype html><html><body><main><h1>Dashboard</h1>"
+        "<button id='run-btn'>Run</button></main></body></html>",
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def test_detect_frontend_targets_finds_fe_folder_and_routes(tmp_path: Path) -> None:
+    repo_root = _create_sample_fe_repo(tmp_path)
+    targets = detect_frontend_targets(repo_root)
+
+    assert len(targets) == 1
+    target = targets[0]
+    assert target["relative_path"] == "frontend"
+    assert "React" in target["frameworks"]
+    assert "Vite" in target["frameworks"]
+    assert target["dev_command"] == "npm run dev"
+    assert target["static_entry_dir"] == "frontend/dist"
+    assert "/dashboard" in target["routes"]
+
+
+def test_analyze_frontend_with_playwright_records_cursor_trace(tmp_path: Path, monkeypatch) -> None:
+    repo_root = _create_sample_fe_repo(tmp_path)
+    targets = detect_frontend_targets(repo_root)
+
+    init_scripts: list[str] = []
+    mouse_moves: list[tuple[float, float]] = []
+    eval_calls: list[tuple[str, object]] = []
+
+    class FakeMouse:
+        def move(self, x: float, y: float, steps: int = 1) -> None:
+            mouse_moves.append((x, y))
+
+    class FakePage:
+        mouse = FakeMouse()
+
+        def add_init_script(self, script: str) -> None:
+            init_scripts.append(script)
+
+        def on(self, event: str, handler) -> None:
+            return None
+
+        def goto(self, url: str, wait_until: str = "load", timeout: int = 10000) -> None:
+            assert url.startswith("http://127.0.0.1:")
+
+        def title(self) -> str:
+            return "Sample FE"
+
+        def evaluate(self, script: str, arg=None):
+            eval_calls.append((script, arg))
+            if "document.querySelectorAll('header" in script:
+                return ["main:Dashboard", "h1:Dashboard"]
+            if "getBoundingClientRect" in script:
+                return [{
+                    "tag": "button",
+                    "role": "button",
+                    "text": "Run",
+                    "aria_label": "",
+                    "selector": "#run-btn",
+                    "x": 120,
+                    "y": 64,
+                    "visible": True,
+                }]
+            return None
+
+    class FakeContext:
+        def new_page(self) -> FakePage:
+            return FakePage()
+
+        def close(self) -> None:
+            return None
+
+    class FakeBrowser:
+        def new_context(self, **kwargs) -> FakeContext:
+            return FakeContext()
+
+        def close(self) -> None:
+            return None
+
+    class FakeChromium:
+        def launch(self, headless: bool = True, args=None) -> FakeBrowser:
+            assert headless is True
+            return FakeBrowser()
+
+    class FakePlaywrightCM:
+        def __enter__(self):
+            return SimpleNamespace(chromium=FakeChromium())
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    fake_sync_api = SimpleNamespace(sync_playwright=lambda: FakePlaywrightCM())
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    result = analyze_frontend_with_playwright_sync(repo_root, targets)
+
+    assert result["has_frontend"] is True
+    assert result["runtime_status"] == "completed"
+    assert result["cursor_enabled"] is True
+    assert result["page_title"] == "Sample FE"
+    assert MOVING_CURSOR_INIT_SCRIPT in init_scripts
+    assert mouse_moves == [(120, 64)]
+    assert result["cursor_trace"] == [{
+        "action": "move",
+        "selector": "#run-btn",
+        "x": 120,
+        "y": 64,
+        "label": "Run",
+    }]
+    assert any("interactions.spec.ts" in s["test_file_suggestion"] for s in result["recommended_playwright_scenarios"])
+
+
+def test_analyze_repository_surfaces_frontend_analysis(tmp_path: Path) -> None:
+    repo_root = _create_sample_fe_repo(tmp_path)
+    result = analyze_repository(
+        repository_path=str(repo_root),
+        repository_id="repo-fe",
+        snapshot_id="snap-fe",
+        commit_sha="deadbeef",
+        ecosystem="node",
+    )
+
+    fe_summary = result["summary"]["frontend_analysis"]
+    fe_report = result["report"]["frontend_analysis"]
+    assert fe_summary["has_frontend"] is True
+    assert fe_summary["cursor_enabled"] is True
+    assert fe_report["targets"][0]["relative_path"] == "frontend"
+    assert len(fe_report["recommended_playwright_scenarios"]) >= 1
+
+
+def test_with_playwright_cursor_helper_bundles_helper_for_spec_tests() -> None:
+    tests = [{
+        "repository_id": "repo-1",
+        "file_path": "frontend/e2e/dashboard.spec.ts",
+        "test_type": "feature",
+        "purpose": "Verify dashboard rendering",
+        "content": "import { test, expect } from '@playwright/test';\n",
+    }]
+    bundled = _with_playwright_cursor_helper(tests)
+    paths = [item["file_path"] for item in bundled]
+    assert "frontend/e2e/dashboard.spec.ts" in paths
+    assert "frontend/e2e/playwright-cursor.ts" in paths
+    helper = next(item for item in bundled if item["file_path"] == "frontend/e2e/playwright-cursor.ts")
+    assert helper["content"] == PLAYWRIGHT_CURSOR_HELPER_TS

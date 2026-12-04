@@ -144,9 +144,12 @@ export class HarborPackageService {
         });
       }
 
+      const hasPlaywrightTests = (reference.tests ?? []).some(
+        (test) => typeof test.file_path === 'string' && /\.spec\.(ts|js|tsx|jsx)$/i.test(test.file_path),
+      );
       const instructionMd = this.renderInstructionMarkdown(task);
       const taskToml = this.renderTaskToml(task, reference);
-      const dockerfile = this.renderDockerfile(repoCheckoutPath);
+      const dockerfile = this.renderDockerfile(repoCheckoutPath, hasPlaywrightTests);
       const solveSh = (reference.solveScript || this.fallbackSolveScript(reference)).replace(/\r\n/g, '\n');
 
       const workspaceRepos = (
@@ -333,7 +336,7 @@ export class HarborPackageService {
     ].join('\n');
   }
 
-  private renderDockerfile(repoPath: string | null): string {
+  private renderDockerfile(repoPath: string | null, hasPlaywrightTests = false): string {
     const pkgJsonPath = repoPath ? path.join(repoPath, 'package.json') : null;
     const hasPkgJson = pkgJsonPath ? fs.existsSync(pkgJsonPath) : false;
     const hasYarn = repoPath ? fs.existsSync(path.join(repoPath, 'yarn.lock')) : false;
@@ -402,6 +405,7 @@ export class HarborPackageService {
         'WORKDIR /workspace',
         'COPY repo/ /workspace/',
         `RUN ${installCmd}`,
+        ...(hasPlaywrightTests ? ['RUN npx --yes playwright install --with-deps chromium'] : []),
         'RUN git init -q && git config user.email "harbor@local" && git config user.name "Harbor" && git add -A && git commit -q -m "baseline"',
         '',
       ].join('\n');
@@ -479,6 +483,9 @@ export class HarborPackageService {
     if (/\bpytest\b/.test(trimmed) && !/\s(-v|--verbose)\b/.test(trimmed)) {
       return `${trimmed} -v`;
     }
+    if (/\bplaywright\s+test\b/.test(trimmed) && !trimmed.includes('--reporter')) {
+      return `${trimmed} --reporter=list`;
+    }
     return trimmed;
   }
 
@@ -496,7 +503,12 @@ export class HarborPackageService {
     if (extraTestFiles.length > 0) {
       lines.push('if [ -d /tests/files ]; then cp -r /tests/files/. /workspace/; fi');
     }
-    const commands = (testCommands.length ? testCommands : ['echo "No test command configured"'])
+    const hasPlaywrightExtraFiles = extraTestFiles.some((f) => /\.spec\.(ts|js|tsx|jsx)$/i.test(f));
+    const baseCommands = testCommands.length ? [...testCommands] : [];
+    if (hasPlaywrightExtraFiles && !baseCommands.some((cmd) => /\bplaywright\b/.test(cmd))) {
+      baseCommands.push('npx --yes playwright test --reporter=list');
+    }
+    const commands = (baseCommands.length ? baseCommands : ['echo "No test command configured"'])
       .map((cmd) => this.toVerboseTestCommand(cmd));
     lines.push('set +e');
     lines.push('STATUS=0');

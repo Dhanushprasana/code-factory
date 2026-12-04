@@ -848,7 +848,9 @@ def _build_task_suggestion_prompt(
         "EXACTLY from supplied `chunks`.\n"
         "9. `affected_modules` must use only the supplied module names/paths.\n"
         "10. Include at least two concrete requirements and at least one measurable acceptance criterion. "
-        "Keep test scenarios concise.\n\n"
+        "Keep test scenarios concise.\n"
+        "11. When `frontend_analysis.has_frontend` is true in the repository summary, include Playwright headless Chromium "
+        "E2E test scenarios in `test_scenarios` covering the detected FE routes, interactive elements, and UI states.\n\n"
         "Return ONLY a JSON object with a 'tasks' array matching this shape:\n"
         '{"tasks": [{"title": "...", "description": "...", "category": "...", "difficulty": "...", '
         '"problem_statement": "...", "existing_behavior": "...", "proposed_behavior": "...", '
