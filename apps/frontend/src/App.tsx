@@ -2191,12 +2191,11 @@ function LlmConfigModal({
               />
             </label>
           )}
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <label className="modal-checkbox">
             <input
               type="checkbox"
               checked={isSelected}
               onChange={e => setIsSelected(e.target.checked)}
-              style={{ width: 'auto' }}
             />
             <span>Set as active default LLM in Settings</span>
           </label>
