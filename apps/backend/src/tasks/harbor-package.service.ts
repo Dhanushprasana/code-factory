@@ -146,7 +146,7 @@ export class HarborPackageService {
       }
 
       const hasPlaywrightTests = (reference.tests ?? []).some(
-        (test) => typeof test.file_path === 'string' && /\.spec\.(ts|js|tsx|jsx)$/i.test(test.file_path),
+        (test) => typeof test.file_path === 'string' && this.isPlaywrightTestFile(test.file_path, test.content),
       );
       const instructionMd = this.renderInstructionMarkdown(task);
       const taskToml = this.renderTaskToml(task, reference);
@@ -162,6 +162,7 @@ export class HarborPackageService {
       const detectedTestCommands = workspaceRepos.flatMap((repo) => repo.test_commands ?? []);
 
       const writtenTestFiles: string[] = [];
+      const playwrightExtraFiles: string[] = [];
       const patchText = (reference.patches ?? []).map((p) => p.patch_diff).join('\n');
       for (const test of reference.tests ?? []) {
         const filePath = typeof test.file_path === 'string' ? test.file_path : '';
@@ -176,9 +177,17 @@ export class HarborPackageService {
         await fs.promises.mkdir(path.dirname(dest), { recursive: true });
         await fs.promises.writeFile(dest, content.replace(/\r\n/g, '\n'), 'utf8');
         writtenTestFiles.push(filePath);
+        if (this.isPlaywrightTestFile(filePath, content)) {
+          playwrightExtraFiles.push(filePath);
+        }
       }
 
-      const testSh = this.renderTestScript(detectedTestCommands, writtenTestFiles, detectedBuildCommands);
+      const testSh = this.renderTestScript(
+        detectedTestCommands,
+        writtenTestFiles,
+        detectedBuildCommands,
+        playwrightExtraFiles,
+      );
 
       await Promise.all([
         fs.promises.writeFile(path.join(stagingDir, 'instruction.md'), instructionMd, 'utf8'),
@@ -533,8 +542,16 @@ export class HarborPackageService {
     if (hasPkgJson && pkgJsonPath) {
       let declaredManager = '';
       let nubVersion = '0.8.3';
+      let hasPlaywrightPackage = false;
       try {
-        const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { packageManager?: unknown };
+        const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+          packageManager?: unknown;
+          dependencies?: Record<string, unknown>;
+          devDependencies?: Record<string, unknown>;
+        };
+        hasPlaywrightPackage = Boolean(
+          pkgJson.dependencies?.['@playwright/test'] || pkgJson.devDependencies?.['@playwright/test'],
+        );
         if (typeof pkgJson.packageManager === 'string') {
           const [name, rawVersion] = pkgJson.packageManager.split('@');
           declaredManager = name.trim();
@@ -584,7 +601,13 @@ export class HarborPackageService {
         'WORKDIR /workspace',
         'COPY repo/ /workspace/',
         `RUN ${installCmd}`,
-        ...(hasPlaywrightTests ? ['RUN npx --yes playwright install --with-deps chromium'] : []),
+        ...(hasPlaywrightTests
+          ? [
+              hasPlaywrightPackage
+                ? 'RUN npx --yes playwright install --with-deps chromium'
+                : 'RUN npm install --no-save @playwright/test && npx --yes playwright install --with-deps chromium',
+            ]
+          : []),
         'RUN git init -q && git config user.email "harbor@local" && git config user.name "Harbor" && git add -A && git commit -q -m "baseline"',
         '',
       ].join('\n');
@@ -668,10 +691,21 @@ export class HarborPackageService {
     return trimmed;
   }
 
+  private isPlaywrightTestFile(filePath: string, content?: unknown): boolean {
+    if (!/\.(spec|test)\.(ts|js|tsx|jsx|mts|mjs|cts|cjs)$/i.test(filePath)) {
+      return false;
+    }
+    if (typeof content === 'string' && content.trim().length > 0) {
+      return /['"]@playwright\/test['"]|['"]playwright['"]|\.\/playwright-cursor\b/.test(content);
+    }
+    return /(^|\/)(e2e|playwright)\//i.test(filePath);
+  }
+
   private renderTestScript(
     testCommands: string[],
     extraTestFiles: string[],
     buildCommands: string[] = [],
+    playwrightExtraFiles: string[] = [],
   ): string {
     const lines = [
       '#!/usr/bin/env bash',
@@ -682,7 +716,7 @@ export class HarborPackageService {
     if (extraTestFiles.length > 0) {
       lines.push('if [ -d /tests/files ]; then cp -r /tests/files/. /workspace/; fi');
     }
-    const hasPlaywrightExtraFiles = extraTestFiles.some((f) => /\.spec\.(ts|js|tsx|jsx)$/i.test(f));
+    const hasPlaywrightExtraFiles = playwrightExtraFiles.length > 0;
     const baseCommands = testCommands.length ? [...testCommands] : [];
     if (hasPlaywrightExtraFiles && !baseCommands.some((cmd) => /\bplaywright\b/.test(cmd))) {
       baseCommands.push('npx --yes playwright test --reporter=list');

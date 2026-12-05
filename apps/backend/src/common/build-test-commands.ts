@@ -174,6 +174,33 @@ export function suggestBuildAndTestCommands(repositoryPath: string): DetectedBui
             : packageManager === 'pnpm'
               ? ['pnpm', '--dir', prefix || '.', 'exec', 'vitest', 'run']
               : ['yarn', '--cwd', prefix || '.', 'vitest', 'run']);
+      } else if (dependencies['@playwright/test']
+        || ['playwright.config.ts', 'playwright.config.js', 'playwright.config.mjs', 'playwright.config.cjs']
+          .some((configFile) => fs.existsSync(path.join(packageDirectory, configFile)))) {
+        const hasE2eScript = typeof scripts['test:e2e'] === 'string';
+        if (hasE2eScript) {
+          tests.push(packageManager === 'nub'
+            ? 'nub run test:e2e'
+            : `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run test:e2e`);
+          testArgs.push(packageManager === 'nub'
+            ? ['nub', 'run', 'test:e2e']
+            : packageManager === 'npm'
+              ? ['npm', ...prefixArgs, 'run', 'test:e2e']
+              : [packageManager, ...(packageManager === 'pnpm'
+                ? ['--dir', prefix || '.', 'run', 'test:e2e']
+                : ['--cwd', prefix || '.', 'run', 'test:e2e'])]);
+        } else {
+          tests.push(packageManager === 'nub'
+            ? 'nub exec --node playwright test'
+            : `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec playwright${packageManager === 'npm' ? ' --' : ''} test`);
+          testArgs.push(packageManager === 'nub'
+            ? ['nub', 'exec', '--node', 'playwright', 'test']
+            : packageManager === 'npm'
+              ? ['npm', ...prefixArgs, 'exec', 'playwright', '--', 'test']
+              : packageManager === 'pnpm'
+                ? ['pnpm', '--dir', prefix || '.', 'exec', 'playwright', 'test']
+                : ['yarn', '--cwd', prefix || '.', 'playwright', 'test']);
+        }
       }
       continue;
     }

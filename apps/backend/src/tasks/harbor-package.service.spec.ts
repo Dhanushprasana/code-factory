@@ -253,10 +253,79 @@ describe('HarborPackageService', () => {
     try {
       const details = await service.finalizeTask('task-pw');
       const dockerfile = details.files.find((f) => f.path === 'environment/Dockerfile')?.content ?? '';
-      expect(dockerfile).toContain('npx --yes playwright install --with-deps chromium');
+      expect(dockerfile).toContain('npm install --no-save @playwright/test && npx --yes playwright install --with-deps chromium');
 
       const testSh = details.files.find((f) => f.path === 'tests/test.sh')?.content ?? '';
       expect(testSh).toContain('npx --yes playwright test --reporter=list');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not treat Jest/Vitest .spec.ts files as Playwright tests', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'harbor-pkg-jest-'));
+    const repoDir = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'package.json'),
+      JSON.stringify({ name: 'demo-be', scripts: { test: 'jest' }, devDependencies: { jest: '^29.0.0' } }),
+    );
+
+    const task: Record<string, any> = {
+      id: 'task-jest',
+      currentVersion: 1,
+      title: 'Add BE unit test',
+      description: 'Verify service logic.',
+      category: 'bug_fix',
+      difficulty: 'easy',
+      status: 'draft',
+      requirements: ['Handle request'],
+      acceptanceCriteria: ['Unit test passes'],
+      constraints: [],
+      baselineManifest: [{ repositoryId: 'repo-1', snapshotId: 'snap-1', commitSha: 'abc123' }],
+      updatedAt: new Date(),
+    };
+
+    const reference: Record<string, any> = {
+      id: 'ref-jest',
+      taskId: 'task-jest',
+      version: 1,
+      status: 'approved',
+      solveScript: '#!/usr/bin/env bash\nset -euo pipefail\n',
+      patches: [{ repository_id: 'repo-1', patch_diff: '' }],
+      tests: [{
+        repository_id: 'repo-1',
+        file_path: 'src/tasks/tasks.service.spec.ts',
+        content: 'import { Test } from "@nestjs/testing";\ndescribe("TasksService", () => { it("works", () => {}); });\n',
+      }],
+      validation: {
+        workspace: {
+          repositories: [{ test_commands: ['npm test'] }],
+        },
+      },
+    };
+
+    const service = new HarborPackageService(
+      { findOneBy: jest.fn().mockResolvedValue(task), find: jest.fn().mockResolvedValue([task]), save: jest.fn(async (v) => v) } as any,
+      { findOne: jest.fn().mockResolvedValue(reference), findOneBy: jest.fn().mockResolvedValue(reference) } as any,
+      {
+        createQueryBuilder: jest.fn(() => ({
+          addSelect: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          getOne: jest.fn().mockResolvedValue({ checkoutPath: repoDir }),
+        })),
+      } as any,
+    );
+    (service as any).storagePath = tmpRoot;
+
+    try {
+      const details = await service.finalizeTask('task-jest');
+      const dockerfile = details.files.find((f) => f.path === 'environment/Dockerfile')?.content ?? '';
+      expect(dockerfile).not.toContain('playwright install');
+
+      const testSh = details.files.find((f) => f.path === 'tests/test.sh')?.content ?? '';
+      expect(testSh).not.toContain('playwright test');
+      expect(testSh).toContain('npm test');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -185,28 +185,50 @@ export async function attachMovingCursor(page: Page): Promise<void> {
       let cursor = document.getElementById('forgebench-ai-cursor');
       if (cursor) return cursor;
       const style = document.createElement('style');
+      style.id = 'forgebench-ai-cursor-style';
       style.textContent = `
         #forgebench-ai-cursor {
           position: fixed; top: 0; left: 0; z-index: 2147483647;
           pointer-events: none;
           transform: translate3d(-100px, -100px, 0);
           transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+          will-change: transform;
         }
         #forgebench-ai-cursor-badge {
           margin-left: 14px; margin-top: -4px; padding: 2px 7px;
           border-radius: 9999px; background: rgba(15, 23, 42, 0.9);
           color: #f8fafc; font: 600 10px/1.3 sans-serif;
+          white-space: nowrap;
           border: 1px solid rgba(56, 189, 248, 0.45);
+        }
+        #forgebench-ai-cursor-ripple {
+          position: fixed; top: 0; left: 0;
+          width: 22px; height: 22px; margin-left: -11px; margin-top: -11px;
+          border-radius: 9999px; border: 2px solid #38bdf8;
+          background: rgba(56, 189, 248, 0.18);
+          pointer-events: none; z-index: 2147483646;
+          opacity: 0; transform: scale(0.3);
+        }
+        #forgebench-ai-cursor-ripple.active {
+          animation: forgebench-cursor-ripple 420ms ease-out forwards;
+        }
+        @keyframes forgebench-cursor-ripple {
+          0% { opacity: 0.95; transform: scale(0.35); }
+          100% { opacity: 0; transform: scale(1.75); }
         }
       `;
       document.head?.appendChild(style);
       cursor = document.createElement('div');
       cursor.id = 'forgebench-ai-cursor';
       cursor.innerHTML =
-        '<svg width="20" height="20" viewBox="0 0 24 24" fill="none">' +
+        '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
         '<path d="M4 3L19.5 11.5L12.2 13.6L9.5 20.5L4 3Z" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8" stroke-linejoin="round"/>' +
         '</svg><div id="forgebench-ai-cursor-badge">Playwright</div>';
       document.body.appendChild(cursor);
+
+      const ripple = document.createElement('div');
+      ripple.id = 'forgebench-ai-cursor-ripple';
+      document.body.appendChild(ripple);
       return cursor;
     };
 
@@ -218,8 +240,21 @@ export async function attachMovingCursor(page: Page): Promise<void> {
       if (badge && label) badge.textContent = label.slice(0, 28);
     };
 
-    (window as any).__forgebenchCursor = { moveTo };
+    const clickAt = (x: number, y: number, label?: string) => {
+      moveTo(x, y, label || 'Click');
+      const ripple = document.getElementById('forgebench-ai-cursor-ripple');
+      if (ripple) {
+        ripple.style.left = `${Math.round(x)}px`;
+        ripple.style.top = `${Math.round(y)}px`;
+        ripple.classList.remove('active');
+        void ripple.offsetWidth;
+        ripple.classList.add('active');
+      }
+    };
+
+    (window as any).__forgebenchCursor = { moveTo, clickAt };
     document.addEventListener('mousemove', (e) => moveTo(e.clientX, e.clientY), { passive: true });
+    document.addEventListener('mousedown', (e) => clickAt(e.clientX, e.clientY, 'Click'), { passive: true });
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', ensure, { once: true });
     } else {
@@ -228,24 +263,56 @@ export async function attachMovingCursor(page: Page): Promise<void> {
   });
 }
 
-export async function moveCursorAndClick(page: Page, locator: Locator, label?: string): Promise<void> {
+async function positionCursorOnLocator(
+  page: Page,
+  locator: Locator,
+  label: string,
+  triggerClickRipple: boolean,
+): Promise<void> {
+  await locator.scrollIntoViewIfNeeded();
   const box = await locator.boundingBox();
-  if (box) {
-    const x = box.x + box.width / 2;
-    const y = box.y + box.height / 2;
-    await page.mouse.move(x, y, { steps: 10 });
-    await page.evaluate(
-      ([cx, cy, text]) => (window as any).__forgebenchCursor?.moveTo(cx, cy, text),
-      [x, y, label ?? 'Click'] as const,
-    );
-  }
+  if (!box) return;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y, { steps: 10 });
+  await page.evaluate(
+    ([cx, cy, text, ripple]) => {
+      const api = (window as any).__forgebenchCursor;
+      if (!api) return;
+      if (ripple && typeof api.clickAt === 'function') {
+        api.clickAt(cx, cy, text);
+      } else if (typeof api.moveTo === 'function') {
+        api.moveTo(cx, cy, text);
+      }
+    },
+    [x, y, label, triggerClickRipple] as const,
+  );
+}
+
+export async function moveCursor(page: Page, locator: Locator, label?: string): Promise<void> {
+  await positionCursorOnLocator(page, locator, label ?? 'Inspect', false);
+}
+
+export async function moveCursorAndClick(page: Page, locator: Locator, label?: string): Promise<void> {
+  await positionCursorOnLocator(page, locator, label ?? 'Click', true);
   await locator.click();
+}
+
+export async function moveCursorAndFill(
+  page: Page,
+  locator: Locator,
+  value: string,
+  label?: string,
+): Promise<void> {
+  await positionCursorOnLocator(page, locator, label ?? `Fill: ${value}`, true);
+  await locator.fill(value);
 }
 """
 
 
 LIVE_FE_ANALYSIS_STATE: dict[str, dict[str, Any]] = {}
 MAX_LIVE_FE_STATES = 20
+MAX_REPLAY_FRAMES = 200
 
 
 def get_live_fe_analysis_state(operation_id: str) -> dict[str, Any] | None:
@@ -269,8 +336,22 @@ def _update_live_state(operation_id: str | None, **fields: Any) -> None:
         "cursor_trace": [],
         "crawled_pages": [],
         "generated_test_preview": "",
+        "frames": [],
     })
     entry.update(fields)
+    screenshot_b64 = fields.get("screenshot_b64")
+    if isinstance(screenshot_b64, str) and screenshot_b64:
+        frames = entry.setdefault("frames", [])
+        if len(frames) < MAX_REPLAY_FRAMES:
+            trace = fields.get("cursor_trace")
+            step_index = len(trace) - 1 if isinstance(trace, list) and trace else -1
+            frames.append({
+                "index": len(frames),
+                "page_path": fields.get("current_path") or entry.get("current_path") or "/",
+                "screenshot_b64": screenshot_b64,
+                "cursor": fields.get("cursor"),
+                "step_index": step_index,
+            })
 
 
 def build_live_playwright_preview(
@@ -280,7 +361,9 @@ def build_live_playwright_preview(
 ) -> str:
     lines = [
         "import { expect, test } from '@playwright/test';",
-        "import { attachMovingCursor, moveCursorAndClick } from './playwright-cursor';",
+        "import { attachMovingCursor, moveCursor, moveCursorAndClick, moveCursorAndFill } from './playwright-cursor';",
+        "",
+        "const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:4173';",
         "",
         f"test.describe('{fe_name} FE E2E', () => {{",
         "  test.beforeEach(async ({ page }) => {",
@@ -291,18 +374,42 @@ def build_live_playwright_preview(
     pages_to_render = crawled_pages or [{"path": "/", "title": fe_name}]
     for pg in pages_to_render:
         path = pg.get("path") or "/"
-        steps = [s for s in cursor_trace if s.get("page_path", "/") == path]
+        modal_path = f"{path.rstrip('/')}/modal" if path != "/" else "/modal"
+        steps = [s for s in cursor_trace if s.get("page_path", "/") in {path, modal_path}]
         lines.append(f"  test('crawls and interacts on {path}', async ({{ page }}) => {{")
-        lines.append(f"    await page.goto('{path}');")
+        lines.append(f"    await page.goto(new URL('{path}', BASE_URL).toString());")
         lines.append("    await expect(page.locator('body')).toBeVisible();")
         for step in steps:
             sel = str(step.get("selector", "")).replace("'", "\\'")
             lbl = str(step.get("label", "element")).replace("'", "\\'")
-            if step.get("action") == "fill":
+            action = step.get("action")
+            if action == "fill":
                 val = str(step.get("value", "Sample input")).replace("'", "\\'")
-                lines.append(f"    await page.locator('{sel}').first().fill('{val}');")
-            else:
+                lines.append(f"    await moveCursorAndFill(page, page.locator('{sel}').first(), '{val}', '{lbl}');")
+            elif action == "validate_empty":
+                lines.append(f"    await moveCursorAndFill(page, page.locator('{sel}').first(), '', '{lbl}');")
+                lines.append(f"    await page.locator('{sel}').first().blur();")
+                if step.get("invalid_observed"):
+                    lines.append(
+                        f"    expect(await page.locator('{sel}').first().evaluate((el: HTMLInputElement) => "
+                        "el.getAttribute('aria-invalid') === 'true' || !el.validity.valid)).toBe(true);"
+                    )
+            elif action == "validate_invalid":
+                val = str(step.get("value", "invalid")).replace("'", "\\'")
+                lines.append(f"    await moveCursorAndFill(page, page.locator('{sel}').first(), '{val}', '{lbl}');")
+                lines.append(f"    await page.locator('{sel}').first().blur();")
+                if step.get("invalid_observed"):
+                    lines.append(
+                        f"    expect(await page.locator('{sel}').first().evaluate((el: HTMLInputElement) => "
+                        "el.getAttribute('aria-invalid') === 'true' || !el.validity.valid)).toBe(true);"
+                    )
+            elif action == "select":
+                lines.append(f"    await moveCursor(page, page.locator('{sel}').first(), '{lbl}');")
+                lines.append(f"    await page.locator('{sel}').first().selectOption({{ index: 1 }});")
+            elif action == "click":
                 lines.append(f"    await moveCursorAndClick(page, page.locator('{sel}').first(), '{lbl}');")
+            else:
+                lines.append(f"    await moveCursor(page, page.locator('{sel}').first(), '{lbl}');")
         lines.append("  });")
         lines.append("")
     lines.append("});")
@@ -525,7 +632,11 @@ def _build_recommended_scenarios(
         page_path = elem.get("page_path") or routes[0]
         label = elem.get("text") or elem.get("aria_label") or elem.get("placeholder") or elem.get("selector")
         action_step = (
-            f"Fill or select {role} ({label})"
+            (
+                f"Test empty/invalid validation on {role} ({label}), then fill valid input"
+                if (elem.get("required") or elem.get("input_type") in {"email", "number", "url"})
+                else f"Fill or select {role} ({label})"
+            )
             if tag in {"input", "textarea", "select"}
             else f"Click {role} ({label})"
         )
@@ -721,11 +832,15 @@ def analyze_frontend_with_playwright_sync(
                   const nodes = Array.from(document.querySelectorAll(
                     'a[href], button, input, select, textarea, [role="button"], [role="tab"], [role="checkbox"], [data-testid]'
                   ));
-                  return nodes.slice(0, limit).map((el, idx) => {
+                  const tagCounts = Object.create(null);
+                  return nodes.slice(0, limit).map((el) => {
                     const rect = el.getBoundingClientRect();
                     const testId = el.getAttribute('data-testid');
                     const id = el.id;
                     const tag = el.tagName.toLowerCase();
+                    const tagIdx = tagCounts[tag] || 0;
+                    tagCounts[tag] = tagIdx + 1;
+                    const nameAttr = el.getAttribute('name') || '';
                     const text = (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
                     const ariaLabel = el.getAttribute('aria-label') || '';
                     const placeholder = el.getAttribute('placeholder') || '';
@@ -740,7 +855,9 @@ def analyze_frontend_with_playwright_sync(
                             ? `${tag}[placeholder="${placeholder.replace(/"/g, '\\\\"')}"]`
                             : (ariaLabel)
                               ? `[aria-label="${ariaLabel.replace(/"/g, '\\\\"')}"]`
-                              : `${tag}:nth-of-type(${idx + 1})`;
+                              : (nameAttr)
+                                ? `${tag}[name="${nameAttr.replace(/"/g, '\\\\"')}"]`
+                                : `${tag} >> nth=${tagIdx}`;
                     return {
                       tag,
                       input_type: (el.getAttribute('type') || 'text').toLowerCase(),
@@ -750,6 +867,7 @@ def analyze_frontend_with_playwright_sync(
                       placeholder,
                       in_nav: Boolean(el.closest('nav, aside')),
                       in_modal: Boolean(el.closest('[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i]')),
+                      required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
                       selector,
                       x: Math.round(rect.left + rect.width / 2),
                       y: Math.round(rect.top + rect.height / 2),
@@ -780,6 +898,27 @@ def analyze_frontend_with_playwright_sync(
                         return "design"
                     return "Review Playwright E2E"
 
+                def _scroll_and_coords(
+                    selector: str,
+                    fallback_x: int,
+                    fallback_y: int,
+                ) -> tuple[int, int] | None:
+                    cx, cy = fallback_x, fallback_y
+                    if hasattr(page, "locator"):
+                        try:
+                            loc = page.locator(selector).first
+                            if not loc.is_visible():
+                                return None
+                            loc.scroll_into_view_if_needed(timeout=1500)
+                            box = loc.bounding_box()
+                            if not box or box["width"] <= 0 or box["height"] <= 0:
+                                return None
+                            cx = round(box["x"] + box["width"] / 2)
+                            cy = round(box["y"] + box["height"] / 2)
+                        except Exception:
+                            return None
+                    return max(0, min(1279, int(cx))), max(0, min(799, int(cy)))
+
                 def _interact_with_element(
                     elem: dict[str, Any],
                     view_path: str,
@@ -794,8 +933,10 @@ def analyze_frontend_with_playwright_sync(
                     if not elem.get("visible"):
                         return
 
-                    x = elem["x"]
-                    y = elem["y"]
+                    coords = _scroll_and_coords(elem["selector"], elem["x"], elem["y"])
+                    if coords is None:
+                        return
+                    x, y = coords
                     tag = elem.get("tag", "")
                     itype = elem.get("input_type", "text")
                     label = elem.get("text") or elem.get("aria_label") or elem.get("placeholder") or tag
@@ -813,6 +954,103 @@ def analyze_frontend_with_playwright_sync(
                             )
                             page.mouse.click(x, y)
                         else:
+                            if hasattr(page, "locator") and (
+                                elem.get("required") or itype in {"email", "url", "number"}
+                            ):
+                                try:
+                                    loc = page.locator(elem["selector"]).first
+                                    empty_lbl = f"Validate empty: {label}"
+                                    page.evaluate(
+                                        "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                                        [x, y, empty_lbl],
+                                    )
+                                    loc.fill("", timeout=1500)
+                                    loc.blur(timeout=1500)
+                                    empty_invalid = bool(
+                                        loc.evaluate(
+                                            "el => el.getAttribute('aria-invalid') === 'true' || "
+                                            "(typeof el.validity === 'object' && !el.validity.valid)"
+                                        )
+                                    )
+                                    page.wait_for_timeout(250)
+                                    empty_entry: dict[str, Any] = {
+                                        "page_path": view_path,
+                                        "action": "validate_empty",
+                                        "selector": elem["selector"],
+                                        "x": x,
+                                        "y": y,
+                                        "label": empty_lbl,
+                                        "invalid_observed": empty_invalid,
+                                    }
+                                    cursor_trace.append(empty_entry)
+                                    if operation_id:
+                                        try:
+                                            empty_shot = base64.b64encode(
+                                                page.screenshot(type="jpeg", quality=55)
+                                            ).decode("ascii")
+                                        except Exception:
+                                            empty_shot = None
+                                        _update_live_state(
+                                            operation_id,
+                                            status="crawling",
+                                            current_path=view_path,
+                                            screenshot_b64=empty_shot,
+                                            cursor=empty_entry,
+                                            cursor_trace=list(cursor_trace),
+                                            generated_test_preview=build_live_playwright_preview(
+                                                primary.get("name", "app"),
+                                                [*crawled_pages, {"path": view_path, "title": view_title}],
+                                                cursor_trace,
+                                            ),
+                                        )
+                                    if itype == "email":
+                                        inv_lbl = f"Validate invalid: {label}"
+                                        page.evaluate(
+                                            "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                                            [x, y, inv_lbl],
+                                        )
+                                        loc.fill("invalid-email", timeout=1500)
+                                        loc.blur(timeout=1500)
+                                        email_invalid = bool(
+                                            loc.evaluate(
+                                                "el => el.getAttribute('aria-invalid') === 'true' || "
+                                                "(typeof el.validity === 'object' && !el.validity.valid)"
+                                            )
+                                        )
+                                        page.wait_for_timeout(250)
+                                        inv_entry: dict[str, Any] = {
+                                            "page_path": view_path,
+                                            "action": "validate_invalid",
+                                            "selector": elem["selector"],
+                                            "x": x,
+                                            "y": y,
+                                            "label": inv_lbl,
+                                            "value": "invalid-email",
+                                            "invalid_observed": email_invalid,
+                                        }
+                                        cursor_trace.append(inv_entry)
+                                        if operation_id:
+                                            try:
+                                                inv_shot = base64.b64encode(
+                                                    page.screenshot(type="jpeg", quality=55)
+                                                ).decode("ascii")
+                                            except Exception:
+                                                inv_shot = None
+                                            _update_live_state(
+                                                operation_id,
+                                                status="crawling",
+                                                current_path=view_path,
+                                                screenshot_b64=inv_shot,
+                                                cursor=inv_entry,
+                                                cursor_trace=list(cursor_trace),
+                                                generated_test_preview=build_live_playwright_preview(
+                                                    primary.get("name", "app"),
+                                                    [*crawled_pages, {"path": view_path, "title": view_title}],
+                                                    cursor_trace,
+                                                ),
+                                            )
+                                except Exception:
+                                    pass
                             filled_val = _sample_input_value(elem)
                             action = "fill"
                             label = f"Fill: {filled_val}"
@@ -845,7 +1083,10 @@ def analyze_frontend_with_playwright_sync(
                     elif (
                         (tag == "button" or elem.get("role") in {"tab", "button"})
                         and not elem.get("in_nav")
-                        and not any(w in (elem.get("text") or "").lower() for w in destructive_words)
+                        and not any(
+                            w in f"{elem.get('text') or ''} {elem.get('aria_label') or ''}".lower()
+                            for w in destructive_words
+                        )
                     ):
                         action = "click"
                         label = f"Click: {label}"
@@ -937,13 +1178,19 @@ def analyze_frontend_with_playwright_sync(
                     if e.get("visible")
                     and e.get("tag") in {"button", "a"}
                     and (e.get("in_nav") or e.get("role") in {"tab", "button"})
-                    and not any(w in (e.get("text") or "").lower() for w in destructive_words)
+                    and not any(
+                        w in f"{e.get('text') or ''} {e.get('aria_label') or ''}".lower()
+                        for w in destructive_words
+                    )
                 ]
                 for nav_btn in nav_candidates:
                     if len(crawled_pages) >= max_pages:
                         break
                     try:
-                        bx, by = nav_btn["x"], nav_btn["y"]
+                        nav_coords = _scroll_and_coords(nav_btn["selector"], nav_btn["x"], nav_btn["y"])
+                        if nav_coords is None:
+                            continue
+                        bx, by = nav_coords
                         blabel = nav_btn.get("text") or nav_btn.get("aria_label") or "tab"
                         page.mouse.move(bx, by, steps=10)
                         page.evaluate(
@@ -975,7 +1222,7 @@ def analyze_frontend_with_playwright_sync(
                                 cursor_trace=list(cursor_trace),
                                 generated_test_preview=build_live_playwright_preview(
                                     primary.get("name", "app"),
-                                    crawled_pages,
+                                    [*crawled_pages, {"path": current_path, "title": current_title}],
                                     cursor_trace,
                                 ),
                             )

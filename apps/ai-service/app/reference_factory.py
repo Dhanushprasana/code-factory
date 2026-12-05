@@ -188,35 +188,41 @@ def _has_frontend_context(request: ReferenceGenerationRequest) -> bool:
     return False
 
 
+def _is_playwright_spec(item: dict[str, Any]) -> bool:
+    file_path = item.get("file_path")
+    if not isinstance(file_path, str) or not re.search(r"\.(spec|test)\.(ts|js|tsx|jsx|mts|mjs|cts|cjs)$", file_path):
+        return False
+    content = item.get("content")
+    if not isinstance(content, str):
+        return False
+    return bool(re.search(r"""['"]@playwright/test['"]|['"]playwright['"]|\./playwright-cursor\b""", content))
+
+
 def _with_playwright_cursor_helper(tests: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Bundle playwright-cursor.ts alongside generated Playwright .spec.ts/.spec.js tests."""
-    playwright_tests = [
-        item for item in tests
-        if isinstance(item.get("file_path"), str)
-        and re.search(r"\.spec\.(ts|js|tsx|jsx)$", item["file_path"])
-    ]
+    """Bundle playwright-cursor.ts alongside generated Playwright spec tests."""
+    playwright_tests = [item for item in tests if _is_playwright_spec(item)]
     if not playwright_tests:
         return tests
 
-    first_spec = PurePosixPath(playwright_tests[0]["file_path"])
-    helper_path = (
-        f"{first_spec.parent.as_posix()}/playwright-cursor.ts"
-        if first_spec.parent.as_posix() != "."
-        else "playwright-cursor.ts"
-    )
-    if any(item.get("file_path") == helper_path for item in tests):
-        return tests
-
-    return [
-        *tests,
-        {
-            "repository_id": playwright_tests[0]["repository_id"],
+    existing_paths = {item.get("file_path") for item in tests if isinstance(item.get("file_path"), str)}
+    helpers: list[dict[str, Any]] = []
+    seen_targets: set[tuple[Any, str]] = set()
+    for spec in playwright_tests:
+        parent = PurePosixPath(spec["file_path"]).parent.as_posix()
+        helper_path = f"{parent}/playwright-cursor.ts" if parent != "." else "playwright-cursor.ts"
+        repo_id = spec.get("repository_id")
+        if helper_path in existing_paths or (repo_id, helper_path) in seen_targets:
+            continue
+        seen_targets.add((repo_id, helper_path))
+        helpers.append({
+            "repository_id": repo_id,
             "file_path": helper_path,
             "test_type": "feature",
             "purpose": "Playwright moving cursor overlay helper for visual FE E2E tests.",
             "content": PLAYWRIGHT_CURSOR_HELPER_TS,
-        },
-    ]
+        })
+
+    return [*tests, *helpers]
 
 
 def _patch_repair_sources(request: ReferenceGenerationRequest) -> list[dict[str, str]]:
@@ -889,9 +895,12 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         "FRONTEND / PLAYWRIGHT REQUIREMENT: A frontend codebase is present in this repository. "
         "For frontend behavior and UI flows, generate Playwright E2E test files (`*.spec.ts`, e.g. `e2e/<feature>.spec.ts`) "
         "using `@playwright/test` (`import { test, expect } from '@playwright/test';`) configured for headless Chromium. "
-        "Import and use the moving cursor helper (`import { attachMovingCursor, moveCursorAndClick } from './playwright-cursor';`) "
-        "by calling `await attachMovingCursor(page);` in `beforeEach` and `await moveCursorAndClick(page, locator, 'label')` for clicks "
+        "Import and use the moving cursor helper (`import { attachMovingCursor, moveCursor, moveCursorAndClick, moveCursorAndFill } from './playwright-cursor';`) "
+        "by calling `await attachMovingCursor(page);` in `beforeEach`, `await moveCursorAndClick(page, locator, 'label')` for clicks, "
+        "`await moveCursorAndFill(page, locator, 'value', 'label')` for text inputs, and `await moveCursor(page, locator, 'label')` for hover/inspections "
         "so the moving cursor overlay is visible during headless Chromium runs. "
+        "When testing forms or required/typed inputs, also cover negative validation cases (submitting empty required fields or invalid formats "
+        "and asserting validation errors or `aria-invalid`/`:invalid` state) before submitting valid values. "
         if _has_frontend_context(request)
         else ""
     )

@@ -1428,8 +1428,8 @@ function AnalysisPage() {
                 <ExternalLink size={15} /> Open in New Tab
               </a>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 0.85fr', gap: '16px', marginTop: '16px', alignItems: 'stretch' }}>
-              <section className="panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '16px', marginTop: '16px', alignItems: 'stretch' }}>
+              <section className="panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
                 <div className="panel-head" style={{ padding: '12px 16px', borderBottom: '1px solid #e2e8f0' }}>
                   <div><span className="eyebrow">Headless Chromium</span><h3 style={{ margin: 0 }}>Live Browser & Moving Cursor</h3></div>
                   <span className="status gray">{liveBrowser?.status ?? analysis.status} · {liveBrowser?.current_path ?? '/'}</span>
@@ -1448,29 +1448,10 @@ function AnalysisPage() {
                         : 'Waiting for headless Chromium FE inspection to start…'}
                     </div>
                   )}
-                  {liveBrowser?.cursor && (
-                    <div
-                      style={{
-                        position: 'absolute',
-                        left: `${Math.min(96, Math.max(0, (liveBrowser.cursor.x / (liveBrowser.viewport?.width || 1280)) * 100))}%`,
-                        top: `${Math.min(96, Math.max(0, (liveBrowser.cursor.y / (liveBrowser.viewport?.height || 800)) * 100))}%`,
-                        pointerEvents: 'none',
-                        transition: 'left 240ms cubic-bezier(0.22, 1, 0.36, 1), top 240ms cubic-bezier(0.22, 1, 0.36, 1)',
-                        zIndex: 20,
-                      }}
-                    >
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path d="M4 3L19.5 11.5L12.2 13.6L9.5 20.5L4 3Z" fill="#0f172a" stroke="#38bdf8" strokeWidth="1.8" strokeLinejoin="round" />
-                      </svg>
-                      <span style={{ display: 'inline-block', marginLeft: '10px', padding: '2px 7px', borderRadius: '9999px', background: 'rgba(15,23,42,0.92)', color: '#f8fafc', fontSize: '10px', fontWeight: 600, border: '1px solid rgba(56,189,248,0.5)', whiteSpace: 'nowrap' }}>
-                        {liveBrowser.cursor.label || liveBrowser.cursor.selector || 'Playwright'}
-                      </span>
-                    </div>
-                  )}
                 </div>
               </section>
 
-              <section className="panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <section className="panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
                 <div className="panel-head" style={{ padding: '12px 16px', borderBottom: '1px solid #e2e8f0' }}>
                   <div><span className="eyebrow">Playwright Generator</span><h3 style={{ margin: 0 }}>Live .spec.ts Generation</h3></div>
                   <span className="status gray">{(liveBrowser?.cursor_trace ?? []).length} steps</span>
@@ -2057,7 +2038,7 @@ function AnalysisPage() {
                             <div>{pg.interactive_count ?? 0} interactive elements · {(pg.links_found ?? []).length} links</div>
                           </div>
                         )) : <p>No pages were crawled at runtime (build or serve the FE entry to inspect live DOM).</p>}
-                        {cursorTrace.slice(0, 12).map((step: any, idx: number) => (
+                        {cursorTrace.map((step: any, idx: number) => (
                           <div className="analysis-reference" key={`${step.selector}-${idx}`}>
                             <strong>Move cursor → {step.label || step.selector}</strong>
                             <code>{step.page_path ?? '/'} · {step.selector} ({step.x}, {step.y})</code>
@@ -4939,109 +4920,247 @@ function LiveBrowserSplitPage() {
     cursor_trace?: Array<{ x: number; y: number; label?: string; action?: string; page_path?: string; selector?: string }>;
     crawled_pages?: Array<{ path: string; title?: string; interactive_count?: number }>;
     generated_test_preview?: string;
+    frames?: Array<{
+      index: number;
+      page_path?: string;
+      screenshot_b64: string;
+      cursor?: { x: number; y: number; label?: string; action?: string; page_path?: string; selector?: string } | null;
+      step_index?: number;
+    }>;
   } | null>(null);
+  const [replayIndex, setReplayIndex] = useState<number | null>(null);
+  const [isReplaying, setIsReplaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState<number>(1);
+  const [showTestSidebar, setShowTestSidebar] = useState(true);
 
   useEffect(() => {
     if (!analysisId) return;
     let active = true;
+    let timer: number | undefined;
     const poll = async () => {
       try {
         const data = await request<typeof liveState>(`${apiUrl}/analyses/${analysisId}/live-browser`);
         if (active && data) {
           setLiveState(data);
+          if ((data.status === 'completed' || data.status === 'error') && timer !== undefined) {
+            window.clearInterval(timer);
+            timer = undefined;
+          }
         }
       } catch {
         // Keep polling while service is busy
       }
     };
     void poll();
-    const timer = window.setInterval(() => {
+    timer = window.setInterval(() => {
       void poll();
-    }, 100);
+    }, 150);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearInterval(timer);
     };
   }, [analysisId]);
 
+  const frames = liveState?.frames ?? [];
   const cursorTrace = liveState?.cursor_trace ?? [];
+  const activeFrame = replayIndex !== null && frames[replayIndex] ? frames[replayIndex] : null;
+  const displayedScreenshot = activeFrame?.screenshot_b64 ?? liveState?.screenshot_b64 ?? null;
+  const displayedPath = activeFrame?.page_path ?? liveState?.current_path ?? '/';
+  const activeStepIndex = activeFrame?.step_index ?? -1;
+
+  useEffect(() => {
+    if (!isReplaying || frames.length === 0) return;
+    const intervalMs = Math.max(120, Math.round(700 / replaySpeed));
+    const timer = window.setInterval(() => {
+      setReplayIndex((prev) => {
+        const next = prev === null ? 0 : prev + 1;
+        if (next >= frames.length) {
+          setIsReplaying(false);
+          return frames.length - 1;
+        }
+        return next;
+      });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [isReplaying, frames.length, replaySpeed]);
+
+  const toggleReplay = () => {
+    if (frames.length === 0) return;
+    if (isReplaying) {
+      setIsReplaying(false);
+      return;
+    }
+    if (replayIndex === null || replayIndex >= frames.length - 1) {
+      setReplayIndex(0);
+    }
+    setIsReplaying(true);
+  };
+
+  const seekToStep = (origIdx: number) => {
+    const matchIdx = frames.findIndex((f) => f.step_index === origIdx);
+    if (matchIdx >= 0) {
+      setIsReplaying(false);
+      setReplayIndex(matchIdx);
+    }
+  };
 
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: '#0b1120', color: '#f8fafc', fontFamily: 'Inter, system-ui, sans-serif' }}>
       <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 20px', borderBottom: '1px solid #1e293b', background: '#0f172a' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <strong style={{ fontSize: '15px' }}>Playwright Headless Chromium & Test Generator</strong>
-          <span style={{ fontSize: '12px', padding: '2px 10px', borderRadius: '9999px', background: liveState?.status === 'completed' ? '#065f46' : '#1e293b', color: '#e2e8f0', border: '1px solid #334155' }}>
-            {liveState?.status ?? 'connecting'}
+          <span style={{ fontSize: '12px', padding: '2px 10px', borderRadius: '9999px', background: replayIndex !== null ? '#1e3a8a' : liveState?.status === 'completed' ? '#065f46' : '#1e293b', color: '#e2e8f0', border: '1px solid #334155' }}>
+            {replayIndex !== null ? (isReplaying ? 'replaying' : 'paused') : (liveState?.status ?? 'connecting')}
           </span>
         </div>
-        <div style={{ fontSize: '12px', color: '#94a3b8' }}>
-          Route: <code style={{ color: '#38bdf8' }}>{liveState?.current_path ?? '/'}</code> · {cursorTrace.length} cursor events
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '12px', color: '#94a3b8' }}>
+          <span>
+            Route: <code style={{ color: '#38bdf8' }}>{displayedPath}</code> · {cursorTrace.length} cursor events{frames.length > 0 ? ` · ${frames.length} frames` : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowTestSidebar((prev) => !prev)}
+            style={{
+              padding: '5px 10px',
+              borderRadius: '6px',
+              border: '1px solid #334155',
+              background: showTestSidebar ? '#1e293b' : '#0284c7',
+              color: '#f8fafc',
+              fontSize: '12px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {showTestSidebar ? 'Hide Test Sidebar' : 'Show Test Sidebar'}
+          </button>
         </div>
       </header>
 
-      <div style={{ flex: 1, display: 'grid', gridTemplateColumns: '1.35fr 0.95fr', minHeight: 0 }}>
-        <section style={{ display: 'flex', flexDirection: 'column', borderRight: '1px solid #1e293b', minHeight: 0 }}>
+      <div style={{ flex: 1, display: 'grid', gridTemplateColumns: showTestSidebar ? 'minmax(0, 1fr) minmax(0, 1fr)' : 'minmax(0, 1fr)', minHeight: 0 }}>
+        <section style={{ display: 'flex', flexDirection: 'column', borderRight: showTestSidebar ? '1px solid #1e293b' : 'none', minHeight: 0, minWidth: 0 }}>
           <div style={{ padding: '8px 14px', background: '#111827', borderBottom: '1px solid #1e293b', fontSize: '12px', color: '#94a3b8', display: 'flex', justifyContent: 'space-between' }}>
             <span>Chromium Viewport (1280×800)</span>
-            <span>http://127.0.0.1{liveState?.current_path ?? '/'}</span>
+            <span>http://127.0.0.1{displayedPath}</span>
           </div>
-          <div style={{ position: 'relative', flex: 1, background: '#020617', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
-            {liveState?.screenshot_b64 ? (
-              <div style={{ position: 'relative', width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <img
-                  src={`data:image/jpeg;base64,${liveState.screenshot_b64}`}
-                  alt="Live headless Chromium viewport"
-                  style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', display: 'block' }}
-                />
-                {liveState?.cursor && (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: `${Math.min(96, Math.max(0, (liveState.cursor.x / (liveState.viewport?.width || 1280)) * 100))}%`,
-                      top: `${Math.min(96, Math.max(0, (liveState.cursor.y / (liveState.viewport?.height || 800)) * 100))}%`,
-                      pointerEvents: 'none',
-                      transition: 'left 220ms cubic-bezier(0.22, 1, 0.36, 1), top 220ms cubic-bezier(0.22, 1, 0.36, 1)',
-                      zIndex: 20,
-                    }}
-                  >
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                      <path d="M4 3L19.5 11.5L12.2 13.6L9.5 20.5L4 3Z" fill="#0f172a" stroke={liveState.cursor.action === 'click' ? '#f59e0b' : '#38bdf8'} strokeWidth="2" strokeLinejoin="round" />
-                    </svg>
-                    <span style={{ display: 'inline-block', marginLeft: '10px', padding: '2px 8px', borderRadius: '9999px', background: 'rgba(15,23,42,0.95)', color: '#f8fafc', fontSize: '11px', fontWeight: 600, border: `1px solid ${liveState.cursor.action === 'click' ? '#f59e0b' : '#38bdf8'}`, whiteSpace: 'nowrap' }}>
-                      {liveState.cursor.label || liveState.cursor.selector || 'Playwright'}
-                    </span>
-                  </div>
-                )}
-              </div>
+          {frames.length > 0 && (
+            <div style={{ padding: '8px 14px', background: '#0f172a', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12px' }}>
+              <button
+                type="button"
+                onClick={toggleReplay}
+                style={{ padding: '4px 10px', borderRadius: '6px', border: '1px solid #334155', background: isReplaying ? '#b45309' : '#0284c7', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+              >
+                {isReplaying ? '⏸ Pause' : replayIndex !== null && replayIndex >= frames.length - 1 ? '↺ Replay' : '▶ Replay'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setIsReplaying(false); setReplayIndex((prev) => Math.max(0, (prev ?? frames.length - 1) - 1)); }}
+                disabled={replayIndex === 0}
+                style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', cursor: 'pointer' }}
+                title="Previous frame"
+              >
+                ◀
+              </button>
+              <button
+                type="button"
+                onClick={() => { setIsReplaying(false); setReplayIndex((prev) => Math.min(frames.length - 1, (prev ?? 0) + 1)); }}
+                disabled={replayIndex !== null && replayIndex >= frames.length - 1}
+                style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', cursor: 'pointer' }}
+                title="Next frame"
+              >
+                ▶
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={frames.length - 1}
+                value={replayIndex ?? frames.length - 1}
+                onChange={(e) => { setIsReplaying(false); setReplayIndex(Number(e.target.value)); }}
+                aria-label="Replay frame scrubber"
+                style={{ flex: 1, accentColor: '#38bdf8', cursor: 'pointer' }}
+              />
+              <span style={{ color: '#cbd5e1', minWidth: '72px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                {(replayIndex ?? frames.length - 1) + 1} / {frames.length}
+              </span>
+              <select
+                value={replaySpeed}
+                onChange={(e) => setReplaySpeed(Number(e.target.value))}
+                aria-label="Replay speed"
+                style={{ padding: '3px 6px', borderRadius: '6px', border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', fontSize: '12px' }}
+              >
+                <option value={0.5}>0.5x</option>
+                <option value={1}>1x</option>
+                <option value={2}>2x</option>
+              </select>
+              {replayIndex !== null && liveState?.status !== 'completed' && liveState?.status !== 'error' && (
+                <button
+                  type="button"
+                  onClick={() => { setIsReplaying(false); setReplayIndex(null); }}
+                  style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #0ea5e9', background: 'transparent', color: '#38bdf8', fontWeight: 600, cursor: 'pointer' }}
+                >
+                  Live
+                </button>
+              )}
+            </div>
+          )}
+          <div style={{ position: 'relative', flex: 1, background: '#020617', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', minHeight: 0 }}>
+            {displayedScreenshot ? (
+              <img
+                src={`data:image/jpeg;base64,${displayedScreenshot}`}
+                alt="Live headless Chromium viewport"
+                style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+              />
             ) : (
               <div style={{ color: '#94a3b8', fontSize: '14px', textAlign: 'center', padding: '24px' }}>
-                {liveState?.status === 'building'
-                  ? 'Building FE bundle in isolated workspace before launching Chromium…'
-                  : 'Waiting for headless Chromium frames…'}
+                {liveState?.available === false
+                  ? 'No replay frames in memory for this analysis. Re-run repository analysis to capture frames.'
+                  : liveState?.status === 'building'
+                    ? 'Building FE bundle in isolated workspace before launching Chromium…'
+                    : 'Waiting for headless Chromium frames…'}
               </div>
             )}
           </div>
         </section>
 
-        <section style={{ display: 'flex', flexDirection: 'column', minHeight: 0, background: '#0b1120' }}>
+        {showTestSidebar && (
+        <section style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, background: '#0b1120' }}>
           <div style={{ padding: '8px 14px', background: '#111827', borderBottom: '1px solid #1e293b', fontSize: '12px', color: '#94a3b8', display: 'flex', justifyContent: 'space-between' }}>
             <span>Generated Playwright Test (<code>e2e/fe-crawl.spec.ts</code>)</span>
             <span>{cursorTrace.length} steps</span>
           </div>
-          <pre style={{ margin: 0, padding: '16px', flex: 1, overflow: 'auto', fontSize: '12.5px', lineHeight: 1.55, color: '#e2e8f0', borderBottom: '1px solid #1e293b' }}>
+          <pre style={{ margin: 0, padding: '16px', flex: 1, overflow: 'auto', fontSize: '12.5px', lineHeight: 1.55, color: '#e2e8f0', borderBottom: '1px solid #1e293b', minHeight: 0 }}>
             <code>{liveState?.generated_test_preview || '// Waiting for DOM crawler to discover routes and interactive elements…'}</code>
           </pre>
-          <div style={{ maxHeight: '190px', overflow: 'auto', padding: '10px 14px', background: '#0f172a', fontSize: '12px' }}>
-            <div style={{ color: '#94a3b8', marginBottom: '6px', fontWeight: 600 }}>Cursor & Click Feed</div>
-            {cursorTrace.slice(-10).reverse().map((step, idx) => (
-              <div key={`${step.selector}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', borderBottom: '1px solid #1e293b', color: step.action === 'click' ? '#fbbf24' : '#cbd5e1' }}>
-                <span>{step.action === 'click' ? '🖱️ Click' : '→ Move'} · {step.label || step.selector}</span>
-                <code style={{ color: '#64748b' }}>{step.page_path ?? '/'} ({step.x}, {step.y})</code>
-              </div>
-            ))}
+          <div style={{ height: '220px', overflowY: 'auto', padding: '10px 14px', background: '#0f172a', fontSize: '12px', flexShrink: 0 }}>
+            <div style={{ color: '#94a3b8', marginBottom: '6px', fontWeight: 600 }}>Cursor & Click Feed ({cursorTrace.length}) · Click any step to jump</div>
+            {[...cursorTrace].reverse().map((step, revIdx) => {
+              const origIdx = cursorTrace.length - 1 - revIdx;
+              const isSelected = activeStepIndex === origIdx;
+              const hasFrame = frames.some((f) => f.step_index === origIdx);
+              return (
+                <div
+                  key={`${step.selector}-${origIdx}`}
+                  onClick={() => hasFrame && seekToStep(origIdx)}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    padding: '4px 6px',
+                    borderRadius: '4px',
+                    borderBottom: '1px solid #1e293b',
+                    background: isSelected ? 'rgba(56, 189, 248, 0.16)' : 'transparent',
+                    color: step.action === 'click' ? '#fbbf24' : '#cbd5e1',
+                    cursor: hasFrame ? 'pointer' : 'default',
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{step.action === 'click' ? '🖱️' : '→'} {step.label || step.selector}</span>
+                  <code style={{ color: '#64748b', flexShrink: 0 }}>{step.page_path ?? '/'} ({step.x}, {step.y})</code>
+                </div>
+              );
+            })}
           </div>
         </section>
+        )}
       </div>
     </div>
   );
