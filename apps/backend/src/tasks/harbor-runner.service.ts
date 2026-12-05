@@ -997,7 +997,7 @@ export class HarborRunnerService {
       if (seenIds.has(tc.id)) return false;
       seenIds.add(tc.id);
       return true;
-    }).slice(0, 2000);
+    });
 
     return {
       jobId,

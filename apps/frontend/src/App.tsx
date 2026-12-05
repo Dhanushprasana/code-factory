@@ -26,7 +26,6 @@ import {
 import { LeaderboardPage, type HarborPackageItem, type HarborRunEntry } from './components/LeaderboardPage';
 import { HarborRunDetailsPage } from './components/HarborRunDetailsPage';
 import { BenchmarkExecutionDetailsPage } from './components/BenchmarkExecutionDetailsPage';
-import { AgentOverviewCharts, type AgentChartStat } from './components/AgentOverviewCharts';
 import { MultiSelectDropdown } from './components/MultiSelectDropdown';
 import { HARBOR_INSTALLED_AGENTS } from './components/harborAgents';
 import {
@@ -362,6 +361,8 @@ function Shell() {
   );
 
   const showMoreToolsItems = sidebarCollapsed || moreToolsOpen || moreToolsNav.some(item => pathname.startsWith(item.to));
+  const showProjectDropdown = !pathname.startsWith('/settings');
+  const showNewProjectButton = pathname === '/' || pathname === '/projects';
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -412,21 +413,25 @@ function Shell() {
             </div>
           </div>
           <div className="topbar-right">
-            <div className="global-project-filter">
-              <label htmlFor="global-project-select">Project</label>
-              <select
-                id="global-project-select"
-                value={projectId}
-                onChange={event => setProjectId(event.target.value)}
-                disabled={loadingProjects}
-              >
-                <option value="">All projects</option>
-                {projects.map(project => (
-                  <option key={project.id} value={project.id}>{project.name}</option>
-                ))}
-              </select>
-            </div>
-            <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+            {showProjectDropdown && (
+              <div className="global-project-filter">
+                <label htmlFor="global-project-select">Project</label>
+                <select
+                  id="global-project-select"
+                  value={projectId}
+                  onChange={event => setProjectId(event.target.value)}
+                  disabled={loadingProjects}
+                >
+                  <option value="">All projects</option>
+                  {projects.map(project => (
+                    <option key={project.id} value={project.id}>{project.name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {showNewProjectButton && (
+              <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+            )}
           </div>
         </header>
         <Routes>
@@ -451,8 +456,8 @@ function Shell() {
   );
 }
 
-function PageHeader({ eyebrow, title, action }: { eyebrow: string; title: string; action?: React.ReactNode }) {
-  return <div className="page-header"><div><span className="eyebrow">{eyebrow}</span><h1>{title}</h1></div>{action}</div>;
+function PageHeader({ title, action }: { title: string; action?: React.ReactNode }) {
+  return <div className="page-header"><div><h1>{title}</h1></div>{action}</div>;
 }
 
 function Overview() {
@@ -461,42 +466,18 @@ function Overview() {
   const [dashboard, setDashboard] = useState<{ totalProjects: number; repositoriesConnected: number } | null>(null);
   const [projects, setProjects] = useState<any[]>([]);
   const [agentsCount, setAgentsCount] = useState<number | null>(null);
-  const [agentStats, setAgentStats] = useState<AgentChartStat[]>([]);
   const [error, setError] = useState('');
   useEffect(() => {
     const load = async () => {
       try {
-        const [summary, projectItems, repositoryItems, agentItems, harborRuns] = await Promise.all([
+        const [summary, projectItems, repositoryItems, agentItems] = await Promise.all([
           request<{ totalProjects: number; repositoriesConnected: number }>(`${apiUrl}/dashboard`),
           request<any[]>(`${apiUrl}/projects`),
           request<any[]>(`${apiUrl}/repositories`),
           request<any[]>(`${apiUrl}/agents`).catch(() => []),
-          request<HarborRunEntry[]>(`${apiUrl}/harbor/runs`).catch(() => []),
         ]);
         setDashboard(summary);
         setAgentsCount(agentItems.length);
-        setAgentStats(
-          agentItems.map((agent: any) => {
-            const runs = harborRuns.filter(r => r.agentId === agent.id);
-            const completed = runs.filter(r => r.status === 'passed' || r.status === 'failed');
-            const passed = runs.filter(r => r.status === 'passed');
-            const avgScore = completed.length
-              ? Math.round(completed.reduce((acc, r) => acc + r.score, 0) / completed.length)
-              : 0;
-            const avgDuration = completed.length
-              ? Math.round(completed.reduce((acc, r) => acc + r.durationSeconds, 0) / completed.length)
-              : 0;
-            return {
-              agentId: agent.id,
-              agentName: agent.name,
-              provider: agent.provider,
-              avgScore,
-              avgDuration,
-              totalRuns: runs.length,
-              passedRuns: passed.length,
-            };
-          }),
-        );
         setProjects(projectItems.map(project => ({
           ...project,
           repositoryCount: repositoryItems.filter(item => item.projectId === project.id).length,
@@ -512,16 +493,15 @@ function Overview() {
   }, []);
   return (
     <div className="page">
-      <PageHeader eyebrow="Workspace" title="Overview" />
+      <PageHeader title="Overview" />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', maxWidth: '920px' }}>
         <div className="metric-card"><span>Projects</span><strong>{dashboard?.totalProjects ?? '—'}</strong><small>{dashboard ? 'Saved in this workspace' : 'Loading workspace data'}</small></div>
         <div className="metric-card"><span>Connected repositories</span><strong>{dashboard?.repositoriesConnected ?? '—'}</strong><small>{dashboard ? 'Unique GitHub repositories' : 'Loading workspace data'}</small></div>
         <div className="metric-card"><span>Coding agents</span><strong>{agentsCount ?? '—'}</strong><small>{agentsCount !== null ? 'Registered benchmark agents' : 'Loading agents'}</small></div>
       </div>
-      <AgentOverviewCharts stats={agentStats} />
       <section className="panel">
-        <div className="panel-head"><div><span className="eyebrow">Workspace data</span><h2>Projects</h2></div></div>
+        <div className="panel-head"><div><h2>Projects</h2></div></div>
         {projects.length ? projects.slice(0, 5).map(project => (
           <ProjectRow
             key={project.id}
@@ -601,7 +581,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
   };
   return (
     <div className="page">
-      <PageHeader eyebrow="Portfolio" title="Projects" />
+      <PageHeader title="Projects" />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       {notice && <div className="inline-notice" role="status">{notice}</div>}
       {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> New project</button></section> : !selectedProject ? (
@@ -638,7 +618,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
             <button className="secondary-button danger-button" onClick={deleteProject}>Delete project</button>
           </aside>
           <section className="component-panel">
-            <div className="panel-head"><div><span className="eyebrow">Project components</span><h2>Repository baselines</h2></div><div className="panel-actions"><button className="secondary-button" onClick={() => request<{ url: string }>(`${apiUrl}/github/install-url`).then(result => window.open(result.url, '_blank', 'noopener,noreferrer')).catch(reason => setError(reason.message))}>Connect GitHub</button><button className="secondary-button" onClick={() => setRepoModal(true)}><Plus size={16} /> Add repository</button></div></div>
+            <div className="panel-head"><div><h2>Repository baselines</h2></div><div className="panel-actions"><button className="secondary-button" onClick={() => request<{ url: string }>(`${apiUrl}/github/install-url`).then(result => window.open(result.url, '_blank', 'noopener,noreferrer')).catch(reason => setError(reason.message))}>Connect GitHub</button><button className="secondary-button" onClick={() => setRepoModal(true)}><Plus size={16} /> Add repository</button></div></div>
             {components.length === 0 && <div className="empty-state compact">No repositories connected to this project yet.</div>}
             {components.map(association => <div className="repository-row" key={association.id}><div className="repo-icon"><GitBranch size={18} /></div><div className="row-main"><strong>{association.repository.fullName}</strong><span>{association.repoRole} · branch {association.selectedBranch || association.repository.defaultBranch}</span></div><code title={association.selectedCommitSha}>{association.selectedCommitSha?.slice(0, 12) ?? 'No commit'}</code><button className="secondary-button" onClick={() => clone(association)}>Clone snapshot</button><button className="secondary-button" disabled={!association.selectedCommitSha} onClick={() => navigate(`/analysis?projectId=${encodeURIComponent(projectId)}&repositoryId=${encodeURIComponent(association.repositoryId)}`)}>Analyze</button><button className="secondary-button danger-button" onClick={() => removeRepository(association)}>Remove</button></div>)}
           </section>
@@ -1180,7 +1160,6 @@ function AnalysisPage() {
   return (
     <div className="page">
       <PageHeader
-        eyebrow="Repository intelligence"
         title="Repository Analysis"
         action={
           <div className="page-header-actions">
@@ -1239,7 +1218,7 @@ function AnalysisPage() {
       />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       <section className="panel analysis-controls">
-        <div className="panel-head"><div><span className="eyebrow">Analyze a pinned baseline</span><h2>Select a project repository</h2></div></div>
+        <div className="panel-head"><div><h2>Select a project repository</h2></div></div>
         <div className="analysis-selectors">
           <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
           <button className="primary-button" onClick={openAnalyzeModal} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
@@ -1324,7 +1303,7 @@ function AnalysisPage() {
 
               {analysisView === 'overview' && <div id="analysis-panel-overview" role="tabpanel" aria-labelledby="analysis-tab-overview" className="analysis-view-grid">
                 <section className="panel analysis-card analysis-card-wide">
-                  <div className="panel-head"><div><span className="eyebrow">Repository purpose</span><h2>What this repository is about</h2></div><span className="status gray">{repositoryProfile?.repository_kind ?? 'Commit pinned'}</span></div>
+                  <div className="panel-head"><div><h2>What this repository is about</h2></div><span className="status gray">{repositoryProfile?.repository_kind ?? 'Commit pinned'}</span></div>
                   <div className="analysis-card-body">
                     <p className="analysis-summary-copy analysis-summary-markdown">{renderInlineMarkdown(aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.')}</p>
                     <div className="tag-list">
@@ -1336,7 +1315,7 @@ function AnalysisPage() {
                   </div>
                 </section>
                 <section className="panel analysis-card">
-                  <div className="panel-head"><div><span className="eyebrow">Repository overview</span><h2>Architecture at a glance</h2></div><span className="status gray">Commit pinned</span></div>
+                  <div className="panel-head"><div><h2>Architecture at a glance</h2></div><span className="status gray">Commit pinned</span></div>
                   <div className="analysis-card-body">
                     <p className="analysis-summary-copy">This report is grounded in the selected snapshot. Browse detected source areas, repository files, and statically resolved module calls in the tabs above.</p>
                     <div className="analysis-overview-metrics">
@@ -1352,7 +1331,7 @@ function AnalysisPage() {
                   </div>
                 </section>
                 <section className="panel analysis-card">
-                  <div className="panel-head"><div><span className="eyebrow">Technology</span><h2>Detected stack</h2></div></div>
+                  <div className="panel-head"><div><h2>Detected stack</h2></div></div>
                   <div className="analysis-card-body">
                     <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => {
                       const count = summary.language_file_counts?.[language];
@@ -1364,13 +1343,13 @@ function AnalysisPage() {
                   </div>
                 </section>
                 <section className="panel analysis-card">
-                  <div className="panel-head"><div><span className="eyebrow">Manifest scan</span><h2>Dependencies</h2></div><span>{dependencies.length} shown</span></div>
+                  <div className="panel-head"><div><h2>Dependencies</h2></div><span>{dependencies.length} shown</span></div>
                   <div className="analysis-table">
                     {dependencies.length ? dependencies.map((item: any) => <div className="analysis-table-row" key={`${item.ecosystem}-${item.name}`}><strong>{item.name}</strong><code>{item.version}</code><span>{item.ecosystem}</span></div>) : <div className="empty-state compact">No supported dependency manifests found.</div>}
                   </div>
                 </section>
                 <section className="panel analysis-card">
-                  <div className="panel-head"><div><span className="eyebrow">API and persistence</span><h2>Detected interfaces</h2></div><span>{apiRoutes.length + databaseEntities.length} details shown</span></div>
+                  <div className="panel-head"><div><h2>Detected interfaces</h2></div><span>{apiRoutes.length + databaseEntities.length} details shown</span></div>
                   <div className="analysis-card-body">
                     <h3>API routes ({summary.api_route_count ?? apiRoutes.length})</h3>
                     {apiRoutes.slice(0, 12).map((route: any, index: number) => <div className="analysis-reference" key={`${route.file_path}-${route.line}-${index}`}><strong>{route.method} {route.path}</strong><code>{route.file_path}:{route.line}</code></div>)}
@@ -1383,7 +1362,7 @@ function AnalysisPage() {
                 </section>
                 <section className="panel analysis-card analysis-card-wide">
                   <div className="panel-head">
-                    <div><span className="eyebrow">Verification signals</span><h2>Test files and baseline regression</h2></div>
+                    <div><h2>Test files and baseline regression</h2></div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' || analysis.regressionStatus === 'not_configured' ? 'amber' : 'gray'}`}>
                         Regression: {analysis.regressionStatus ?? 'pending'}
@@ -1461,7 +1440,6 @@ function AnalysisPage() {
               {analysisView === 'existing_features' && <section id="analysis-panel-existing_features" role="tabpanel" aria-labelledby="analysis-tab-existing_features" className="analysis-feature-view">
                 <div className="analysis-view-intro">
                   <div>
-                    <span className="eyebrow">Code & documentation intelligence</span>
                     <h2>Existing features & niche details</h2>
                     <p>Capabilities, public API symbols, and architectural details extracted directly from source modules, manifests, and README sections.</p>
                   </div>
@@ -1494,14 +1472,14 @@ function AnalysisPage() {
                 </div>
                 {aiRepositoryOverview && <div className="panel analysis-card" style={{ marginBottom: 14 }}>
                   <div className="panel-head">
-                    <div><span className="eyebrow">Vector-grounded AI summary</span><h3>Repository overview</h3></div>
+                    <div><h3>Repository overview</h3></div>
                     {summary?.ai_features_model && <span className="status gray">{summary.ai_features_provider} · {summary.ai_features_model}</span>}
                   </div>
                   <div className="analysis-card-body"><p className="analysis-summary-copy">{aiRepositoryOverview}</p></div>
                 </div>}
                 {aiFeatureInventory.length > 0 && <div className="panel analysis-card" style={{ marginBottom: 14 }}>
                   <div className="panel-head">
-                    <div><span className="eyebrow">Capability & gap matrix</span><h3>Feature inventory ({aiFeatureInventory.length})</h3></div>
+                    <div><h3>Feature inventory ({aiFeatureInventory.length})</h3></div>
                     <span className="status gray">IMPLEMENTED / PARTIAL / MISSING</span>
                   </div>
                   <div className="analysis-card-body">
@@ -1539,7 +1517,6 @@ function AnalysisPage() {
                     {visibleExistingFeatures.map((item, idx) => <article className="panel analysis-card analysis-existing-card" key={`${item.name}-${idx}`}>
                       <div className="panel-head">
                         <div>
-                          <span className="eyebrow">{item.category ?? 'Feature'}</span>
                           <h3>{item.name}</h3>
                         </div>
                         <span className="status gray">{item.description ? 'AI + Vector' : item.source === 'code' ? 'Source' : item.source}</span>
@@ -1572,7 +1549,7 @@ function AnalysisPage() {
                   </div>}
                 {nicheDetails && <div className="analysis-view-grid" style={{ marginTop: 14 }}>
                   <section className="panel analysis-card">
-                    <div className="panel-head"><div><span className="eyebrow">Public API surface</span><h2>Exported & primary symbols</h2></div><span>{(nicheDetails.public_api_surface ?? []).length} shown</span></div>
+                    <div className="panel-head"><div><h2>Exported & primary symbols</h2></div><span>{(nicheDetails.public_api_surface ?? []).length} shown</span></div>
                     <div className="analysis-card-body">
                       {(nicheDetails.public_api_surface ?? []).slice(0, 16).map((sym: any, idx: number) => <div className="analysis-reference" key={`${sym.file_path}-${sym.name}-${idx}`}>
                         <strong>{sym.name} <small>({sym.kind})</small></strong>
@@ -1582,7 +1559,7 @@ function AnalysisPage() {
                     </div>
                   </section>
                   <section className="panel analysis-card">
-                    <div className="panel-head"><div><span className="eyebrow">Niche internals</span><h2>Imports, tooling & patterns</h2></div></div>
+                    <div className="panel-head"><div><h2>Imports, tooling & patterns</h2></div></div>
                     <div className="analysis-card-body">
                       <h3>Architecture patterns</h3>
                       <div className="tag-list">{(nicheDetails.architecture_patterns ?? []).map((p: string) => <span className="analysis-tag" key={p}>{p}</span>)}</div>
@@ -1597,7 +1574,7 @@ function AnalysisPage() {
 
               {analysisView === 'structure' && <div id="analysis-panel-structure" role="tabpanel" aria-labelledby="analysis-tab-structure" className="file-explorer-layout">
                 <section className="panel file-tree-panel">
-                  <div className="panel-head"><div><span className="eyebrow">Pinned snapshot</span><h2>Project files</h2></div><span>{directoryTree.length.toLocaleString()} entries</span></div>
+                  <div className="panel-head"><div><h2>Project files</h2></div><span>{directoryTree.length.toLocaleString()} entries</span></div>
                   <div className="file-tree-search"><input type="search" aria-label="Search snapshot files" placeholder="Filter files and folders" value={fileQuery} onChange={event => setFileQuery(event.target.value)} /></div>
                   <div className="file-tree-list" role="tree" aria-label="Snapshot file structure">
                     {filteredFileTree.length
@@ -1606,7 +1583,7 @@ function AnalysisPage() {
                   </div>
                 </section>
                 <section className="panel file-detail-panel">
-                  <div className="panel-head"><div><span className="eyebrow">Snapshot item</span><h2>{selectedTreeNode?.name ?? 'Select a file or folder'}</h2></div><span className="status gray">{selectedTreeNode?.type === 'directory' ? 'Directory' : selectedTreeNode ? 'File' : 'Overview'}</span></div>
+                  <div className="panel-head"><div><h2>{selectedTreeNode?.name ?? 'Select a file or folder'}</h2></div><span className="status gray">{selectedTreeNode?.type === 'directory' ? 'Directory' : selectedTreeNode ? 'File' : 'Overview'}</span></div>
                   <div className="analysis-card-body">
                     {selectedTreeNode ? <>
                       <FileDetailPath path={selectedTreeNode.path} />
@@ -1629,7 +1606,6 @@ function AnalysisPage() {
               {analysisView === 'tests' && <section id="analysis-panel-tests" role="tabpanel" aria-labelledby="analysis-tab-tests" className="analysis-tests-view">
                 <div className="analysis-view-intro">
                   <div>
-                    <span className="eyebrow">Test suite inventory</span>
                     <h2>Tests</h2>
                     <p>Detected test files, declared test symbols, and test runner commands from the pinned snapshot.</p>
                   </div>
@@ -1641,7 +1617,7 @@ function AnalysisPage() {
                 </div>
                 {(summary.test_commands ?? []).length > 0 && <section className="panel analysis-card" style={{ marginBottom: '13px' }}>
                   <div className="panel-head">
-                    <div><span className="eyebrow">Detected runners</span><h2>Test commands & regression run</h2></div>
+                    <div><h2>Test commands & regression run</h2></div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' || analysis.regressionStatus === 'not_configured' ? 'amber' : 'gray'}`}>
                         {analysis.regressionStatus ?? 'pending'}
@@ -1722,7 +1698,7 @@ function AnalysisPage() {
                 </section>}
                 {testFiles.length ? <div className="file-explorer-layout">
                   <section className="panel file-tree-panel">
-                    <div className="panel-head"><div><span className="eyebrow">Detected test files</span><h2>Test files</h2></div><span>{visibleTestFiles.length} shown</span></div>
+                    <div className="panel-head"><div><h2>Test files</h2></div><span>{visibleTestFiles.length} shown</span></div>
                     <div className="file-tree-search"><input type="search" aria-label="Filter test files" placeholder="Filter test files" value={testQuery} onChange={event => setTestQuery(event.target.value)} /></div>
                     <div className="file-tree-list" role="listbox" aria-label="Detected test files">
                       {visibleTestFiles.length
@@ -1739,14 +1715,14 @@ function AnalysisPage() {
                             title={file}
                           >
                             <span className="tree-name">{fileName}</span>
-                            <span className="tree-count">{symbolCount > 0 ? `${symbolCount} tests` : file}</span>
+                            {symbolCount > 0 && <span className="tree-count">{`${symbolCount} tests`}</span>}
                           </button>;
                         })
                         : <div className="empty-state compact">No test files match this filter.</div>}
                     </div>
                   </section>
                   <section className="panel file-detail-panel">
-                    <div className="panel-head"><div><span className="eyebrow">Test file</span><h2>{selectedTestFilePath ? selectedTestFilePath.split('/').pop() : 'Select a test file'}</h2></div><span className="status gray">Test file</span></div>
+                    <div className="panel-head"><div><h2>{selectedTestFilePath ? selectedTestFilePath.split('/').pop() : 'Select a test file'}</h2></div><span className="status gray">Test file</span></div>
                     <div className="analysis-card-body">
                       {selectedTestFilePath ? <>
                         <FileDetailPath path={selectedTestFilePath} />
@@ -1769,7 +1745,7 @@ function AnalysisPage() {
 
               {analysisView === 'modules' && <section id="analysis-panel-modules" role="tabpanel" aria-labelledby="analysis-tab-modules" className="analysis-module-view">
                 <div className="analysis-view-intro">
-                  <div><span className="eyebrow">Static relationships</span><h2>Module map</h2><p>Directed edges show cross-module calls that the static parser could resolve. Missing edges do not imply that modules are unrelated.</p></div>
+                  <div><h2>Module map</h2><p>Directed edges show cross-module calls that the static parser could resolve. Missing edges do not imply that modules are unrelated.</p></div>
                   <span className="status gray">{featureAreas.length} areas · {moduleConnections.length} cross-module links</span>
                 </div>
                 <div className="module-map-layout">
@@ -1819,7 +1795,6 @@ function AnalysisPage() {
           <div className="modal" role="dialog" aria-modal="true" aria-label="Select model for AI feature descriptions" onMouseDown={event => event.stopPropagation()}>
             <div className="modal-head">
               <div>
-                <span className="eyebrow">Snapshot analysis</span>
                 <h2>Choose AI model</h2>
               </div>
               <button className="icon-button" onClick={() => setAnalyzeModalOpen(false)} disabled={starting} aria-label="Close">
@@ -1924,7 +1899,7 @@ function AddRepositoryModal({ projectId, onClose, onAdded }: { projectId: string
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
       <div className="modal repository-modal" role="dialog" aria-modal="true" aria-label="Add GitHub repository" onMouseDown={event => event.stopPropagation()}>
-        <div className="modal-head"><div><span className="eyebrow">Project component</span><h2>Connect repository</h2></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
+        <div className="modal-head"><div><h2>Connect repository</h2></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
         <label>Find an authorized or public repository<input value={search} onChange={event => setSearch(event.target.value)} placeholder="Repository name" /></label>
         <button className="secondary-button modal-secondary" onClick={searchRepositories} disabled={!search.trim()}>Search GitHub</button>
         {matches.length > 0 && <select aria-label="Search results" defaultValue="" onChange={event => {
@@ -1968,7 +1943,7 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Create project" onMouseDown={e => e.stopPropagation()}>
-        <div className="modal-head"><div><span className="eyebrow">New workspace</span><h2>Create project</h2></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
+        <div className="modal-head"><div><h2>Create project</h2></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
         <label>Project name<input value={name} onChange={event => setName(event.target.value)} /></label><label>Description<textarea value={description} onChange={event => setDescription(event.target.value)} /></label>
         {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions"><button className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy || !name.trim()} onClick={createProject}>{busy ? 'Creating…' : 'Create project'}</button></div>
@@ -2136,7 +2111,6 @@ function SettingsPage() {
   return (
     <div className="page">
       <PageHeader
-        eyebrow="Configuration & Runtime"
         title="Settings"
       />
 
@@ -2146,7 +2120,6 @@ function SettingsPage() {
       <section className="llm-config-section">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Platform LLM</span>
             <h2>Default LLM Selection</h2>
             <p className="form-hint" style={{ margin: '4px 0 0' }}>
               Select one LLM below. It will be used for all LLM steps before task generation (feature extraction, inventory, and context generation). On the Task Generation page, you can pick any configured LLM from the dropdown.
@@ -2227,7 +2200,6 @@ function SettingsPage() {
       <section className="panel agents-section">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Runtime Harnesses</span>
             <h2>Agents</h2>
             <p className="form-hint" style={{ margin: '4px 0 0' }}>
               Manage registered coding agents, models, and isolated execution harnesses.
@@ -2651,7 +2623,6 @@ function AgentModal({
       >
         <div className="modal-head">
           <div>
-            <span className="eyebrow">{isEdit ? 'Update Integration' : 'New Integration'}</span>
             <h2>{isEdit ? 'Edit Coding Agent' : 'Register Coding Agent'}</h2>
           </div>
           <button className="icon-button" onClick={onClose} aria-label="Close">
@@ -3091,7 +3062,6 @@ function TaskGeneratorPage() {
 
   return <div className="page task-workspace">
     <PageHeader
-      eyebrow="Task creation"
       title="Task generator"
       action={
         <button className="secondary-button" onClick={() => navigate('/tasks')}>
@@ -3249,7 +3219,7 @@ function TaskGeneratorPage() {
               <label>Proposed behavior<textarea value={draft.proposed_behavior ?? ''} rows={3} onChange={event => changeDraft('proposed_behavior', event.target.value)} /></label>
             </div>}
             {draft.proposed_public_api && <div>
-              <span className="eyebrow">Proposed public API</span>
+              <span className="chip-field-label">Proposed public API</span>
               <pre style={{ background: '#0f172a', color: '#e2e8f0', padding: '10px 12px', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}><code>{draft.proposed_public_api}</code></pre>
             </div>}
             <div className="field-grid">
@@ -3284,7 +3254,6 @@ function TaskGeneratorPage() {
           aria-label={`Repository tests required for ${blockedRepoDialog.repositoryName}`}
           onMouseDown={event => event.stopPropagation()}
         >
-          <span className="eyebrow">Existing repository tests required</span>
           <h2>{blockedRepoDialog.repositoryName}</h2>
           <p className="form-hint" style={{ marginTop: 4 }}>
             {blockedRepoDialog.branch || 'branch unavailable'} · {blockedRepoDialog.commitSha?.slice(0, 12) ?? 'No pinned commit'}
@@ -3646,7 +3615,7 @@ function TaskLibraryPage() {
   const draftTasks = tasks.filter(item => item.status !== 'finalized');
 
   return <div className="page task-library-page">
-    <PageHeader eyebrow="Task workbench" title={libraryTab === 'packages' ? 'Harbor packages' : task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
+    <PageHeader title={libraryTab === 'packages' ? 'Harbor packages' : task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
     <div className="filter-bar" style={{ marginBottom: 12 }}>
@@ -3676,7 +3645,7 @@ function TaskLibraryPage() {
     {libraryTab === 'packages' ? (
       <div className="task-library-layout packages-layout">
         <section className="panel task-list-panel">
-          <div className="panel-head"><div><span className="eyebrow">Finalized Harbor Packages</span><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
+          <div className="panel-head"><div><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
           <div className="task-list-search">
             <Search size={14} />
             <input
@@ -3735,7 +3704,6 @@ function TaskLibraryPage() {
             <>
               <div className="panel-head">
                 <div>
-                  <span className="eyebrow">Harbor Package · {selectedPackageDetail.packageId}</span>
                   <h2>{selectedPackageDetail.title}</h2>
                 </div>
                 <div className="panel-actions" style={{ alignItems: 'center', marginLeft: 'auto', flexShrink: 0 }}>
@@ -3757,7 +3725,7 @@ function TaskLibraryPage() {
                   <div className="file-explorer-layout">
                     <section className="panel file-tree-panel">
                       <div className="panel-head">
-                        <div><span className="eyebrow">Package structure</span><h2>Package files</h2></div>
+                        <div><h2>Package files</h2></div>
                         <span>{selectedPackageDetail.files.length.toLocaleString()} {selectedPackageDetail.files.length === 1 ? 'file' : 'files'}</span>
                       </div>
                       <div className="file-tree-search">
@@ -3777,7 +3745,7 @@ function TaskLibraryPage() {
                     </section>
                     <section className="panel file-detail-panel">
                       <div className="panel-head">
-                        <div><span className="eyebrow">Package item</span><h2>{selectedPackageTreeNode?.name ?? 'Select a file or folder'}</h2></div>
+                        <div><h2>{selectedPackageTreeNode?.name ?? 'Select a file or folder'}</h2></div>
                         <span className="status gray">{selectedPackageTreeNode?.type === 'directory' ? 'Directory' : selectedPackageTreeNode ? 'File' : 'Overview'}</span>
                       </div>
                       <div className="analysis-card-body">
@@ -3810,7 +3778,7 @@ function TaskLibraryPage() {
     <>
     <div className="task-library-layout">
       <section className="panel task-list-panel">
-        <div className="panel-head"><div><span className="eyebrow">Saved task drafts</span><h2>{draftTasks.length} draft{draftTasks.length === 1 ? '' : 's'}</h2></div></div>
+        <div className="panel-head"><div><h2>{draftTasks.length} draft{draftTasks.length === 1 ? '' : 's'}</h2></div></div>
         <div className="task-list-search">
           <Search size={14} />
           <input
@@ -3851,7 +3819,7 @@ function TaskLibraryPage() {
       </section>
       <section className="panel task-detail-panel">
         {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications and pinned baselines appear here.</p></div> : <>
-          <div className="panel-head"><div><span className="eyebrow">Draft · v{task.currentVersion}</span><h2>{task.title}</h2></div><span className="status amber">{task.status}</span></div>
+          <div className="panel-head"><div><h2>{task.title}</h2></div><span className="status amber">{task.status}</span></div>
           <div className="task-detail-editor">
             <label>Title<input value={title} onChange={event => setTitle(event.target.value)} maxLength={160} /></label>
             <label>Description<textarea value={description} onChange={event => setDescription(event.target.value)} rows={4} /></label>
@@ -3862,7 +3830,7 @@ function TaskLibraryPage() {
       </section>
     </div>
     {task && <section className="panel reference-workspace">
-      <div className="panel-head"><div><span className="eyebrow">Reference implementation</span><h2>Generate and review a solution</h2></div>
+      <div className="panel-head"><div><h2>Generate and review a solution</h2></div>
         <button className="primary-button" disabled={referenceBusy || !task.generationId} onClick={generateReference}>
           {referenceBusy ? 'Working…' : 'Generate reference'}
         </button>
@@ -4288,11 +4256,14 @@ function BenchmarksPage() {
     value: pkg.packageId,
     label: pkg.title,
     sublabel: pkg.packageId,
+    group:
+      pkg.projectName?.trim() ||
+      (pkg.projectId ? projects.find(project => project.id === pkg.projectId)?.name : undefined) ||
+      'Unassigned',
   }));
 
   return <div className="page">
     <PageHeader
-      eyebrow="Agent benchmarking"
       title="Execute and compare coding agents"
     />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
@@ -4380,7 +4351,6 @@ function BenchmarksPage() {
             >
               <div className="panel-head">
                 <div>
-                  <span className="eyebrow">{run.provider} · {run.harborAgent}</span>
                   <h2>{run.agentName}</h2>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -4476,7 +4446,6 @@ function BenchmarksPage() {
       >
         <div className="panel-head">
           <div>
-            <span className="eyebrow">{assignment.agent.provider} · {assignment.agent.adapterType}</span>
             <h2>{assignment.agent.name}</h2>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

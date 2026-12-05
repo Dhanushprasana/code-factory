@@ -23,6 +23,8 @@ export interface HarborPackageItem {
   packageId: string;
   taskId: string;
   taskVersion: number;
+  projectId?: string | null;
+  projectName?: string | null;
   title: string;
   category: string;
   difficulty: string;
@@ -158,7 +160,6 @@ export function LeaderboardPage({
     <div className="page leaderboard-page">
       <div className="page-header">
         <div>
-          <span className="eyebrow">Standings</span>
           <h1>Agent Leaderboard</h1>
         </div>
         <div style={{ display: 'flex', gap: 10 }}>
@@ -196,7 +197,6 @@ export function LeaderboardPage({
       <section className="panel leaderboard-table-panel">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Performance Standings</span>
             <h2><Trophy size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />Agent Rankings</h2>
           </div>
         </div>
