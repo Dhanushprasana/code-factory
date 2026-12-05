@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import {
+  ArrowLeft,
   Check,
   Code2,
   Columns2,
@@ -118,6 +119,8 @@ export function InBrowserIdeModal({
   subtitleBadge,
   statusbarLabel,
   onClose,
+  onBack,
+  backLabel,
 }: {
   apiUrl?: string;
   analysisId?: string;
@@ -133,6 +136,8 @@ export function InBrowserIdeModal({
   subtitleBadge?: string;
   statusbarLabel?: string;
   onClose?: () => void;
+  onBack?: () => void;
+  backLabel?: string;
 }) {
   const hasChanges = Boolean(changes && changes.length > 0 && diffEndpoint);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -422,6 +427,16 @@ export function InBrowserIdeModal({
       <div className={`ide-shell ${onClose ? '' : 'ide-fullwindow'} ${theme === 'light' ? 'ide-light' : ''}`}>
         <header className="ide-topbar">
           <div className="ide-topbar-left">
+            {onBack && (
+              <button
+                type="button"
+                className="ide-icon-btn"
+                onClick={onBack}
+                title={backLabel || 'Back'}
+              >
+                <ArrowLeft size={14} /> {backLabel || 'Back'}
+              </button>
+            )}
             <button
               type="button"
               className="ide-icon-btn"

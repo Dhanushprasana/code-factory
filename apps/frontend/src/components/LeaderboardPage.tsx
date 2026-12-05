@@ -1,5 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FileCode2, Play, RefreshCw, Trophy } from 'lucide-react';
+
+function formatDurationSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function cleanErrorDetails(message?: string | null): string {
+  if (!message) return '—';
+  const cleaned = message.replace(/\.?\s*Stderr:\s*None\.?/gi, '').trim();
+  return cleaned || '—';
+}
 import { useNavigate } from 'react-router-dom';
 import { MultiSelectDropdown } from './MultiSelectDropdown';
 
@@ -350,9 +364,9 @@ export function LeaderboardPage({
                         <span>{row.avgScore}%</span>
                       </div>
                     </td>
-                    <td>{row.avgDuration ? `${row.avgDuration}s` : '—'}</td>
+                    <td>{formatDurationSeconds(row.avgDuration)}</td>
                     <td>
-                      <span className={`status ${row.lastStatus === 'passed' ? 'green' : row.lastStatus === 'failed' ? 'amber' : 'gray'}`}>
+                      <span className={`status ${row.lastStatus === 'passed' ? 'green' : row.lastStatus === 'failed' ? 'red' : row.lastStatus === 'running' || row.lastStatus === 'queued' ? 'amber' : 'gray'}`}>
                         {row.lastStatus.replaceAll('_', ' ')}
                       </span>
                     </td>
@@ -404,9 +418,9 @@ export function LeaderboardPage({
                     <td><code>{run.modelName}</code></td>
                     <td>{run.taskTitle}</td>
                     <td><strong>{run.score}%</strong></td>
-                    <td>{run.durationSeconds ? `${run.durationSeconds}s` : '—'}</td>
-                    <td><span className={`status ${run.status === 'passed' ? 'green' : run.status === 'failed' ? 'amber' : 'gray'}`}>{run.status}</span></td>
-                    <td style={{ maxWidth: 320, fontSize: 11, color: run.error ? '#b42318' : '#667085' }}>{run.error || '—'}</td>
+                    <td>{formatDurationSeconds(run.durationSeconds)}</td>
+                    <td><span className={`status ${run.status === 'passed' ? 'green' : run.status === 'failed' ? 'red' : run.status === 'running' || run.status === 'queued' ? 'amber' : 'gray'}`}>{run.status}</span></td>
+                    <td style={{ maxWidth: 320, fontSize: 11, color: run.error ? '#b42318' : '#667085' }}>{cleanErrorDetails(run.error)}</td>
                     <td>
                       <button
                         type="button"

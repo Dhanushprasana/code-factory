@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  BarChart3,
   Boxes,
   CheckCircle2,
   ClipboardList,
@@ -13,7 +14,6 @@ import {
   FolderKanban,
   GitBranch,
   History,
-  Play,
   Plus,
   Power,
   RefreshCw,
@@ -49,15 +49,38 @@ import { ProjectProvider, useProject } from './context/ProjectContext';
 const nav = [
   { to: '/', label: 'Overview', icon: CircleGauge },
   { to: '/projects', label: 'Projects', icon: FolderKanban },
-  { to: '/tasks/new', label: 'Task generator', icon: Sparkles },
-  { to: '/tasks', label: 'Task library', icon: ClipboardList },
-  { to: '/benchmarks', label: 'Benchmarks', icon: Trophy },
+  { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
+  { to: '/tasks/new', label: 'Task Generator', icon: Sparkles },
+  { to: '/tasks', label: 'Task Library', icon: ClipboardList },
+  { to: '/benchmarks', label: 'Benchmarks', icon: BarChart3 },
   { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
   { to: '/settings', label: 'Settings', icon: Settings },
-  { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
 ];
 
 const apiUrl = 'http://127.0.0.1:4000/api/v1';
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return part;
+  });
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -336,7 +359,7 @@ function Overview() {
           <ProjectRow
             key={project.id}
             name={project.name}
-            repos={`${project.repositoryCount} connected repositories`}
+            repos={`${project.repositoryCount} connected ${project.repositoryCount === 1 ? 'repository' : 'repositories'}`}
             status={project.status === 'active' ? 'Active' : project.status}
             onClick={() => {
               setProjectId(project.id);
@@ -355,7 +378,7 @@ function ProjectRow({ name, repos, status, onClick }: { name: string; repos: str
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
   const navigate = useNavigate();
-  const { projects, projectId, projectsError, refreshProjects } = useProject();
+  const { projects, projectId, setProjectId, projectsError, refreshProjects } = useProject();
   const [components, setComponents] = useState<any[]>([]);
   const [repoModal, setRepoModal] = useState(false);
   const [error, setError] = useState('');
@@ -411,10 +434,34 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
   };
   return (
     <div className="page">
-      <PageHeader eyebrow="Portfolio" title="Projects" action={<button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button>} />
+      <PageHeader eyebrow="Portfolio" title="Projects" />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       {notice && <div className="inline-notice" role="status">{notice}</div>}
-      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button></section> : !selectedProject ? <section className="panel empty-state"><h2>Select a project</h2><p>Choose a project from the global filter in the top bar to manage its repositories and snapshots.</p></section> : <>
+      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> New project</button></section> : !selectedProject ? (
+        <div className="project-cards-grid">
+          {projects.map(project => (
+            <button
+              key={project.id}
+              type="button"
+              className="project-card"
+              onClick={() => setProjectId(project.id)}
+            >
+              <div className="project-card-head">
+                <div className="project-logo">{(project.name ?? 'P').slice(0, 2).toUpperCase()}</div>
+                <span className={`status ${project.status === 'active' ? 'green' : 'gray'}`}>
+                  {project.status === 'active' ? 'Active' : project.status}
+                </span>
+              </div>
+              <h2>{project.name}</h2>
+              <p>{project.description || 'Project repositories and immutable baselines.'}</p>
+              <div className="project-card-meta">
+                <span>Open project workspace</span>
+                <ChevronRight size={15} />
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : <>
         <div className="project-detail">
           <aside className="project-summary">
             <div className="project-logo">{(selectedProject?.name ?? 'P').slice(0, 2).toUpperCase()}</div><h2>{selectedProject?.name}</h2><p>{selectedProject?.description || 'Project repositories and immutable baselines.'}</p>
@@ -958,7 +1005,7 @@ function AnalysisPage() {
                               {item.status}
                             </span>
                           </div>
-                          <small>Commit {item.commitSha.slice(0, 12)}</small>
+                          <small>{item.repository?.fullName ? `${item.repository.fullName} · ` : ''}Commit {item.commitSha.slice(0, 12)}</small>
                         </button>
                       ))}
                     </div>
@@ -1030,7 +1077,7 @@ function AnalysisPage() {
           : analysis.status === 'failed'
             ? <div className="inline-notice error">{analysis.errorMessage ?? 'Repository analysis failed.'}</div>
             : summary && report && <>
-              {(analysis.warnings ?? []).length > 0 && <div className="inline-notice analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
+              {(analysis.warnings ?? []).length > 0 && <div className="inline-notice warning analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
               {/* <div className="analysis-metrics">
                 <div className="metric-card"><span>Files discovered</span><strong>{summary.file_count ?? '—'}</strong></div>
                 <div className="metric-card"><span>Source files parsed</span><strong>{summary.analyzed_source_file_count ?? '—'}</strong></div>
@@ -1060,7 +1107,7 @@ function AnalysisPage() {
                 <section className="panel analysis-card analysis-card-wide">
                   <div className="panel-head"><div><span className="eyebrow">Repository purpose</span><h2>What this repository is about</h2></div><span className="status gray">{repositoryProfile?.repository_kind ?? 'Commit pinned'}</span></div>
                   <div className="analysis-card-body">
-                    <p className="analysis-summary-copy">{aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.'}</p>
+                    <p className="analysis-summary-copy analysis-summary-markdown">{renderInlineMarkdown(aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.')}</p>
                     <div className="tag-list">
                       {repositoryProfile?.primary_language && <span className="analysis-tag">Primary: {repositoryProfile.primary_language}</span>}
                       {repositoryProfile?.license && <span className="analysis-tag">License: {repositoryProfile.license}</span>}
@@ -1088,7 +1135,10 @@ function AnalysisPage() {
                 <section className="panel analysis-card">
                   <div className="panel-head"><div><span className="eyebrow">Technology</span><h2>Detected stack</h2></div></div>
                   <div className="analysis-card-body">
-                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => <span className="analysis-tag" key={language}>{language}{summary.language_file_counts?.[language] ? ` · ${summary.language_file_counts[language]} files` : ''}</span>)}</div>
+                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => {
+                      const count = summary.language_file_counts?.[language];
+                      return <span className="analysis-tag" key={language}>{language}{count ? ` · ${count} ${count === 1 ? 'file' : 'files'}` : ''}</span>;
+                    })}</div>
                     <h3>Frameworks and data</h3><div className="tag-list">{[...(summary.frameworks ?? []), ...(summary.database ?? []), ...(summary.orm ?? [])].map((item: string) => <span className="analysis-tag" key={item}>{item}</span>)}</div>
                     <h3>Package managers</h3><p>{(summary.package_managers ?? []).join(', ') || 'Not detected'}</p>
                     <h3>Build and test commands</h3><p><strong>Build:</strong> {(summary.build_commands ?? []).join(', ') || 'Not detected'}</p><p><strong>Test:</strong> {(summary.test_commands ?? []).join(', ') || 'Not detected'}</p>
@@ -1719,53 +1769,21 @@ function SettingsPage() {
   const readyCount = agents.filter(a => a.status === 'ready').length;
   const offlineCount = agents.filter(a => a.status !== 'ready').length;
 
-  const handleRunHarbor = async (targetAgent?: Agent) => {
-    setError('');
-    setNotice('');
-    try {
-      const started = await request<Array<{ agentName: string }>>(`${apiUrl}/harbor/run`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          agentId: targetAgent ? targetAgent.id : 'all',
-          packageId: 'all',
-        }),
-      });
-      setNotice(
-        targetAgent
-          ? `Started Harbor evaluation for "${targetAgent.name}". View live status on the Leaderboard.`
-          : `Started Harbor evaluation across ${started.length} ready agent(s). View live status on the Leaderboard.`,
-      );
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Failed to start Harbor evaluation.');
-    }
-  };
-
   return (
     <div className="page">
       <PageHeader
         eyebrow="Configuration & Runtime"
         title="Settings & Agent Management"
         action={
-          <div style={{ display: 'flex', gap: 10 }}>
-            <button
-              className="secondary-button"
-              onClick={() => handleRunHarbor()}
-              disabled={readyCount === 0}
-              title="Run Harbor benchmark across all ready agents"
-            >
-              <Play size={15} /> Run Harbor (All Agents)
-            </button>
-            <button
-              className="primary-button"
-              onClick={() => {
-                setEditingAgent(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={17} /> Register agent
-            </button>
-          </div>
+          <button
+            className="primary-button"
+            onClick={() => {
+              setEditingAgent(null);
+              setModalOpen(true);
+            }}
+          >
+            <Plus size={17} /> Register agent
+          </button>
         }
       />
 
@@ -1777,7 +1795,7 @@ function SettingsPage() {
           <div>
             <span className="eyebrow">Platform LLM</span>
             <h2>Default LLM Selection</h2>
-            <p className="form-hint" style={{ marginTop: 4 }}>
+            <p className="form-hint" style={{ margin: '4px 0 0' }}>
               Select one LLM below. It will be used for all LLM steps before task generation (feature extraction, inventory, and context generation). On the Task Generation page, you can pick any configured LLM from the dropdown.
             </p>
           </div>
@@ -1842,7 +1860,7 @@ function SettingsPage() {
                           ? `Using ${llm.envKeyName ?? 'backend .env'} (.env)`
                           : `Missing ${llm.envKeyName ?? 'API key'} (.env)`}
                   </span>
-                  {llm.baseUrl && <span>· {llm.baseUrl}</span>}
+                  {llm.baseUrl && <span style={{ color: '#667085', wordBreak: 'break-all' }}>{llm.baseUrl}</span>}
                 </div>
                 <div className="llm-radio-actions" onClick={e => e.stopPropagation()}>
                   <span style={{ fontSize: 12, color: llm.isSelected ? '#4055ce' : '#667085', fontWeight: 600 }}>
@@ -1962,14 +1980,12 @@ function SettingsPage() {
       ) : (
         <div className="agent-grid">
           {filteredAgents.map(agent => {
+            const words = agent.name.trim().split(/\s+/).filter(Boolean);
             const initials =
-              agent.name
-                .split(' ')
-                .map(w => w[0])
-                .filter(Boolean)
-                .slice(0, 2)
-                .join('')
-                .toUpperCase() || 'AG';
+              (words.length > 1
+                ? words.map(w => w[0]).slice(0, 2).join('')
+                : (words[0] ?? '').slice(0, 2)
+              ).toUpperCase() || 'AG';
             const isReady = agent.status === 'ready';
 
             return (
@@ -3859,7 +3875,6 @@ function BenchmarksPage() {
     <PageHeader
       eyebrow="Agent benchmarking"
       title="Execute and compare coding agents"
-      action={<Trophy size={20} />}
     />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
@@ -3905,7 +3920,7 @@ function BenchmarksPage() {
             <span className="eyebrow">{assignment.agent.provider} · {assignment.agent.adapterType}</span>
             <h2>{assignment.agent.name}</h2>
           </div>
-          <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'amber' : 'gray'}`}>
+          <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'red' : execution?.status === 'running' || execution?.status === 'queued' || evaluation?.status === 'running' || evaluation?.status === 'queued' ? 'amber' : 'gray'}`}>
             {execution?.status ?? assignment.status}
           </span>
         </div>
@@ -3916,7 +3931,9 @@ function BenchmarksPage() {
           <div><span>Public tests</span><strong>{evaluation?.metrics?.publicRegressionTests ?? '—'}</strong><small>/ 20</small></div>
           <div><span>Hidden tests</span><strong>{evaluation?.metrics?.hiddenTestCorrectness ?? '—'}</strong><small>/ 60</small></div>
         </div>
-        {submission && <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>}
+        {submission && execution?.status !== 'running' && execution?.status !== 'queued' && (
+          <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>
+        )}
         {execution?.errorMessage && <div className="inline-notice error" role="alert">{execution.errorMessage}</div>}
         {evaluation?.errorMessage && <div className="inline-notice error" role="alert">{evaluation.errorMessage}</div>}
         {execution && <details className="benchmark-evidence">
@@ -3958,9 +3975,9 @@ function BenchmarksPage() {
                   {commands.length === 0 && <p>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
                   {commands.map((command, commandIndex) => <details key={`${phase}-${commandIndex}`}>
                     <summary>
-                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'red' : 'gray'}`}>{command.status}</span>
                       <code>{(command.command ?? []).join(' ')}</code>
-                      <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                      <span>exit {command.exit_code ?? '—'} · {formatDurationMs(command.duration_ms ?? 0)}{command.timed_out ? ' · timed out' : ''}</span>
                     </summary>
                     {command.error && <p>{command.error}</p>}
                     {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
