@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { Code2 } from 'lucide-react';
 import { buildFileTree } from './FileTreeHelpers';
-import { InBrowserIdeModal } from './InBrowserIdeModal';
+import { InBrowserIdeModal, type WorkspaceChange } from './InBrowserIdeModal';
 
 type AnalysisIdePayload = {
   id: string;
@@ -27,6 +27,7 @@ type ReferenceWorkspaceTreePayload = {
     directory: string;
   }>;
   entries: Array<{ path: string; type: 'file' | 'directory' }>;
+  changes?: WorkspaceChange[];
 };
 
 export function IdePage({
@@ -177,6 +178,8 @@ export function IdePage({
       initialFilePath={initialFilePath}
       fileEndpoint={`${apiUrl}/references/${targetId}/workspace/file`}
       rawFileEndpoint={`${apiUrl}/references/${targetId}/workspace/file/raw`}
+      changes={workspaceTree?.changes ?? []}
+      diffEndpoint={`${apiUrl}/references/${targetId}/workspace/diff`}
     />
   );
 }

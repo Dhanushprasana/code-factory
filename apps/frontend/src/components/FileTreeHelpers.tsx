@@ -113,6 +113,7 @@ export function FileTreeRows({
         role="treeitem"
         className={`tree-node ${node.type} ${selectedPath === node.path ? 'selected' : ''}`}
         style={{ paddingLeft: `${10 + depth * 15}px` }}
+        title={node.name}
         aria-level={depth + 1}
         aria-selected={selectedPath === node.path}
         aria-expanded={node.type === 'directory' ? isExpanded : undefined}

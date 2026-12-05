@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Boxes,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleGauge,
   Code2,
+  Download,
   Edit2,
   ExternalLink,
   FolderKanban,
@@ -16,6 +17,7 @@ import {
   Plus,
   Power,
   RefreshCw,
+  Search,
   Settings,
   Sparkles,
   Trash2,
@@ -41,6 +43,7 @@ import {
   getFilePreviewKind,
 } from './components/FileTreeHelpers';
 import { IdePage } from './components/IdePage';
+import { FileDetailPath } from './components/CopyPathButton';
 import { ProjectProvider, useProject } from './context/ProjectContext';
 
 const nav = [
@@ -183,14 +186,55 @@ function ModuleMapSvg({
 
 function Shell() {
   const [modal, setModal] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('forgebench.sidebarCollapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const { projects, projectId, setProjectId, loadingProjects } = useProject();
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('forgebench.sidebarCollapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark">F</div><div><strong>ForgeBench</strong><span>Benchmark Studio</span></div></div>
+        <div className="sidebar-top">
+          <button
+            type="button"
+            className={`sidebar-hamburger ${!sidebarCollapsed ? 'open' : ''}`}
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!sidebarCollapsed}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            <span className="hamburger-icon" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+          </button>
+        </div>
         <nav aria-label="Primary navigation">
           {nav.map(({ to, label, icon: Icon }) => (
-            <NavLink key={to} to={to} end={to === '/'} className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
+            <NavLink
+              key={to}
+              to={to}
+              end={to === '/'}
+              title={sidebarCollapsed ? label : undefined}
+              className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+            >
               <Icon size={18} /><span>{label}</span>
             </NavLink>
           ))}
@@ -198,21 +242,29 @@ function Shell() {
       </aside>
       <main>
         <header className="topbar">
-          <div className="global-project-filter">
-            <label htmlFor="global-project-select">Project</label>
-            <select
-              id="global-project-select"
-              value={projectId}
-              onChange={event => setProjectId(event.target.value)}
-              disabled={loadingProjects}
-            >
-              <option value="">All projects</option>
-              {projects.map(project => (
-                <option key={project.id} value={project.id}>{project.name}</option>
-              ))}
-            </select>
+          <div className="topbar-left">
+            <div className="brand">
+              <div className="brand-mark">F</div>
+              <div className="brand-text"><strong>ForgeBench</strong><span>Benchmark Studio</span></div>
+            </div>
           </div>
-          <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+          <div className="topbar-right">
+            <div className="global-project-filter">
+              <label htmlFor="global-project-select">Project</label>
+              <select
+                id="global-project-select"
+                value={projectId}
+                onChange={event => setProjectId(event.target.value)}
+                disabled={loadingProjects}
+              >
+                <option value="">All projects</option>
+                {projects.map(project => (
+                  <option key={project.id} value={project.id}>{project.name}</option>
+                ))}
+              </select>
+            </div>
+            <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+          </div>
         </header>
         <Routes>
           <Route path="/" element={<Overview />} />
@@ -239,6 +291,8 @@ function PageHeader({ eyebrow, title, action }: { eyebrow: string; title: string
 }
 
 function Overview() {
+  const navigate = useNavigate();
+  const { setProjectId } = useProject();
   const [dashboard, setDashboard] = useState<{ totalProjects: number; repositoriesConnected: number } | null>(null);
   const [projects, setProjects] = useState<any[]>([]);
   const [agentsCount, setAgentsCount] = useState<number | null>(null);
@@ -278,14 +332,25 @@ function Overview() {
       </div>
       <section className="panel">
         <div className="panel-head"><div><span className="eyebrow">Workspace data</span><h2>Projects</h2></div></div>
-        {projects.length ? projects.slice(0, 5).map(project => <ProjectRow key={project.id} name={project.name} repos={`${project.repositoryCount} connected repositories`} status={project.status === 'active' ? 'Active' : project.status} />) : !error && <div className="empty-state compact">{dashboard ? 'No projects yet. Create a project to connect repositories.' : 'Loading projects…'}</div>}
+        {projects.length ? projects.slice(0, 5).map(project => (
+          <ProjectRow
+            key={project.id}
+            name={project.name}
+            repos={`${project.repositoryCount} connected repositories`}
+            status={project.status === 'active' ? 'Active' : project.status}
+            onClick={() => {
+              setProjectId(project.id);
+              navigate('/projects');
+            }}
+          />
+        )) : !error && <div className="empty-state compact">{dashboard ? 'No projects yet. Create a project to connect repositories.' : 'Loading projects…'}</div>}
       </section>
     </div>
   );
 }
 
-function ProjectRow({ name, repos, status }: { name: string; repos: string; status: string }) {
-  return <div className="project-row"><div className="project-icon"><Boxes size={18} /></div><div className="row-main"><strong>{name}</strong><span>{repos}</span></div><span className={`status ${status === 'Active' ? 'green' : 'gray'}`}>{status}</span><ChevronRight size={16} /></div>;
+function ProjectRow({ name, repos, status, onClick }: { name: string; repos: string; status: string; onClick: () => void }) {
+  return <button type="button" className="project-row" onClick={onClick}><div className="project-icon"><Boxes size={18} /></div><div className="row-main"><strong>{name}</strong><span>{repos}</span></div><span className={`status ${status === 'Active' ? 'green' : 'gray'}`}>{status}</span><ChevronRight size={16} /></button>;
 }
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
@@ -403,6 +468,28 @@ function AnalysisPage() {
   const [selectedFeatureLlmId, setSelectedFeatureLlmId] = useState('');
   const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
   const [analyzeModelId, setAnalyzeModelId] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(event.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setHistoryOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [historyOpen]);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -826,7 +913,64 @@ function AnalysisPage() {
 
   return (
     <div className="page">
-      <PageHeader eyebrow="Repository intelligence" title="Repository Analysis" />
+      <PageHeader
+        eyebrow="Repository intelligence"
+        title="Repository Analysis"
+        action={
+          <div className="page-header-actions">
+            <div className="history-menu-wrap" ref={historyMenuRef}>
+              <button
+                type="button"
+                className={`icon-button history-trigger ${historyOpen ? 'active' : ''}`}
+                onClick={() => setHistoryOpen(open => !open)}
+                aria-label="Analysis history"
+                aria-expanded={historyOpen}
+                aria-haspopup="menu"
+                title="Analysis history"
+              >
+                <History size={16} />
+                {repositoryId && history.length > 0 && <span className="history-count-badge">{history.length}</span>}
+              </button>
+              {historyOpen && (
+                <div className="history-menu" role="menu" aria-label="Analysis history">
+                  <div className="history-menu-head">
+                    <strong>Analysis history</strong>
+                    <span>{repositoryId ? `${history.length} ${history.length === 1 ? 'run' : 'runs'}` : 'No repo selected'}</span>
+                  </div>
+                  {!repositoryId ? (
+                    <div className="history-menu-empty">Select a repository first to view analysis history.</div>
+                  ) : history.length ? (
+                    <div className="history-menu-list">
+                      {history.map(item => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          className={`history-menu-item ${analysisId === item.id ? 'selected' : ''}`}
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            navigate(`/analysis/${item.id}`);
+                          }}
+                        >
+                          <div className="history-menu-item-top">
+                            <strong>{new Date(item.createdAt).toLocaleString()}</strong>
+                            <span className={`status ${item.status === 'completed' ? 'green' : item.status === 'failed' ? 'red' : 'amber'}`}>
+                              {item.status}
+                            </span>
+                          </div>
+                          <small>Commit {item.commitSha.slice(0, 12)}</small>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="history-menu-empty">No analyses yet. Clone a repository snapshot, then start an analysis.</div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        }
+      />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       <section className="panel analysis-controls">
         <div className="panel-head"><div><span className="eyebrow">Analyze a pinned baseline</span><h2>Select a project repository</h2></div></div>
@@ -836,18 +980,6 @@ function AnalysisPage() {
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
       </section>
-
-      {repositoryId && <section className="panel analysis-history">
-        <div className="panel-head"><div><span className="eyebrow">Saved reports</span><h2>Analysis history</h2></div><span>{history.length} runs</span></div>
-        {history.length === 0
-          ? <div className="empty-state compact">No analyses yet. Clone a repository snapshot, then start an analysis.</div>
-          : history.map(item => <button className={`analysis-history-row ${analysisId === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/analysis/${item.id}`)}>
-            <span className={`status ${item.status === 'completed' ? 'green' : item.status === 'failed' ? 'red' : 'amber'}`}>{item.status}</span>
-            <code>{item.commitSha.slice(0, 12)}</code>
-            <span>{new Date(item.createdAt).toLocaleString()}</span>
-            <ChevronRight size={16} />
-          </button>)}
-      </section>}
 
       {analysis && <section className="analysis-report">
         <div className="analysis-repository-banner">
@@ -1141,7 +1273,7 @@ function AnalysisPage() {
                   <div className="panel-head"><div><span className="eyebrow">Snapshot item</span><h2>{selectedTreeNode?.name ?? 'Select a file or folder'}</h2></div><span className="status gray">{selectedTreeNode?.type === 'directory' ? 'Directory' : selectedTreeNode ? 'File' : 'Overview'}</span></div>
                   <div className="analysis-card-body">
                     {selectedTreeNode ? <>
-                      <code className="file-detail-path">{selectedTreeNode.path}</code>
+                      <FileDetailPath path={selectedTreeNode.path} />
                       {selectedTreeNode.type === 'directory'
                         ? <p>{countTreeFiles(selectedTreeNode)} files are listed under this folder in the bounded snapshot tree.</p>
                         : <>
@@ -1204,7 +1336,7 @@ function AnalysisPage() {
                     <div className="panel-head"><div><span className="eyebrow">Test file</span><h2>{selectedTestFilePath ? selectedTestFilePath.split('/').pop() : 'Select a test file'}</h2></div><span className="status gray">Test file</span></div>
                     <div className="analysis-card-body">
                       {selectedTestFilePath ? <>
-                        <code className="file-detail-path">{selectedTestFilePath}</code>
+                        <FileDetailPath path={selectedTestFilePath} />
                         {(() => {
                           const fileTestSymbols = declaredTestSymbols.filter((symbol: any) => symbol.file_path === selectedTestFilePath);
                           return <>
@@ -2552,7 +2684,7 @@ function TaskGeneratorPage() {
   const [scopeFilter, setScopeFilter] = useState<'core_library' | 'all'>('core_library');
   const [verifyTasks, setVerifyTasks] = useState(true);
   const [constraints, setConstraints] = useState('');
-  const [count, setCount] = useState(3);
+  const [count, setCount] = useState(5);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -2645,7 +2777,7 @@ function TaskGeneratorPage() {
           taskCategories: [category],
           verifyTasks,
           constraints: constraints.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
-          count,
+          count: Math.max(5, count),
         }),
       });
       setGeneration(result);
@@ -2708,7 +2840,15 @@ function TaskGeneratorPage() {
   };
 
   return <div className="page task-workspace">
-    <PageHeader eyebrow="Task creation" title="Task generator" action={<button className="secondary-button" onClick={() => navigate('/tasks')}><ClipboardList size={15} /> Task library</button>} />
+    <PageHeader
+      eyebrow="Task creation"
+      title="Task generator"
+      action={
+        <button className="secondary-button" onClick={() => navigate('/tasks')}>
+          <ClipboardList size={15} /> Task library
+        </button>
+      }
+    />
     <p className="task-page-intro">Create task drafts from completed analyses of this project's pinned repository snapshots. Every suggestion keeps file and commit provenance for review.</p>
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
@@ -2727,58 +2867,87 @@ function TaskGeneratorPage() {
             <span className={`status ${component.ready ? 'green' : 'amber'}`}>{component.ready ? 'Ready' : 'Needs analysis'}</span>
           </label>) : <div className="empty-state compact">Connect, clone, and analyze a repository before creating a task.</div>}
         </div>
-        <label>Task idea (optional)
-          <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
-        </label>
         <div className="field-grid">
+          <label>Task idea (optional)
+            <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
+          </label>
+          <label>Additional constraints (one per line)
+            <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
+          </label>
+        </div>
+        <div className="task-options-grid">
           <div className="chip-field">
             <span className="chip-field-label">Category</span>
             <div><span className="chip-badge">New feature</span></div>
           </div>
           <label>Difficulty<select value={difficulty} onChange={event => setDifficulty(event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label>
-        </div>
-        <div className="field-grid">
           <label>Module scope
             <select value={scopeFilter} onChange={event => setScopeFilter(event.target.value as 'core_library' | 'all')}>
               <option value="core_library">Core library only</option>
               <option value="all">All modules (incl. docs/bench)</option>
             </select>
           </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 20 }}>
-            <input type="checkbox" checked={verifyTasks} onChange={event => setVerifyTasks(event.target.checked)} style={{ width: 'auto' }} />
+          <label>Suggestions to generate
+            <input
+              type="number"
+              min={5}
+              step={1}
+              value={count}
+              onChange={event => {
+                const next = Number.parseInt(event.target.value, 10);
+                setCount(Number.isNaN(next) ? 5 : next);
+              }}
+              onBlur={() => setCount(current => Math.max(5, current))}
+            />
+          </label>
+        </div>
+        <div className="field-grid">
+          <label>AI provider / LLM
+            <select value={selectedLlmId} onChange={event => setSelectedLlmId(event.target.value)}>
+              <option value="">Choose an LLM…</option>
+              {llmConfigs.map(cfg => (
+                <option key={cfg.id} value={cfg.id}>
+                  {cfg.name} ({cfg.provider} · {cfg.model}){cfg.isSelected ? ' ★ Settings default' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="task-checkbox-field">
+            <input type="checkbox" checked={verifyTasks} onChange={event => setVerifyTasks(event.target.checked)} />
             <span>Verify against existing features</span>
           </label>
         </div>
-        <label>Additional constraints (one per line)
-          <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
-        </label>
-        <label>Suggestions to generate<select value={count} onChange={event => setCount(Number(event.target.value))}><option value={1}>1</option><option value={2}>2</option><option value={3}>3</option><option value={4}>4</option><option value={5}>5</option></select></label>
-        <label>AI provider / LLM
-          <select value={selectedLlmId} onChange={event => setSelectedLlmId(event.target.value)}>
-            <option value="">Choose an LLM…</option>
-            {llmConfigs.map(cfg => (
-              <option key={cfg.id} value={cfg.id}>
-                {cfg.name} ({cfg.provider} · {cfg.model}){cfg.isSelected ? ' ★ Settings default' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
         <p className="form-hint">
           LLMs are configured on the <Link to="/settings">Settings page</Link>. Task generation uses the LLM selected in this dropdown; source context goes only to the selected provider.
         </p>
         <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !selectedLlmId}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
       </section>
-      <section className="panel task-guardrails">
-        <div className="task-history" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
-          <div className="task-subhead"><strong><History size={15} /> Generation history</strong><span>{history.length} runs</span></div>
-          {history.length ? <select aria-label="Load previous task generation" defaultValue="" onChange={event => event.target.value && loadGeneration(event.target.value)}>
-            <option value="">Choose a previous generation…</option>
-            {history.map(run => <option key={run.id} value={run.id}>{new Date(run.createdAt).toLocaleString()} · {run.provider || 'provider unknown'} · {run.status} · {run.candidates?.length ?? 0} suggestions</option>)}
-          </select> : <p className="form-hint">Generation runs are recorded here for this project.</p>}
-        </div>
-      </section>
-    </div>
-    <section className="panel task-preview">
+      <div className="task-right-column">
+        <section className="panel task-guardrails">
+          <div className="task-history">
+            <div className="task-subhead">
+              <strong><History size={15} /> Generation history</strong>
+              <span>{history.length} {history.length === 1 ? 'run' : 'runs'}</span>
+            </div>
+            {history.length ? (
+              <select
+                aria-label="Load previous task generation"
+                value={generation?.id ?? ''}
+                onChange={event => event.target.value && loadGeneration(event.target.value)}
+              >
+                <option value="">Choose a previous generation…</option>
+                {history.map(run => (
+                  <option key={run.id} value={run.id}>
+                    {new Date(run.createdAt).toLocaleString()} · {run.provider || 'provider unknown'} · {run.status} · {run.candidates?.length ?? 0} suggestions
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="form-hint">Generation runs are recorded here for this project.</p>
+            )}
+          </div>
+        </section>
+        <section className="panel task-preview">
       <div className="panel-head"><div><span className="eyebrow">Step 2 · review and edit</span><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
       {!generation?.candidates?.length || !draft ? <div className="empty-state">Configure a project with an analyzed snapshot, then generate task drafts to review them here.</div> : <>
         <div className="task-candidate-tabs" role="tablist" aria-label="Task suggestions">{generation.candidates.map((candidate, index) => <button type="button" className={index === candidateIndex ? 'selected' : ''} key={`${candidate.title}-${index}`} onClick={() => selectCandidate(index)}>Draft {index + 1}<small>{candidate.title}</small></button>)}</div>
@@ -2814,19 +2983,16 @@ function TaskGeneratorPage() {
             <label>Requirements (one per line)<textarea rows={5} value={draft.requirements.join('\n')} onChange={event => changeDraft('requirements', event.target.value.split(/\r?\n/))} /></label>
             <label>Acceptance criteria (one per line)<textarea rows={5} value={draft.acceptance_criteria.join('\n')} onChange={event => changeDraft('acceptance_criteria', event.target.value.split(/\r?\n/))} /></label>
             <label>Constraints (one per line)<textarea rows={3} value={draft.constraints.join('\n')} onChange={event => changeDraft('constraints', event.target.value.split(/\r?\n/))} /></label>
+            <div className="task-review-save">
+              <p className="form-hint">Saving creates task version 1. Later edits create immutable versions and retain the original commit/context manifest.</p>
+              <button className="primary-button" onClick={saveDraft} disabled={saving}>{saving ? 'Saving draft…' : 'Save reviewed draft'}</button>
+            </div>
           </div>
-          <aside className="task-evidence-panel">
-            <h3>Repository evidence</h3>
-            <div className="task-module-tags">{draft.affected_modules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div>
-            {draft.evidence.map((evidence, index) => <div className="task-evidence-item" key={`${evidence.snapshot_id}-${evidence.file_path}-${index}`}>
-              <b>{evidence.symbol || 'Source evidence'}</b><code>{evidence.file_path}:{evidence.start_line}-{evidence.end_line}</code><small>Commit {evidence.commit_sha.slice(0, 12)}</small>
-            </div>)}
-            <div className="task-form-actions"><button className="primary-button" onClick={saveDraft} disabled={saving}>{saving ? 'Saving draft…' : 'Save reviewed draft'}</button></div>
-            <p className="form-hint">Saving creates task version 1. Later edits create immutable versions and retain the original commit/context manifest.</p>
-          </aside>
         </div>}
       </>}
-    </section>
+        </section>
+      </div>
+    </div>
   </div>;
 }
 
@@ -2851,6 +3017,8 @@ function TaskLibraryPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
+  const [draftQuery, setDraftQuery] = useState('');
+  const [packageQuery, setPackageQuery] = useState('');
   const [libraryTab, setLibraryTab] = useState<'drafts' | 'packages'>('drafts');
   const [packages, setPackages] = useState<Array<{
     packageId: string;
@@ -3186,31 +3354,59 @@ function TaskLibraryPage() {
     </div>
 
     {libraryTab === 'packages' ? (
-      <div className="task-library-layout">
+      <div className="task-library-layout packages-layout">
         <section className="panel task-list-panel">
           <div className="panel-head"><div><span className="eyebrow">Finalized Harbor Packages</span><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
-          {packages.length ? packages.map(pkg => (
-            <button
-              type="button"
-              key={pkg.packageId}
-              className={`task-library-row ${selectedPackageId === pkg.packageId ? 'selected' : ''}`}
-              onClick={() => setSelectedPackageId(pkg.packageId)}
-            >
-              <span>
-                <b>{pkg.title}</b>
-                <small>{pkg.packageId} · {(pkg.category ?? 'feature').replaceAll('_', ' ')}</small>
-                <small>{pkg.fileCount} Harbor files</small>
-              </span>
-              <span className="task-row-meta">
-                <span className="status green">finalized</span>
-                <small>v{pkg.taskVersion}</small>
-              </span>
-            </button>
-          )) : (
-            <div className="empty-state compact">
-              No finalized Harbor packages yet. Approve a reference solution in Drafts and click Finalize task.
-            </div>
-          )}
+          <div className="task-list-search">
+            <Search size={14} />
+            <input
+              type="search"
+              aria-label="Search finalized packages"
+              placeholder="Search packages…"
+              value={packageQuery}
+              onChange={event => setPackageQuery(event.target.value)}
+            />
+          </div>
+          <div className="task-list-scroll">
+            {(() => {
+              const q = packageQuery.trim().toLowerCase();
+              const visiblePackages = q
+                ? packages.filter(pkg =>
+                    pkg.title.toLowerCase().includes(q) ||
+                    pkg.packageId.toLowerCase().includes(q) ||
+                    (pkg.category ?? '').toLowerCase().includes(q),
+                  )
+                : packages;
+              if (!packages.length) {
+                return (
+                  <div className="empty-state compact">
+                    No finalized Harbor packages yet. Approve a reference solution in Drafts and click Finalize task.
+                  </div>
+                );
+              }
+              if (!visiblePackages.length) {
+                return <div className="empty-state compact">No packages match "{packageQuery}".</div>;
+              }
+              return visiblePackages.map(pkg => (
+                <button
+                  type="button"
+                  key={pkg.packageId}
+                  className={`task-library-row ${selectedPackageId === pkg.packageId ? 'selected' : ''}`}
+                  onClick={() => setSelectedPackageId(pkg.packageId)}
+                >
+                  <span>
+                    <b>{pkg.title}</b>
+                    <small>{pkg.packageId} · {(pkg.category ?? 'feature').replaceAll('_', ' ')}</small>
+                    <small>{pkg.fileCount} Harbor files</small>
+                  </span>
+                  <span className="task-row-meta">
+                    <span className="status green">finalized</span>
+                    <small>v{pkg.taskVersion}</small>
+                  </span>
+                </button>
+              ));
+            })()}
+          </div>
         </section>
         <section className="panel task-detail-panel">
           {!selectedPackageDetail ? (
@@ -3222,7 +3418,16 @@ function TaskLibraryPage() {
                   <span className="eyebrow">Harbor Package · {selectedPackageDetail.packageId}</span>
                   <h2>{selectedPackageDetail.title}</h2>
                 </div>
-                <span className="status green">finalized</span>
+                <div className="panel-actions" style={{ alignItems: 'center' }}>
+                  <a
+                    className="secondary-button"
+                    href={`${apiUrl}/harbor-packages/${encodeURIComponent(selectedPackageDetail.packageId)}/download`}
+                    download={`${selectedPackageDetail.packageId}.zip`}
+                  >
+                    <Download size={14} /> Download ZIP
+                  </a>
+                  <span className="status green">finalized</span>
+                </div>
               </div>
               <div className="package-files-browser">
                 {selectedPackageDetail.files.length ? (
@@ -3283,13 +3488,46 @@ function TaskLibraryPage() {
     <div className="task-library-layout">
       <section className="panel task-list-panel">
         <div className="panel-head"><div><span className="eyebrow">Saved task drafts</span><h2>{draftTasks.length} draft{draftTasks.length === 1 ? '' : 's'}</h2></div></div>
-        {draftTasks.length ? draftTasks.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
-          <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {(item.category ?? 'feature').replaceAll('_', ' ')}</small><small>{(item.baselineManifest ?? []).map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
-          <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
-        </button>) : <div className="empty-state compact">No draft tasks. Generate a new task or inspect finalized items in the Packages tab.</div>}
+        <div className="task-list-search">
+          <Search size={14} />
+          <input
+            type="search"
+            aria-label="Search saved task drafts"
+            placeholder="Search drafts…"
+            value={draftQuery}
+            onChange={event => setDraftQuery(event.target.value)}
+          />
+        </div>
+        <div className="task-list-scroll">
+          {(() => {
+            const q = draftQuery.trim().toLowerCase();
+            const visibleDrafts = q
+              ? draftTasks.filter(item => {
+                  const projectName = projects.find(project => project.id === item.projectId)?.name ?? '';
+                  const commits = (item.baselineManifest ?? []).map(base => base.commitSha).join(' ');
+                  return (
+                    item.title.toLowerCase().includes(q) ||
+                    projectName.toLowerCase().includes(q) ||
+                    (item.category ?? '').toLowerCase().includes(q) ||
+                    commits.toLowerCase().includes(q)
+                  );
+                })
+              : draftTasks;
+            if (!draftTasks.length) {
+              return <div className="empty-state compact">No draft tasks. Generate a new task or inspect finalized items in the Packages tab.</div>;
+            }
+            if (!visibleDrafts.length) {
+              return <div className="empty-state compact">No drafts match "{draftQuery}".</div>;
+            }
+            return visibleDrafts.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
+              <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {(item.category ?? 'feature').replaceAll('_', ' ')}</small><small>{(item.baselineManifest ?? []).map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
+              <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
+            </button>);
+          })()}
+        </div>
       </section>
       <section className="panel task-detail-panel">
-        {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications, source evidence, pinned baselines, and version history appear here.</p></div> : <>
+        {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications and pinned baselines appear here.</p></div> : <>
           <div className="panel-head"><div><span className="eyebrow">Draft · v{task.currentVersion}</span><h2>{task.title}</h2></div><span className="status amber">{task.status}</span></div>
           <div className="task-detail-editor">
             <label>Title<input value={title} onChange={event => setTitle(event.target.value)} maxLength={160} /></label>
@@ -3298,8 +3536,6 @@ function TaskLibraryPage() {
             <label>Constraints<textarea value={constraints} onChange={event => setConstraints(event.target.value)} rows={3} /></label>
             <div className="task-detail-section"><h3>Affected modules</h3><div className="task-module-tags">{task.affectedModules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div></div>
             <div className="task-detail-section"><h3>Commit-pinned baseline</h3><div className="task-baseline-list">{task.baselineManifest.map(base => <div key={base.snapshotId}><code>{base.commitSha}</code><small>Snapshot {base.snapshotId} · analysis {base.analysisId}</small></div>)}</div></div>
-            <div className="task-detail-section"><h3>Source evidence</h3>{task.evidence.map((item, index) => <div className="task-evidence-item" key={`${item.file_path}-${index}`}><b>{item.symbol || 'Source reference'}</b><code>{item.file_path}:{item.start_line}-{item.end_line}</code><small>Commit {item.commit_sha}</small></div>)}</div>
-            <div className="task-detail-section"><h3><History size={15} /> Version history</h3><div className="task-version-list">{versions.map(version => <div key={version.id}><b>Version {version.version}</b><small>{new Date(version.createdAt).toLocaleString()}</small><span>{version.content.title}</span></div>)}</div></div>
             <div className="task-form-actions"><button className="primary-button" disabled={saving} onClick={saveChanges}>{saving ? 'Saving…' : `Save as version ${(task.currentVersion ?? 1) + 1}`}</button></div>
           </div>
         </>}

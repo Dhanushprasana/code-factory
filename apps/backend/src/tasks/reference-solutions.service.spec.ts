@@ -603,6 +603,38 @@ describe('ReferenceSolutionsService review gates', () => {
           { path: 'repositories/repo-1/tests/reference.test.js', type: 'file' },
         ]),
       );
+      expect(tree.changes).toEqual([
+        {
+          path: 'repositories/repo-1/src/index.js',
+          relativePath: 'src/index.js',
+          repositoryId: 'repo-1',
+          repositoryName: 'owner/repo',
+          status: 'modified',
+        },
+        {
+          path: 'repositories/repo-1/tests/reference.test.js',
+          relativePath: 'tests/reference.test.js',
+          repositoryId: 'repo-1',
+          repositoryName: 'owner/repo',
+          status: 'added',
+        },
+      ]);
+
+      const diffResult = await service.getWorkspaceFileDiff(
+        'reference-1',
+        'repositories/repo-1/src/index.js',
+      );
+      expect(diffResult.status).toBe('modified');
+      expect(diffResult.originalContent?.replace(/\r\n/g, '\n')).toBe("export const value = 'old';\n");
+      expect(diffResult.modifiedContent?.replace(/\r\n/g, '\n')).toBe("export const value = 'new';\n");
+
+      const addedDiffResult = await service.getWorkspaceFileDiff(
+        'reference-1',
+        'repositories/repo-1/tests/reference.test.js',
+      );
+      expect(addedDiffResult.status).toBe('added');
+      expect(addedDiffResult.originalContent).toBe('');
+      expect(addedDiffResult.modifiedContent).toContain("import { value }");
 
       const fileResult = await service.getWorkspaceFileContent(
         'reference-1',
