@@ -47,6 +47,21 @@ export class AnalysisController {
     return this.analysisService.startContextGeneration(analysisId);
   }
 
+  @Post('analyses/:id/regression')
+  startRegression(@Param('id') analysisId: string) {
+    return this.analysisService.startRegressionTests(analysisId);
+  }
+
+  @Get('analyses/:id/regression/logs')
+  getRegressionLogs(@Param('id') analysisId: string) {
+    return this.analysisService.getRegressionLogs(analysisId);
+  }
+
+  @Get('analyses/:id/test-cases')
+  getTestCases(@Param('id') analysisId: string) {
+    return this.analysisService.getTestCases(analysisId);
+  }
+
   @Get('analyses/:id/context.md')
   async getContextMarkdown(@Param('id') analysisId: string) {
     return this.analysisService.getContextMarkdown(analysisId);

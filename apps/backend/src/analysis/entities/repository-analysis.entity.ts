@@ -61,6 +61,15 @@ export class RepositoryAnalysisEntity {
   @Column({ name: 'context_error', type: 'text', nullable: true })
   contextError: string | null;
 
+  @Column({ name: 'regression_status', type: 'varchar', length: 24, nullable: true, default: 'pending' })
+  regressionStatus: string | null;
+
+  @Column({ name: 'regression_results', type: 'jsonb', nullable: true })
+  regressionResults: Record<string, unknown> | null;
+
+  @Column({ name: 'regression_error', type: 'text', nullable: true })
+  regressionError: string | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt: Date;
 
