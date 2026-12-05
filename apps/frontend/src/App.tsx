@@ -118,6 +118,9 @@ type AnalysisRecord = {
   createdAt: string;
   updatedAt?: string;
   errorMessage?: string | null;
+  regressionStatus?: string | null;
+  regressionResults?: Record<string, any> | null;
+  regressionError?: string | null;
   warnings?: string[];
   summary?: Record<string, any> | null;
   report?: Record<string, any> | null;
@@ -155,41 +158,93 @@ function ModuleMapSvg({
   selectedAreaId: string;
   onSelect: (id: string) => void;
 }) {
-  const nodes = areas.slice(0, 18);
+  const degreeMap = new Map<string, number>();
+  for (const edge of connections) {
+    degreeMap.set(edge.source, (degreeMap.get(edge.source) ?? 0) + edge.calls);
+    degreeMap.set(edge.target, (degreeMap.get(edge.target) ?? 0) + edge.calls);
+  }
+  const ranked = [...areas]
+    .filter(area => area.fileCount > 1 || (degreeMap.get(area.id) ?? 0) > 0 || area.routeCount > 0 || area.entityCount > 0)
+    .sort((a, b) => {
+      const degDiff = (degreeMap.get(b.id) ?? 0) - (degreeMap.get(a.id) ?? 0);
+      if (degDiff !== 0) return degDiff;
+      return b.fileCount - a.fileCount;
+    });
+  const nodes = (ranked.length > 0 ? ranked : areas).slice(0, 18);
   const positions = new Map(nodes.map((area, index) => [area.id, {
     x: 28 + (index % 3) * 302,
-    y: 110 + Math.floor(index / 3) * 108,
+    y: 24 + Math.floor(index / 3) * 116,
   }]));
-  const visibleConnections = connections.filter(edge => positions.has(edge.source) && positions.has(edge.target));
-  const height = Math.max(210, Math.ceil(nodes.length / 3) * 108 + 140);
+  const visibleConnections = connections.filter(edge => positions.has(edge.source) && positions.has(edge.target) && edge.source !== edge.target);
+  const connectedIds = new Set<string>();
+  if (selectedAreaId) {
+    connectedIds.add(selectedAreaId);
+    for (const edge of visibleConnections) {
+      if (edge.source === selectedAreaId) connectedIds.add(edge.target);
+      if (edge.target === selectedAreaId) connectedIds.add(edge.source);
+    }
+  }
+  const height = Math.max(180, Math.ceil(nodes.length / 3) * 116 + 36);
+  const shortenPath = (fullPath: string) => {
+    if (fullPath.length <= 36) return fullPath;
+    const parts = fullPath.split('/');
+    if (parts.length <= 2) return `…${fullPath.slice(-33)}`;
+    return `${parts[0]}/…/${parts.slice(-2).join('/')}`.slice(0, 36);
+  };
   return <svg className="module-map-svg" viewBox={`0 0 940 ${height}`} role="img" aria-label="Repository module dependency map">
-    <defs><marker id="module-map-arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#9aa4b5" /></marker></defs>
-    <g className="module-map-root">
-      <rect x="349" y="20" width="242" height="64" rx="8" />
-      <text className="module-map-title" x="470" y="47" textAnchor="middle">Repository snapshot</text>
-      <text className="module-map-meta" x="470" y="66" textAnchor="middle">contains detected source areas</text>
-    </g>
-    {nodes.map(area => {
-      const target = positions.get(area.id)!;
-      return <path key={`contains-${area.id}`} className="module-map-containment" d={`M 470 84 C 470 100, ${target.x + 121} 90, ${target.x + 121} ${target.y}`} markerEnd="url(#module-map-arrow)" />;
-    })}
+    <defs>
+      <marker id="module-map-arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#9aa4b5" /></marker>
+      <marker id="module-map-arrow-out" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#4f46e5" /></marker>
+      <marker id="module-map-arrow-in" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#0d9488" /></marker>
+    </defs>
     {visibleConnections.map(edge => {
       const source = positions.get(edge.source)!;
       const target = positions.get(edge.target)!;
-      return <g key={`${edge.source}-${edge.target}`}>
-        <path className="module-map-edge" d={`M ${source.x + 242} ${source.y + 31} C ${source.x + 272} ${source.y + 31}, ${target.x - 26} ${target.y + 31}, ${target.x - 8} ${target.y + 31}`} markerEnd="url(#module-map-arrow)" />
-        {edge.calls > 1 && <text className="module-map-edge-label" x={(source.x + target.x) / 2 + 120} y={(source.y + target.y) / 2 + 25}>{edge.calls}</text>}
+      const isOutgoing = Boolean(selectedAreaId) && edge.source === selectedAreaId;
+      const isIncoming = Boolean(selectedAreaId) && edge.target === selectedAreaId;
+      const isDimmed = Boolean(selectedAreaId) && !isOutgoing && !isIncoming;
+      const startX = source.x <= target.x ? source.x + 242 : source.x;
+      const endX = source.x <= target.x ? target.x - 6 : target.x + 248;
+      const startY = source.y + 38;
+      const endY = target.y + 38;
+      const midX = (startX + endX) / 2;
+      const midY = (startY + endY) / 2;
+      const ctrlOffset = source.y === target.y && Math.abs(source.x - target.x) > 350 ? -42 : 0;
+      const stroke = isOutgoing ? '#4f46e5' : isIncoming ? '#0d9488' : '#8692a7';
+      const marker = isOutgoing ? 'url(#module-map-arrow-out)' : isIncoming ? 'url(#module-map-arrow-in)' : 'url(#module-map-arrow)';
+      return <g key={`${edge.source}-${edge.target}`} style={{ opacity: isDimmed ? 0.14 : isOutgoing || isIncoming ? 1 : 0.6 }}>
+        <path
+          className="module-map-edge"
+          style={{ stroke, strokeWidth: isOutgoing || isIncoming ? 2.4 : 1.5 }}
+          d={`M ${startX} ${startY} Q ${midX} ${midY + ctrlOffset}, ${endX} ${endY}`}
+          markerEnd={marker}
+        />
+        {(isOutgoing || isIncoming || edge.calls > 1) && <g transform={`translate(${midX}, ${midY + ctrlOffset * 0.5})`}>
+          <rect x="-18" y="-9" width="36" height="18" rx="9" fill="#fff" stroke={stroke} strokeWidth="1" />
+          <text className="module-map-edge-label" x="0" y="3.5" style={{ fill: stroke, fontWeight: 600 }}>{edge.calls}</text>
+        </g>}
       </g>;
     })}
     {nodes.map(area => {
       const position = positions.get(area.id)!;
+      const isSelected = selectedAreaId === area.id;
+      const isRelated = !selectedAreaId || connectedIds.has(area.id);
+      const linkCount = degreeMap.get(area.id) ?? 0;
+      const metricsParts = [
+        `${area.fileCount} files`,
+        area.testFileCount > 0 ? `${area.testFileCount} tests` : null,
+        area.routeCount > 0 ? `${area.routeCount} routes` : null,
+        area.entityCount > 0 ? `${area.entityCount} entities` : null,
+        linkCount > 0 ? `${linkCount} links` : null,
+      ].filter(Boolean).join(' · ');
       return <g
         key={area.id}
-        className={`module-map-node ${selectedAreaId === area.id ? 'selected' : ''}`}
+        className={`module-map-node ${isSelected ? 'selected' : ''}`}
+        style={{ opacity: isRelated ? 1 : 0.45 }}
         transform={`translate(${position.x},${position.y})`}
         role="button"
         tabIndex={0}
-        aria-label={`${area.name} module, ${area.fileCount} files`}
+        aria-label={`${area.path} module, ${area.fileCount} files`}
         onClick={() => onSelect(area.id)}
         onKeyDown={event => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -198,9 +253,10 @@ function ModuleMapSvg({
           }
         }}
       >
-        <rect width="242" height="64" rx="8" />
-        <text className="module-map-title" x="13" y="25">{area.name.length > 29 ? `${area.name.slice(0, 26)}…` : area.name}</text>
-        <text className="module-map-meta" x="13" y="46">{area.fileCount} files · {area.routeCount} routes · {area.entityCount} entities</text>
+        <rect width="242" height="76" rx="8" />
+        <text className="module-map-title" x="13" y="23">{area.name.length > 26 ? `${area.name.slice(0, 23)}…` : area.name}</text>
+        <text className="module-map-meta" x="13" y="40" style={{ fill: '#475467' }}>{shortenPath(area.path)}</text>
+        <text className="module-map-meta" x="13" y="58">{metricsParts}</text>
       </g>;
     })}
   </svg>;
@@ -543,6 +599,19 @@ function AnalysisPage() {
     };
   }, [historyOpen]);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
+  const [runningRegression, setRunningRegression] = useState(false);
+  const [regressionLogs, setRegressionLogs] = useState('');
+  const [extractedTestCases, setExtractedTestCases] = useState<Array<{
+    id: string;
+    title: string;
+    description: string;
+    filePath: string;
+    line: number;
+    code: string;
+    result: string;
+  }>>([]);
+  const [testCaseFilter, setTestCaseFilter] = useState('');
+  const [testCaseStatusFilter, setTestCaseStatusFilter] = useState<'all' | 'passed' | 'failed' | 'skipped' | 'not_run'>('all');
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
   const [selectedAreaId, setSelectedAreaId] = useState('');
@@ -639,7 +708,9 @@ function AnalysisPage() {
         setError('');
         if (
           result.status === 'queued' ||
-          result.status === 'running'
+          result.status === 'running' ||
+          result.regressionStatus === 'queued' ||
+          result.regressionStatus === 'running'
         ) {
           timer = window.setTimeout(load, 1500);
         }
@@ -653,6 +724,51 @@ function AnalysisPage() {
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [analysisId]);
+
+  useEffect(() => {
+    if (!analysisId || (analysis?.regressionStatus !== 'queued' && analysis?.regressionStatus !== 'running')) {
+      return;
+    }
+    let active = true;
+    let timer: number | undefined;
+    const pollLogs = async () => {
+      try {
+        const res = await request<{ logs?: string }>(`${apiUrl}/analyses/${analysisId}/regression/logs`);
+        if (!active) return;
+        if (typeof res.logs === 'string') {
+          setRegressionLogs(res.logs);
+        }
+      } catch {
+        // Ignore transient log polling errors while runner starts.
+      }
+      if (active) {
+        timer = window.setTimeout(pollLogs, 1500);
+      }
+    };
+    void pollLogs();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [analysisId, analysis?.regressionStatus]);
+
+  useEffect(() => {
+    if (!analysisId || analysis?.status !== 'completed') {
+      setExtractedTestCases([]);
+      return;
+    }
+    let active = true;
+    request<{ testCases?: typeof extractedTestCases }>(`${apiUrl}/analyses/${analysisId}/test-cases`)
+      .then(res => {
+        if (active && Array.isArray(res.testCases)) {
+          setExtractedTestCases(res.testCases);
+        }
+      })
+      .catch(() => {
+        if (active) setExtractedTestCases([]);
+      });
+    return () => { active = false; };
+  }, [analysisId, analysis?.status, analysis?.regressionStatus]);
 
   useEffect(() => {
     if (!analysis?.summary || !llmConfigs.length) return;
@@ -1168,11 +1284,78 @@ function AnalysisPage() {
                   </div>
                 </section>
                 <section className="panel analysis-card analysis-card-wide">
-                  <div className="panel-head"><div><span className="eyebrow">Verification signals</span><h2>Test files and development notes</h2></div><span>{testFiles.length} test files</span></div>
+                  <div className="panel-head">
+                    <div><span className="eyebrow">Verification signals</span><h2>Test files and baseline regression</h2></div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' || analysis.regressionStatus === 'not_configured' ? 'amber' : 'gray'}`}>
+                        Regression: {analysis.regressionStatus ?? 'pending'}
+                      </span>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={runningRegression || analysis.status !== 'completed' || analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'}
+                        onClick={async () => {
+                          setRunningRegression(true);
+                          setError('');
+                          try {
+                            await request(`${apiUrl}/analyses/${analysis.id}/regression`, { method: 'POST' });
+                            const poll = async () => {
+                              const refreshed = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}`);
+                              setAnalysis(refreshed);
+                              if (refreshed.regressionStatus === 'queued' || refreshed.regressionStatus === 'running') {
+                                window.setTimeout(() => { void poll(); }, 1500);
+                              }
+                            };
+                            void poll();
+                          } catch (reason) {
+                            setError(reason instanceof Error ? reason.message : 'Could not start regression tests.');
+                          } finally {
+                            setRunningRegression(false);
+                          }
+                        }}
+                      >
+                        {analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'
+                          ? 'Running tests…'
+                          : analysis.regressionResults ? 'Re-run regression tests' : 'Run regression tests'}
+                      </button>
+                    </div>
+                  </div>
                   <div className="analysis-card-body">
                     <div className="analysis-test-files">{testFiles.slice(0, 24).map((file: string) => <span className="analysis-tag" key={file}>{file}</span>)}</div>
                     {(report.potential_development_areas ?? []).map((item: string) => <p className="analysis-opportunity" key={item}>{item}</p>)}
-                    <p className="analysis-hint">Coverage is not inferred from test-file names. The analyzer lists test files and configured commands but does not execute tests.</p>
+                    {analysis.regressionError && <div className="inline-notice error" role="alert" style={{ marginTop: '8px' }}>{analysis.regressionError}</div>}
+                    {analysis.regressionResults?.repositories?.length > 0 && <details className="benchmark-evidence" style={{ margin: '10px 0 0' }}>
+                      <summary>Regression test results · {analysis.regressionStatus}</summary>
+                      <div className="reference-execution-evidence" style={{ padding: '10px' }}>
+                        {analysis.regressionResults?.repositories?.map((repoResult: Record<string, any>) => (
+                          <details className="reference-repository-evidence" key={repoResult.repository_id} open>
+                            <summary>{repoResult.repository_id} · {repoResult.status} · {repoResult.environment?.node_version ?? ''} {repoResult.environment?.python_version ?? ''}</summary>
+                            {(['setup', 'build', 'tests'] as const).map(phase => {
+                              const commands = (repoResult[phase] ?? []) as Array<Record<string, any>>;
+                              const phaseStatus = phase === 'setup'
+                                ? repoResult.setup_status
+                                : phase === 'build'
+                                  ? repoResult.build_status
+                                  : repoResult.test_status;
+                              return <section className="reference-command-evidence" key={phase}>
+                                <h4>{phase} · {phaseStatus}</h4>
+                                {commands.length === 0 && <p style={{ color: '#667085' }}>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
+                                {commands.map((command, index) => <details key={`${phase}-${index}`}>
+                                  <summary>
+                                    <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                                    <code>{(command.command ?? []).join(' ')}</code>
+                                    <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                                  </summary>
+                                  {command.error && <p>{command.error}</p>}
+                                  {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                  {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                </details>)}
+                              </section>;
+                            })}
+                          </details>
+                        ))}
+                      </div>
+                    </details>}
                   </div>
                 </section>
               </div>}
@@ -1359,8 +1542,204 @@ function AnalysisPage() {
                   </div>
                 </div>
                 {(summary.test_commands ?? []).length > 0 && <section className="panel analysis-card" style={{ marginBottom: '13px' }}>
-                  <div className="panel-head"><div><span className="eyebrow">Detected runners</span><h2>Test commands</h2></div><span>{(summary.test_commands ?? []).length} detected</span></div>
-                  <div className="analysis-card-body"><div className="tag-list">{(summary.test_commands ?? []).map((cmd: string) => <code className="analysis-tag" key={cmd}>{cmd}</code>)}</div></div>
+                  <div className="panel-head">
+                    <div><span className="eyebrow">Detected runners</span><h2>Test commands & regression run</h2></div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' || analysis.regressionStatus === 'not_configured' ? 'amber' : 'gray'}`}>
+                        {analysis.regressionStatus ?? 'pending'}
+                      </span>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={runningRegression || analysis.status !== 'completed' || analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'}
+                        onClick={async () => {
+                          setRunningRegression(true);
+                          setError('');
+                          try {
+                            await request(`${apiUrl}/analyses/${analysis.id}/regression`, { method: 'POST' });
+                            const poll = async () => {
+                              const refreshed = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}`);
+                              setAnalysis(refreshed);
+                              if (refreshed.regressionStatus === 'queued' || refreshed.regressionStatus === 'running') {
+                                window.setTimeout(() => { void poll(); }, 1500);
+                              }
+                            };
+                            void poll();
+                          } catch (reason) {
+                            setError(reason instanceof Error ? reason.message : 'Could not start regression tests.');
+                          } finally {
+                            setRunningRegression(false);
+                          }
+                        }}
+                      >
+                        {analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'
+                          ? 'Running tests…'
+                          : analysis.regressionResults ? 'Re-run regression tests' : 'Run regression tests'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="analysis-card-body">
+                    <div className="tag-list">{(summary.test_commands ?? []).map((cmd: string) => <code className="analysis-tag" key={cmd}>{cmd}</code>)}</div>
+                    {analysis.regressionError && <div className="inline-notice error" role="alert" style={{ marginTop: '8px' }}>{analysis.regressionError}</div>}
+                    {(analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running') && (
+                      <section className="reference-command-evidence" style={{ marginTop: '10px', padding: '10px', border: '1px solid #e5e9f0', borderRadius: '7px' }}>
+                        <h4>Live execution logs · {analysis.regressionStatus}</h4>
+                        <pre>{regressionLogs || 'Waiting for container output…'}</pre>
+                      </section>
+                    )}
+                    {extractedTestCases.length > 0 && (() => {
+                      const query = testCaseFilter.trim().toLowerCase();
+                      const matchFeature = (tc: { title: string; filePath: string }) => {
+                        if (!activeExistingFeatures.length) return 'General / Repository tests';
+                        const tcLower = `${tc.filePath} ${tc.title}`.toLowerCase();
+                        let bestName = 'General / Unmapped tests';
+                        let bestScore = 0;
+                        for (const feat of activeExistingFeatures) {
+                          const featName = String(feat.name ?? 'Feature');
+                          let score = 0;
+                          const modPath = typeof feat.module_path === 'string' ? feat.module_path.trim().toLowerCase() : '';
+                          if (modPath && (tc.filePath.toLowerCase() === modPath || tc.filePath.toLowerCase().startsWith(`${modPath}/`))) {
+                            score += 10 + Math.min(10, modPath.split('/').length);
+                          }
+                          const evFiles = Array.isArray(feat.evidence_files) ? feat.evidence_files : [];
+                          for (const ev of evFiles) {
+                            if (typeof ev !== 'string') continue;
+                            const evLower = ev.toLowerCase();
+                            const evDir = evLower.includes('/') ? evLower.slice(0, evLower.lastIndexOf('/')) : '';
+                            const evStem = (evLower.split('/').pop() ?? '').replace(/\.[^.]+$/, '');
+                            if (evDir && tc.filePath.toLowerCase().startsWith(`${evDir}/`)) score += 6;
+                            if (evStem.length >= 3 && tc.filePath.toLowerCase().includes(evStem)) score += 8;
+                          }
+                          const nameTokens = featName.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length >= 3);
+                          for (const tok of nameTokens) {
+                            if (tcLower.includes(tok)) score += 4;
+                          }
+                          const keySyms = Array.isArray(feat.key_symbols) ? feat.key_symbols : [];
+                          for (const sym of keySyms) {
+                            const symName = (typeof sym === 'string' ? sym : String(sym?.name ?? '')).toLowerCase();
+                            if (symName.length >= 3 && tcLower.includes(symName)) score += 3;
+                          }
+                          if (score > bestScore) {
+                            bestScore = score;
+                            bestName = featName;
+                          }
+                        }
+                        return bestName;
+                      };
+
+                      const filtered = extractedTestCases.filter(tc =>
+                        (testCaseStatusFilter === 'all' || tc.result === testCaseStatusFilter)
+                        && (!query || tc.title.toLowerCase().includes(query) || tc.filePath.toLowerCase().includes(query) || matchFeature(tc).toLowerCase().includes(query)),
+                      );
+                      const grouped = new Map<string, typeof filtered>();
+                      for (const tc of filtered) {
+                        const featureName = matchFeature(tc);
+                        const list = grouped.get(featureName) ?? [];
+                        list.push(tc);
+                        grouped.set(featureName, list);
+                      }
+                      const groups = Array.from(grouped.entries()).sort((a, b) => {
+                        if (a[0] === 'General / Unmapped tests') return 1;
+                        if (b[0] === 'General / Unmapped tests') return -1;
+                        return b[1].length - a[1].length;
+                      });
+
+                      const passedCount = extractedTestCases.filter(c => c.result === 'passed').length;
+                      const failedCount = extractedTestCases.filter(c => c.result === 'failed').length;
+                      const skippedCount = extractedTestCases.filter(c => c.result === 'skipped').length;
+                      return <details className="benchmark-evidence" style={{ margin: '10px 0 0' }} open>
+                        <summary>Test cases by existing feature ({extractedTestCases.length} across {groups.length} features) · {passedCount} passed · {failedCount} failed · {skippedCount} skipped</summary>
+                        <div style={{ padding: '10px 12px', display: 'grid', gap: '8px' }}>
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                            <input
+                              type="search"
+                              placeholder="Filter by feature, test title, or file"
+                              value={testCaseFilter}
+                              onChange={event => setTestCaseFilter(event.target.value)}
+                              style={{ flex: 1, minWidth: '220px' }}
+                            />
+                            <select
+                              value={testCaseStatusFilter}
+                              onChange={event => setTestCaseStatusFilter(event.target.value as any)}
+                            >
+                              <option value="all">All results ({extractedTestCases.length})</option>
+                              <option value="passed">Passed ({passedCount})</option>
+                              <option value="failed">Failed ({failedCount})</option>
+                              <option value="skipped">Skipped ({skippedCount})</option>
+                              <option value="not_run">Not run</option>
+                            </select>
+                          </div>
+                          <div style={{ maxHeight: '520px', overflowY: 'auto', display: 'grid', gap: '8px' }}>
+                            {groups.map(([featureName, cases]) => {
+                              const fPassed = cases.filter(c => c.result === 'passed').length;
+                              const fFailed = cases.filter(c => c.result === 'failed').length;
+                              const fSkipped = cases.filter(c => c.result === 'skipped').length;
+                              return <details key={featureName} className="reference-repository-evidence" open={groups.length <= 4}>
+                                <summary style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <span>{featureName}</span>
+                                  <span className="analysis-tag">{cases.length} test cases</span>
+                                  {fPassed > 0 && <span className="status green">{fPassed} passed</span>}
+                                  {fFailed > 0 && <span className="status amber">{fFailed} failed</span>}
+                                  {fSkipped > 0 && <span className="status gray">{fSkipped} skipped</span>}
+                                </summary>
+                                <div style={{ padding: '8px', display: 'grid', gap: '6px' }}>
+                                  {cases.slice(0, 120).map(tc => (
+                                    <details key={tc.id} style={{ border: '1px solid #e5e9f0', borderRadius: '6px', padding: '6px 10px', background: '#fff' }}>
+                                      <summary style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px' }}>
+                                        <span className={`status ${tc.result === 'passed' ? 'green' : tc.result === 'failed' ? 'amber' : 'gray'}`}>{tc.result}</span>
+                                        <strong style={{ color: '#344054' }}>{tc.title}</strong>
+                                        <code style={{ marginLeft: 'auto', color: '#667085', fontSize: '11px' }}>{tc.filePath}:{tc.line}</code>
+                                      </summary>
+                                      <div className="reference-command-evidence" style={{ marginTop: '8px', padding: '8px 0 0', borderTop: '1px solid #edf0f4' }}>
+                                        <p style={{ color: '#475467', margin: '0 0 6px' }}>
+                                          <strong>Feature:</strong> {featureName} · <strong>Description:</strong> {tc.description} · <strong>Result:</strong> {tc.result}
+                                        </p>
+                                        <pre>{tc.code}</pre>
+                                      </div>
+                                    </details>
+                                  ))}
+                                  {cases.length > 120 && <p className="analysis-hint" style={{ margin: '4px 0 0' }}>Showing first 120 of {cases.length} test cases in this feature. Use the filter above to narrow down.</p>}
+                                </div>
+                              </details>;
+                            })}
+                            {groups.length === 0 && <p className="analysis-hint" style={{ margin: '4px 0 0' }}>No test cases match this filter.</p>}
+                          </div>
+                        </div>
+                      </details>;
+                    })()}
+                    {analysis.regressionResults?.repositories?.length > 0 && <details className="benchmark-evidence" style={{ margin: '10px 0 0' }} open>
+                      <summary>Regression test results · {analysis.regressionStatus}</summary>
+                      <div className="reference-execution-evidence" style={{ padding: '10px' }}>
+                        {analysis.regressionResults?.repositories?.map((repoResult: Record<string, any>) => (
+                          <details className="reference-repository-evidence" key={repoResult.repository_id} open>
+                            <summary>{repoResult.repository_id} · {repoResult.status} · {repoResult.environment?.node_version ?? ''} {repoResult.environment?.python_version ?? ''}</summary>
+                            {(['setup', 'build', 'tests'] as const).map(phase => {
+                              const commands = (repoResult[phase] ?? []) as Array<Record<string, any>>;
+                              const phaseStatus = phase === 'setup'
+                                ? repoResult.setup_status
+                                : phase === 'build'
+                                  ? repoResult.build_status
+                                  : repoResult.test_status;
+                              return <section className="reference-command-evidence" key={phase}>
+                                <h4>{phase} · {phaseStatus}</h4>
+                                {commands.length === 0 && <p style={{ color: '#667085' }}>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
+                                {commands.map((command, index) => <details key={`${phase}-${index}`}>
+                                  <summary>
+                                    <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                                    <code>{(command.command ?? []).join(' ')}</code>
+                                    <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                                  </summary>
+                                  {command.error && <p>{command.error}</p>}
+                                  {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                  {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                </details>)}
+                              </section>;
+                            })}
+                          </details>
+                        ))}
+                      </div>
+                    </details>}
+                  </div>
                 </section>}
                 {testFiles.length ? <div className="file-explorer-layout">
                   <section className="panel file-tree-panel">
@@ -1421,7 +1800,11 @@ function AnalysisPage() {
                       : <div className="empty-state compact">No modules or README areas are available for this snapshot.</div>}
                     {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the file structure tab to browse all folders.</p>}
                     {!moduleConnections.length && <p className="analysis-hint">No cross-module calls were statically resolved for this snapshot.</p>}
-                    <div className="module-map-legend"><span><i className="containment-key" />Folder containment</span><span><i className="dependency-key" />Resolved cross-module calls</span></div>
+                    <div className="module-map-legend">
+                      <span><i style={{ borderColor: '#4f46e5' }} />Outgoing calls (from selected)</span>
+                      <span><i style={{ borderColor: '#0d9488' }} />Incoming callers (to selected)</span>
+                      <span><i />Other cross-module calls</span>
+                    </div>
                   </div>
                   <aside className="panel module-map-details">
                     {selectedArea ? <>
@@ -1430,7 +1813,20 @@ function AnalysisPage() {
                       <code>{selectedArea.path}</code>
                       <div className="module-detail-metrics"><span><b>{selectedArea.fileCount}</b> files</span><span><b>{selectedArea.testFileCount}</b> tests</span><span><b>{selectedArea.routeCount}</b> routes</span></div>
                       <h4>Resolved relationships</h4>
-                      {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => <div className="analysis-reference" key={`${edge.source}-${edge.target}`}><strong>{edge.source === selectedArea.id ? 'Calls' : 'Called by'}</strong><code>{edge.source === selectedArea.id ? edge.target : edge.source} · {edge.calls}</code></div>)}
+                      {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => {
+                        const peerId = edge.source === selectedArea.id ? edge.target : edge.source;
+                        const isOut = edge.source === selectedArea.id;
+                        return <button
+                          type="button"
+                          className="analysis-reference"
+                          key={`${edge.source}-${edge.target}`}
+                          onClick={() => setSelectedAreaId(peerId)}
+                          style={{ width: '100%', textAlign: 'left', background: 'transparent', border: 'none', cursor: 'pointer', padding: '6px 0' }}
+                        >
+                          <strong style={{ color: isOut ? '#4f46e5' : '#0d9488' }}>{isOut ? 'Calls →' : '← Called by'}</strong>
+                          <code>{peerId} · {edge.calls} calls</code>
+                        </button>;
+                      })}
                       {!moduleConnections.some(edge => edge.source === selectedArea.id || edge.target === selectedArea.id) && <p>No cross-module call edge was resolved for this area.</p>}
                     </> : <p>Select a module node to inspect its evidence.</p>}
                   </aside>

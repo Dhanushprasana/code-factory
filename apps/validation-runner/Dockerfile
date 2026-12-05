@@ -1,4 +1,4 @@
- FROM node:22-bookworm-slim
+ FROM node:24-bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -44,6 +44,8 @@ RUN corepack enable \
     && python3 -m venv /opt/runner-venv --system-site-packages \
     && /opt/runner-venv/bin/pip install --no-cache-dir -r /tmp/runner-requirements.txt
 
+WORKDIR /workspace
+RUN chown node:node /workspace
 WORKDIR /runner
 COPY apps/validation-runner/app.py ./app.py
 COPY apps/validation-runner/test_app.py ./test_app.py

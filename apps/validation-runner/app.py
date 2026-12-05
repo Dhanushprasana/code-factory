@@ -42,6 +42,27 @@ ALLOWED_EXECUTABLES = {
 MAX_COMMANDS_PER_PHASE = 40
 MAX_ARGUMENT_LENGTH = 512
 MAX_LOG_BYTES = 16_384
+MAX_TEST_LOG_BYTES = 131_072
+MAX_LIVE_LOG_BYTES = 65_536
+_LIVE_LOGS: dict[str, bytearray] = {}
+_LIVE_LOG_LOCK = threading.Lock()
+
+
+def _init_live_log(reference_id: str) -> None:
+    with _LIVE_LOG_LOCK:
+        if len(_LIVE_LOGS) >= 20:
+            oldest = next(iter(_LIVE_LOGS))
+            _LIVE_LOGS.pop(oldest, None)
+        _LIVE_LOGS[reference_id] = bytearray()
+
+
+def _append_live_log(reference_id: str | None, chunk: bytes | str | None) -> None:
+    if not reference_id or not chunk:
+        return
+    data = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
+    with _LIVE_LOG_LOCK:
+        buf = _LIVE_LOGS.setdefault(reference_id, bytearray())
+        _append_bounded(buf, data, max_bytes=MAX_LIVE_LOG_BYTES)
 MAX_PATCH_BYTES = 8 * 1024 * 1024
 MAX_WORKSPACE_BYTES = int(os.getenv("VALIDATION_MAX_WORKSPACE_BYTES", str(512 * 1024 * 1024)))
 MAX_WORKSPACE_FILES = int(os.getenv("VALIDATION_MAX_WORKSPACE_FILES", "50000"))
@@ -61,6 +82,7 @@ class RepositoryPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repository_id: str
+    source_path: str | None = None
     setup_commands: list[CommandSpec] = Field(default_factory=list, max_length=MAX_COMMANDS_PER_PHASE)
     build_commands: list[CommandSpec] = Field(default_factory=list, max_length=MAX_COMMANDS_PER_PHASE)
     test_commands: list[CommandSpec] = Field(default_factory=list, max_length=MAX_COMMANDS_PER_PHASE)
@@ -152,11 +174,23 @@ def _validate_harbor_request(request: AgentExecutionRequest) -> None:
         raise HTTPException(status_code=400, detail="A valid Harbor model name is required.")
 
 
-def _workspace_path(reference_id: str, repository_id: str) -> Path:
+def _workspace_path(reference_id: str, repository_id: str, source_path: str | None = None) -> Path:
     if not REFERENCE_ID_PATTERN.fullmatch(reference_id):
         raise HTTPException(status_code=400, detail="The reference identifier is invalid.")
     if not REPOSITORY_ID_PATTERN.fullmatch(repository_id):
         raise HTTPException(status_code=400, detail="The repository identifier is invalid.")
+    if source_path is not None:
+        candidate = Path(source_path)
+        if candidate.is_symlink():
+            raise HTTPException(status_code=400, detail="The repository source path cannot be a symbolic link.")
+        resolved_candidate = candidate.resolve()
+        allowed_roots = (
+            (ARTIFACT_ROOT / "repositories").resolve(),
+            (ARTIFACT_ROOT / "reference-workspaces").resolve(),
+        )
+        if not any(root in resolved_candidate.parents for root in allowed_roots) or not resolved_candidate.is_dir():
+            raise HTTPException(status_code=400, detail="The repository source path is outside allowed storage roots.")
+        return resolved_candidate
     workspace_root = ARTIFACT_ROOT / "reference-workspaces" / reference_id / "repositories"
     repository_path = workspace_root / repository_id
     if repository_path.is_symlink():
@@ -196,16 +230,26 @@ def _agent_workspace_path(execution_id: str, repository_id: str) -> Path:
     return resolved_path
 
 
-def _archive_workspace(repository_path: Path) -> bytes:
+def _archive_workspace(
+    repository_path: Path,
+    *,
+    skip_symlinks: bool = False,
+    skip_dirs: set[str] | None = None,
+) -> bytes:
     buffer = io.BytesIO()
     file_count = 0
     total_bytes = 0
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for current_root, directories, filenames in os.walk(repository_path, followlinks=False):
             root = Path(current_root)
+            if skip_dirs:
+                directories[:] = [name for name in directories if name not in skip_dirs]
             for name in list(directories):
                 source = root / name
                 if source.is_symlink():
+                    if skip_symlinks:
+                        directories.remove(name)
+                        continue
                     raise HTTPException(status_code=400, detail="The review workspace contains a symbolic link.")
                 file_count += 1
                 if file_count > MAX_WORKSPACE_FILES:
@@ -219,6 +263,8 @@ def _archive_workspace(repository_path: Path) -> bytes:
             for name in filenames:
                 source = root / name
                 if source.is_symlink() or not source.is_file():
+                    if skip_symlinks and source.is_symlink():
+                        continue
                     raise HTTPException(status_code=400, detail="The review workspace contains an unsupported file.")
                 total_bytes += source.stat().st_size
                 file_count += 1
@@ -604,7 +650,14 @@ def _append_bounded(current: bytearray, chunk: bytes, max_bytes: int = MAX_LOG_B
     return truncated
 
 
-def _run_command(container, command: CommandSpec, phase: str, repository_id: str, venv_path: str) -> dict:
+def _run_command(
+    container,
+    command: CommandSpec,
+    phase: str,
+    repository_id: str,
+    venv_path: str,
+    reference_id: str | None = None,
+) -> dict:
     _validate_command(command)
     command_args = command.args
     if command_args[0] == "pnpm":
@@ -615,6 +668,8 @@ def _run_command(container, command: CommandSpec, phase: str, repository_id: str
     stderr = bytearray()
     stdout_truncated = False
     stderr_truncated = False
+    max_phase_bytes = MAX_TEST_LOG_BYTES if phase in ("public_test", "hidden_test", "test") else MAX_LOG_BYTES
+    _append_live_log(reference_id, f"\n=== [{phase}] {' '.join(command.args)} ===\n")
     command_id = None
     try:
         created = container.client.api.exec_create(
@@ -629,8 +684,10 @@ def _run_command(container, command: CommandSpec, phase: str, repository_id: str
                 "CI": "true",
                 "HOME": "/tmp",
                 "TMPDIR": "/tmp",
-                "NPM_CONFIG_CACHE": "/tmp/npm-cache",
-                "PIP_CACHE_DIR": "/tmp/pip-cache",
+                "XDG_CACHE_HOME": "/workspace/.forgebench-cache",
+                "XDG_DATA_HOME": "/workspace/.forgebench-data",
+                "NPM_CONFIG_CACHE": "/workspace/.forgebench-cache/npm",
+                "PIP_CACHE_DIR": "/workspace/.forgebench-cache/pip",
                 "COREPACK_ENABLE_PROJECT_SPEC": "0",
                 "COREPACK_HOME": "/home/node/.cache/corepack",
                 "PATH": f"{venv_path}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -639,8 +696,10 @@ def _run_command(container, command: CommandSpec, phase: str, repository_id: str
         command_id = created["Id"]
         for output in container.client.api.exec_start(command_id, stream=True, demux=True):
             out_chunk, err_chunk = output
-            stdout_truncated = _append_bounded(stdout, out_chunk) or stdout_truncated
-            stderr_truncated = _append_bounded(stderr, err_chunk) or stderr_truncated
+            _append_live_log(reference_id, out_chunk)
+            _append_live_log(reference_id, err_chunk)
+            stdout_truncated = _append_bounded(stdout, out_chunk, max_bytes=max_phase_bytes) or stdout_truncated
+            stderr_truncated = _append_bounded(stderr, err_chunk, max_bytes=max_phase_bytes) or stderr_truncated
         exit_code = container.client.api.exec_inspect(command_id)["ExitCode"]
         status = "passed" if exit_code == 0 else "failed"
         error = None
@@ -915,8 +974,12 @@ def _phase_status(results: list[dict], no_commands: str = "not_configured") -> s
 
 
 def _run_repository(client, request: ExecutionRequest, repository: RepositoryPlan, allow_network: bool) -> dict:
-    repository_path = _workspace_path(request.reference_id, repository.repository_id)
-    archive = _archive_workspace(repository_path)
+    repository_path = _workspace_path(request.reference_id, repository.repository_id, repository.source_path)
+    archive = _archive_workspace(
+        repository_path,
+        skip_symlinks=bool(repository.source_path),
+        skip_dirs={".git", "node_modules"} if repository.source_path else None,
+    )
     container = None
     workspace_volume = None
     network = None
@@ -931,11 +994,6 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
         workspace_volume = client.volumes.create(
             name=f"forgebench-validation-workspace-{uuid4().hex}",
             driver="local",
-            driver_opts={
-                "type": "tmpfs",
-                "device": "tmpfs",
-                "o": "size=4294967296,uid=1000,gid=1000,mode=1777",
-            },
             labels={"forgebench.reference_id": request.reference_id, "forgebench.validation": "true"},
         )
         container = client.containers.create(
@@ -949,10 +1007,10 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
             security_opt=["no-new-privileges:true"],
             pids_limit=512,
             mem_limit="6g",
-            memswap_limit="6g",
+            memswap_limit="8g",
             nano_cpus=2_000_000_000,
             tmpfs={
-                "/tmp": "rw,nosuid,nodev,exec,size=3221225472,mode=1777",
+                "/tmp": "rw,nosuid,nodev,exec,size=1073741824,mode=1777",
             },
             mounts=[Mount(target="/workspace", source=workspace_volume.name, type="volume")],
             environment={
@@ -979,7 +1037,7 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
         venv_path = "/workspace/.venv/bin"
         setup_failed = False
         for command in repository.setup_commands:
-            result = _run_command(container, command, "setup", repository.repository_id, venv_path)
+            result = _run_command(container, command, "setup", repository.repository_id, venv_path, request.reference_id)
             setup_results.append(result)
             if result["status"] != "passed":
                 setup_failed = True
@@ -998,14 +1056,14 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
             hidden_test_results = _blocked_commands(repository.hidden_test_commands, "hidden_test")
         else:
             for command in repository.build_commands:
-                build_results.append(_run_command(container, command, "build", repository.repository_id, venv_path))
+                build_results.append(_run_command(container, command, "build", repository.repository_id, venv_path, request.reference_id))
             for command in public_commands:
                 public_test_results.append(
-                    _run_command(container, command, "public_test", repository.repository_id, venv_path)
+                    _run_command(container, command, "public_test", repository.repository_id, venv_path, request.reference_id)
                 )
             for command in repository.hidden_test_commands:
                 hidden_test_results.append(
-                    _run_command(container, command, "hidden_test", repository.repository_id, venv_path)
+                    _run_command(container, command, "hidden_test", repository.repository_id, venv_path, request.reference_id)
                 )
 
         test_results = public_test_results + hidden_test_results
@@ -1077,6 +1135,17 @@ def health():
     return {"status": "ok", "image": VALIDATION_IMAGE}
 
 
+@app.get("/execute/{reference_id}/logs")
+def get_execution_logs(reference_id: str, authorization: str | None = Header(default=None)):
+    _authorize(authorization)
+    if not REFERENCE_ID_PATTERN.fullmatch(reference_id):
+        raise HTTPException(status_code=400, detail="The reference identifier is invalid.")
+    with _LIVE_LOG_LOCK:
+        buf = _LIVE_LOGS.get(reference_id)
+        logs = buf.decode("utf-8", errors="replace") if buf is not None else ""
+    return {"reference_id": reference_id, "logs": logs}
+
+
 @app.post("/execute")
 def execute(request: ExecutionRequest, authorization: str | None = Header(default=None)):
     _authorize(authorization)
@@ -1096,6 +1165,8 @@ def execute(request: ExecutionRequest, authorization: str | None = Header(defaul
 
     server_allows_network = os.getenv("VALIDATION_ALLOW_NETWORK", "false").lower() == "true"
     allow_network = request.allow_network and server_allows_network
+    _init_live_log(request.reference_id)
+    _append_live_log(request.reference_id, f"Starting isolated container ({VALIDATION_IMAGE})...\n")
     client = _client()
     try:
         client.images.get(VALIDATION_IMAGE)
