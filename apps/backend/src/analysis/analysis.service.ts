@@ -770,6 +770,21 @@ export class AnalysisService {
     };
   }
 
+  async getLiveBrowserState(analysisId: string) {
+    const serviceUrl = this.config.get<string>('AI_SERVICE_URL') ?? 'http://127.0.0.1:8000';
+    try {
+      const response = await fetch(`${serviceUrl}/api/v1/analyze/live/${encodeURIComponent(analysisId)}`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!response.ok) {
+        return { operation_id: analysisId, available: false, status: 'idle' };
+      }
+      return await response.json();
+    } catch {
+      return { operation_id: analysisId, available: false, status: 'idle' };
+    }
+  }
+
   private toAnalysisSummary(analysis: RepositoryAnalysisEntity) {
     return {
       id: analysis.id,

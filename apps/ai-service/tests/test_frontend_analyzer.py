@@ -66,8 +66,14 @@ def test_analyze_frontend_with_playwright_records_cursor_trace(tmp_path: Path, m
         def move(self, x: float, y: float, steps: int = 1) -> None:
             mouse_moves.append((x, y))
 
+        def click(self, x: float, y: float) -> None:
+            return None
+
     class FakePage:
         mouse = FakeMouse()
+
+        def wait_for_timeout(self, ms: int) -> None:
+            return None
 
         def add_init_script(self, script: str) -> None:
             init_scripts.append(script)
@@ -85,6 +91,8 @@ def test_analyze_frontend_with_playwright_records_cursor_trace(tmp_path: Path, m
             eval_calls.append((script, arg))
             if "document.querySelectorAll('header" in script:
                 return ["main:Dashboard", "h1:Dashboard"]
+            if "document.querySelectorAll('a[href]')" in script:
+                return ["/settings"]
             if "getBoundingClientRect" in script:
                 return [{
                     "tag": "button",
@@ -132,17 +140,21 @@ def test_analyze_frontend_with_playwright_records_cursor_trace(tmp_path: Path, m
 
     assert result["has_frontend"] is True
     assert result["runtime_status"] == "completed"
+    assert result["dom_crawler_enabled"] is True
     assert result["cursor_enabled"] is True
     assert result["page_title"] == "Sample FE"
     assert MOVING_CURSOR_INIT_SCRIPT in init_scripts
-    assert mouse_moves == [(120, 64)]
-    assert result["cursor_trace"] == [{
-        "action": "move",
+    assert len(result["crawled_pages"]) >= 2
+    assert [p["path"] for p in result["crawled_pages"]] == ["/", "/dashboard", "/settings"]
+    assert mouse_moves[0] == (120, 64)
+    assert result["cursor_trace"][0] == {
+        "page_path": "/",
+        "action": "click",
         "selector": "#run-btn",
         "x": 120,
         "y": 64,
-        "label": "Run",
-    }]
+        "label": "Click: Run",
+    }
     assert any("interactions.spec.ts" in s["test_file_suggestion"] for s in result["recommended_playwright_scenarios"])
 
 

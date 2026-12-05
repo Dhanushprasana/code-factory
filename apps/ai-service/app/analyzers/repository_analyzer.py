@@ -1307,6 +1307,7 @@ def analyze_repository(
     snapshot_id: str,
     commit_sha: str,
     ecosystem: str,
+    operation_id: str | None = None,
 ) -> dict[str, Any]:
     root = Path(repository_path).resolve(strict=True)
     if not root.is_dir():
@@ -1556,7 +1557,11 @@ def analyze_repository(
         warnings.append("Test files were found, but no configured test command was detected.")
 
     frontend_targets = detect_frontend_targets(root, files)
-    frontend_analysis = analyze_frontend_with_playwright_sync(root, frontend_targets)
+    frontend_analysis = analyze_frontend_with_playwright_sync(
+        root,
+        frontend_targets,
+        operation_id=operation_id,
+    )
     for fe_warning in frontend_analysis.get("warnings", []):
         if fe_warning not in warnings:
             warnings.append(fe_warning)

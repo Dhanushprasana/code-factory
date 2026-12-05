@@ -29,6 +29,11 @@ export class AnalysisController {
     return this.analysisService.getSummary(analysisId);
   }
 
+  @Get('analyses/:id/live-browser')
+  getLiveBrowserState(@Param('id') analysisId: string) {
+    return this.analysisService.getLiveBrowserState(analysisId);
+  }
+
   @Get('analyses/:id/graph')
   getGraph(@Param('id') analysisId: string) {
     return this.analysisService.getGraph(analysisId);

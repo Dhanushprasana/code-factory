@@ -10,6 +10,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ai_service")
 
+from app.analyzers.frontend_analyzer import get_live_fe_analysis_state
 from app.analyzers.repository_analyzer import (
     ANALYZER_VERSION,
     analyze_repository as scan_repository,
@@ -104,6 +105,7 @@ def analyze_repository(request: AnalysisRequest) -> AnalysisResponse:
             snapshot_id=request.snapshot_id,
             commit_sha=request.commit_sha,
             ecosystem=request.ecosystem,
+            operation_id=request.operation_id or request.snapshot_id,
         )
     except (FileNotFoundError, NotADirectoryError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -116,6 +118,14 @@ def analyze_repository(request: AnalysisRequest) -> AnalysisResponse:
         artifact_refs=[],
         warnings=result["warnings"],
     )
+
+
+@app.get("/api/v1/analyze/live/{operation_id}")
+def get_live_analysis_browser(operation_id: str) -> dict:
+    state = get_live_fe_analysis_state(operation_id)
+    if state is None:
+        return {"operation_id": operation_id, "available": False, "status": "idle"}
+    return state
 
 
 @app.post("/api/v1/embeddings", response_model=EmbeddingResponse)

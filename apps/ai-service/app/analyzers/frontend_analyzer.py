@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+from collections import deque
+import base64
 import functools
 import http.server
 import json
 import os
 import re
+import shutil
 import socketserver
+import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 FRONTEND_DEPENDENCIES = {
     "react": "React",
@@ -238,6 +244,71 @@ export async function moveCursorAndClick(page: Page, locator: Locator, label?: s
 """
 
 
+LIVE_FE_ANALYSIS_STATE: dict[str, dict[str, Any]] = {}
+MAX_LIVE_FE_STATES = 20
+
+
+def get_live_fe_analysis_state(operation_id: str) -> dict[str, Any] | None:
+    return LIVE_FE_ANALYSIS_STATE.get(operation_id)
+
+
+def _update_live_state(operation_id: str | None, **fields: Any) -> None:
+    if not operation_id:
+        return
+    if operation_id not in LIVE_FE_ANALYSIS_STATE and len(LIVE_FE_ANALYSIS_STATE) >= MAX_LIVE_FE_STATES:
+        oldest_key = next(iter(LIVE_FE_ANALYSIS_STATE))
+        LIVE_FE_ANALYSIS_STATE.pop(oldest_key, None)
+    entry = LIVE_FE_ANALYSIS_STATE.setdefault(operation_id, {
+        "operation_id": operation_id,
+        "available": True,
+        "status": "initializing",
+        "current_path": "/",
+        "screenshot_b64": None,
+        "cursor": None,
+        "viewport": {"width": 1280, "height": 800},
+        "cursor_trace": [],
+        "crawled_pages": [],
+        "generated_test_preview": "",
+    })
+    entry.update(fields)
+
+
+def build_live_playwright_preview(
+    fe_name: str,
+    crawled_pages: list[dict[str, Any]],
+    cursor_trace: list[dict[str, Any]],
+) -> str:
+    lines = [
+        "import { expect, test } from '@playwright/test';",
+        "import { attachMovingCursor, moveCursorAndClick } from './playwright-cursor';",
+        "",
+        f"test.describe('{fe_name} FE E2E', () => {{",
+        "  test.beforeEach(async ({ page }) => {",
+        "    await attachMovingCursor(page);",
+        "  });",
+        "",
+    ]
+    pages_to_render = crawled_pages or [{"path": "/", "title": fe_name}]
+    for pg in pages_to_render:
+        path = pg.get("path") or "/"
+        steps = [s for s in cursor_trace if s.get("page_path", "/") == path]
+        lines.append(f"  test('crawls and interacts on {path}', async ({{ page }}) => {{")
+        lines.append(f"    await page.goto('{path}');")
+        lines.append("    await expect(page.locator('body')).toBeVisible();")
+        for step in steps:
+            sel = str(step.get("selector", "")).replace("'", "\\'")
+            lbl = str(step.get("label", "element")).replace("'", "\\'")
+            if step.get("action") == "fill":
+                val = str(step.get("value", "Sample input")).replace("'", "\\'")
+                lines.append(f"    await page.locator('{sel}').first().fill('{val}');")
+            else:
+                lines.append(f"    await moveCursorAndClick(page, page.locator('{sel}').first(), '{lbl}');")
+        lines.append("  });")
+        lines.append("")
+    lines.append("});")
+    return "\n".join(lines)
+
+
 def _relative_posix(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
@@ -382,6 +453,54 @@ def _start_static_server(directory: Path) -> tuple[socketserver.TCPServer, int]:
     return server, port
 
 
+def _is_raw_bundler_html(html_path: Path) -> bool:
+    try:
+        text = html_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return bool(re.search(r'<script[^>]+src=["\']/?src/[^"\']+\.(ts|tsx|jsx|vue|svelte)["\']', text, re.I))
+
+
+def _build_fe_in_temp_dir(pkg_dir: Path, primary: dict[str, Any]) -> tuple[Path | None, tempfile.TemporaryDirectory[str] | None]:
+    """Build an unbuilt FE project (e.g. Vite/React) in a temp dir since repo storage may be read-only."""
+    if not shutil.which("npm") or not (pkg_dir / "package.json").is_file():
+        return None, None
+    tmp_dir = tempfile.TemporaryDirectory(prefix="forgebench-fe-")
+    work_dir = Path(tmp_dir.name) / "app"
+    try:
+        shutil.copytree(
+            pkg_dir,
+            work_dir,
+            ignore=shutil.ignore_patterns(".git", "node_modules", ".next", ".turbo", "dist", "build"),
+        )
+        subprocess.run(
+            ["npm", "install", "--no-audit", "--no-fund"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        if primary.get("build_command"):
+            subprocess.run(
+                ["npm", "run", "build"],
+                cwd=str(work_dir),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+            )
+        for candidate in ("dist", "build", "out"):
+            candidate_dir = work_dir / candidate
+            if (candidate_dir / "index.html").is_file():
+                return candidate_dir, tmp_dir
+    except Exception:
+        tmp_dir.cleanup()
+        return None, None
+    tmp_dir.cleanup()
+    return None, None
+
+
 def _build_recommended_scenarios(
     target: dict[str, Any],
     interactive_elements: list[dict[str, Any]],
@@ -400,17 +519,25 @@ def _build_recommended_scenarios(
         ],
     })
 
-    for elem in interactive_elements[:6]:
+    for elem in interactive_elements:
         role = elem.get("role") or elem.get("tag") or "element"
-        label = elem.get("text") or elem.get("aria_label") or elem.get("selector")
+        tag = elem.get("tag") or "element"
+        page_path = elem.get("page_path") or routes[0]
+        label = elem.get("text") or elem.get("aria_label") or elem.get("placeholder") or elem.get("selector")
+        action_step = (
+            f"Fill or select {role} ({label})"
+            if tag in {"input", "textarea", "select"}
+            else f"Click {role} ({label})"
+        )
         scenarios.append({
-            "name": f"Interact with {role}: {label}"[:100],
+            "name": f"[{page_path}] Interact with {role}: {label}"[:110],
             "test_file_suggestion": f"{fe_path.rstrip('/')}/e2e/interactions.spec.ts" if fe_path != "." else "e2e/interactions.spec.ts",
-            "route": routes[0],
+            "route": page_path,
             "selector": elem.get("selector"),
             "steps": [
+                f"Navigate/open view {page_path} with moving cursor attached",
                 f"Move visual cursor to {elem.get('selector')}",
-                f"Click or fill {role} ({label})",
+                action_step,
                 "Assert expected UI state update without runtime errors",
             ],
         })
@@ -422,13 +549,17 @@ def analyze_frontend_with_playwright_sync(
     targets: list[dict[str, Any]],
     *,
     base_url: str | None = None,
-    max_elements: int = 20,
+    max_elements: int = 500,
+    max_pages: int = 50,
+    operation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Launch headless Chromium via Playwright with moving cursor overlay to inspect FE targets."""
+    """Launch headless Chromium DOM crawler via Playwright with moving cursor overlay to inspect FE targets."""
     if not targets:
         return {
             "has_frontend": False,
             "runtime_status": "skipped",
+            "dom_crawler_enabled": False,
+            "crawled_pages": [],
             "targets": [],
             "cursor_enabled": False,
             "cursor_trace": [],
@@ -443,6 +574,7 @@ def analyze_frontend_with_playwright_sync(
     warnings: list[str] = []
     interactive_elements: list[dict[str, Any]] = []
     cursor_trace: list[dict[str, Any]] = []
+    crawled_pages: list[dict[str, Any]] = []
     console_errors: list[str] = []
     page_errors: list[str] = []
     page_title = ""
@@ -458,6 +590,8 @@ def analyze_frontend_with_playwright_sync(
         return {
             "has_frontend": True,
             "runtime_status": "unavailable",
+            "dom_crawler_enabled": True,
+            "crawled_pages": [],
             "targets": targets,
             "cursor_enabled": True,
             "cursor_trace": [],
@@ -469,10 +603,22 @@ def analyze_frontend_with_playwright_sync(
         }
 
     server: socketserver.TCPServer | None = None
+    temp_build_dir: tempfile.TemporaryDirectory[str] | None = None
     target_url = base_url
     if not target_url and primary.get("static_entry_dir"):
         serve_dir = (root / primary["static_entry_dir"]).resolve()
         if serve_dir.is_dir() and (serve_dir / "index.html").is_file():
+            if _is_raw_bundler_html(serve_dir / "index.html"):
+                _update_live_state(
+                    operation_id,
+                    status="building",
+                    current_path="/",
+                    generated_test_preview=build_live_playwright_preview(primary.get("name", "app"), [], []),
+                )
+                fe_pkg_dir = (root / primary.get("relative_path", ".")).resolve()
+                built_dir, temp_build_dir = _build_fe_in_temp_dir(fe_pkg_dir, primary)
+                if built_dir is not None:
+                    serve_dir = built_dir
             server, port = _start_static_server(serve_dir)
             target_url = f"http://127.0.0.1:{port}/"
 
@@ -484,6 +630,8 @@ def analyze_frontend_with_playwright_sync(
         return {
             "has_frontend": True,
             "runtime_status": "no_entry_url",
+            "dom_crawler_enabled": True,
+            "crawled_pages": [],
             "targets": targets,
             "cursor_enabled": True,
             "cursor_trace": [],
@@ -509,63 +657,361 @@ def analyze_frontend_with_playwright_sync(
             )
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-            page.goto(target_url, wait_until="domcontentloaded", timeout=15_000)
-            page_title = page.title()
+            origin = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
+            seed_routes = ["/"] + [
+                route for route in (primary.get("routes") or [])
+                if isinstance(route, str) and route.startswith("/") and ":" not in route and "*" not in route
+            ]
+            queue: deque[str] = deque(dict.fromkeys(seed_routes))
+            visited_paths: set[str] = set()
 
-            landmarks = page.evaluate(
-                """() => Array.from(document.querySelectorAll('header, nav, main, footer, h1, h2'))
-                .slice(0, 20)
-                .map(el => `${el.tagName.toLowerCase()}:${(el.textContent || '').trim().slice(0, 40)}`)"""
-            )
+            while queue and len(crawled_pages) < max_pages:
+                current_path = queue.popleft()
+                if current_path in visited_paths:
+                    continue
+                visited_paths.add(current_path)
+                crawl_url = urljoin(target_url, current_path.lstrip("/")) if current_path != "/" else target_url
 
-            elements = page.evaluate(
-                """(limit) => {
+                page.goto(crawl_url, wait_until="domcontentloaded", timeout=15_000)
+                current_title = page.title()
+                if not page_title:
+                    page_title = current_title
+                try:
+                    initial_shot = base64.b64encode(page.screenshot(type="jpeg", quality=60)).decode("ascii")
+                except Exception:
+                    initial_shot = None
+                _update_live_state(
+                    operation_id,
+                    status="crawling",
+                    current_path=current_path,
+                    screenshot_b64=initial_shot,
+                    crawled_pages=list(crawled_pages),
+                    cursor_trace=list(cursor_trace),
+                    generated_test_preview=build_live_playwright_preview(
+                        primary.get("name", "app"),
+                        [*crawled_pages, {"path": current_path, "title": current_title}],
+                        cursor_trace,
+                    ),
+                )
+
+                page_landmarks = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('header, nav, main, footer, h1, h2'))
+                    .slice(0, 20)
+                    .map(el => `${el.tagName.toLowerCase()}:${(el.textContent || '').trim().slice(0, 40)}`)"""
+                )
+                if not landmarks:
+                    landmarks = page_landmarks
+
+                discovered_hrefs = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('a[href]'))
+                    .map(a => a.getAttribute('href') || '')
+                    .filter(Boolean)
+                    .slice(0, 50)"""
+                )
+                links_found: list[str] = []
+                for href in discovered_hrefs:
+                    parsed = urlparse(urljoin(crawl_url, href))
+                    if f"{parsed.scheme}://{parsed.netloc}" == origin:
+                        norm_path = parsed.path or "/"
+                        links_found.append(norm_path)
+                        if norm_path not in visited_paths and norm_path not in queue:
+                            queue.append(norm_path)
+
+                extract_elements_js = """(limit) => {
                   const nodes = Array.from(document.querySelectorAll(
-                    'a[href], button, input, select, textarea, [role="button"], [role="tab"], [data-testid]'
+                    'a[href], button, input, select, textarea, [role="button"], [role="tab"], [role="checkbox"], [data-testid]'
                   ));
                   return nodes.slice(0, limit).map((el, idx) => {
                     const rect = el.getBoundingClientRect();
                     const testId = el.getAttribute('data-testid');
                     const id = el.id;
                     const tag = el.tagName.toLowerCase();
+                    const text = (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+                    const ariaLabel = el.getAttribute('aria-label') || '';
+                    const placeholder = el.getAttribute('placeholder') || '';
+                    const safeText = text.replace(/"/g, '\\\\"');
                     const selector = testId
                       ? `[data-testid="${testId}"]`
                       : id
                         ? `#${id}`
-                        : `${tag}:nth-of-type(${idx + 1})`;
+                        : (tag === 'button' && safeText && safeText.length <= 32)
+                          ? `button:has-text("${safeText}")`
+                          : (placeholder)
+                            ? `${tag}[placeholder="${placeholder.replace(/"/g, '\\\\"')}"]`
+                            : (ariaLabel)
+                              ? `[aria-label="${ariaLabel.replace(/"/g, '\\\\"')}"]`
+                              : `${tag}:nth-of-type(${idx + 1})`;
                     return {
                       tag,
+                      input_type: (el.getAttribute('type') || 'text').toLowerCase(),
                       role: el.getAttribute('role') || tag,
-                      text: (el.textContent || '').trim().slice(0, 60),
-                      aria_label: el.getAttribute('aria-label') || '',
+                      text,
+                      aria_label: ariaLabel,
+                      placeholder,
+                      in_nav: Boolean(el.closest('nav, aside')),
+                      in_modal: Boolean(el.closest('[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i]')),
                       selector,
                       x: Math.round(rect.left + rect.width / 2),
                       y: Math.round(rect.top + rect.height / 2),
                       visible: rect.width > 0 && rect.height > 0,
                     };
                   });
-                }""",
-                max_elements,
-            )
+                }"""
+                elements = page.evaluate(extract_elements_js, max_elements)
 
-            for elem in elements:
-                interactive_elements.append(elem)
-                if elem.get("visible"):
+                seen_spa_views: set[str] = {
+                    "|".join(f"{e['selector']}:{e.get('text', '')}" for e in elements[:12])
+                }
+                seen_modal_sigs: set[str] = set()
+                seen_elem_keys: set[tuple[str, str]] = set()
+                destructive_words = ("delete", "remove", "clear", "reset", "logout", "sign out", "destroy")
+                modal_close_words = ("close", "cancel", "dismiss", "×")
+
+                def _sample_input_value(elem: dict[str, Any]) -> str:
+                    itype = elem.get("input_type", "text")
+                    hint = f"{elem.get('placeholder', '')} {elem.get('aria_label', '')}".lower()
+                    if itype == "email" or "email" in hint:
+                        return "alex@example.com"
+                    if itype == "number":
+                        return "3"
+                    if itype == "date":
+                        return "2026-12-31"
+                    if "search" in hint or itype == "search":
+                        return "design"
+                    return "Review Playwright E2E"
+
+                def _interact_with_element(
+                    elem: dict[str, Any],
+                    view_path: str,
+                    view_title: str,
+                    *,
+                    allow_modal_check: bool = True,
+                ) -> None:
+                    elem_key = (view_path, elem["selector"])
+                    if elem_key not in seen_elem_keys:
+                        seen_elem_keys.add(elem_key)
+                        interactive_elements.append({"page_path": view_path, **elem})
+                    if not elem.get("visible"):
+                        return
+
                     x = elem["x"]
                     y = elem["y"]
-                    label = elem.get("text") or elem.get("aria_label") or elem.get("tag")
-                    page.mouse.move(x, y, steps=6)
-                    page.evaluate(
-                        "([cx, cy, lbl]) => window.__forgebenchCursor?.moveTo(cx, cy, lbl)",
-                        [x, y, label],
-                    )
-                    cursor_trace.append({
-                        "action": "move",
+                    tag = elem.get("tag", "")
+                    itype = elem.get("input_type", "text")
+                    label = elem.get("text") or elem.get("aria_label") or elem.get("placeholder") or tag
+                    action = "move"
+                    filled_val = None
+
+                    page.mouse.move(x, y, steps=16)
+                    if tag in {"input", "textarea"} and itype not in {"hidden", "submit", "button", "file"}:
+                        if itype in {"checkbox", "radio"}:
+                            action = "click"
+                            label = f"Toggle: {label}"
+                            page.evaluate(
+                                "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                                [x, y, label],
+                            )
+                            page.mouse.click(x, y)
+                        else:
+                            filled_val = _sample_input_value(elem)
+                            action = "fill"
+                            label = f"Fill: {filled_val}"
+                            page.evaluate(
+                                "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                                [x, y, label],
+                            )
+                            page.mouse.click(x, y)
+                            try:
+                                page.locator(elem["selector"]).first.fill(filled_val, timeout=2000)
+                            except Exception:
+                                try:
+                                    page.keyboard.type(filled_val)
+                                except Exception:
+                                    pass
+                    elif tag == "select":
+                        action = "select"
+                        label = f"Select: {label}"
+                        page.evaluate(
+                            "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                            [x, y, label],
+                        )
+                        try:
+                            page.locator(elem["selector"]).first.select_option(index=1, timeout=1500)
+                        except Exception:
+                            try:
+                                page.mouse.click(x, y)
+                            except Exception:
+                                pass
+                    elif (
+                        (tag == "button" or elem.get("role") in {"tab", "button"})
+                        and not elem.get("in_nav")
+                        and not any(w in (elem.get("text") or "").lower() for w in destructive_words)
+                    ):
+                        action = "click"
+                        label = f"Click: {label}"
+                        page.evaluate(
+                            "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                            [x, y, label],
+                        )
+                        try:
+                            page.mouse.click(x, y)
+                        except Exception:
+                            pass
+                    else:
+                        page.evaluate(
+                            "([cx, cy, lbl]) => window.__forgebenchCursor?.moveTo(cx, cy, lbl)",
+                            [x, y, label],
+                        )
+
+                    page.wait_for_timeout(550)
+                    trace_entry: dict[str, Any] = {
+                        "page_path": view_path,
+                        "action": action,
                         "selector": elem["selector"],
                         "x": x,
                         "y": y,
                         "label": label,
-                    })
+                    }
+                    if filled_val is not None:
+                        trace_entry["value"] = filled_val
+                    cursor_trace.append(trace_entry)
+                    if operation_id:
+                        try:
+                            shot = base64.b64encode(page.screenshot(type="jpeg", quality=55)).decode("ascii")
+                        except Exception:
+                            shot = None
+                        _update_live_state(
+                            operation_id,
+                            status="crawling",
+                            current_path=view_path,
+                            screenshot_b64=shot,
+                            cursor=trace_entry,
+                            cursor_trace=list(cursor_trace),
+                            generated_test_preview=build_live_playwright_preview(
+                                primary.get("name", "app"),
+                                [*crawled_pages, {"path": view_path, "title": view_title}],
+                                cursor_trace,
+                            ),
+                        )
+
+                    if allow_modal_check and action == "click":
+                        _handle_open_modal_if_any(view_path, view_title)
+
+                def _handle_open_modal_if_any(view_path: str, view_title: str) -> None:
+                    try:
+                        current_dom = page.evaluate(extract_elements_js, max_elements)
+                    except Exception:
+                        return
+                    if not isinstance(current_dom, list):
+                        return
+                    modal_elems = [e for e in current_dom if e.get("in_modal") and e.get("visible")]
+                    if not modal_elems:
+                        return
+                    modal_sig = "|".join(f"{e['selector']}:{e.get('text', '')}" for e in modal_elems)
+                    if modal_sig in seen_modal_sigs:
+                        return
+                    seen_modal_sigs.add(modal_sig)
+                    modal_path = f"{view_path.rstrip('/')}/modal" if view_path != "/" else "/modal"
+
+                    close_btns = [
+                        e for e in modal_elems
+                        if any(w in (e.get("text") or e.get("aria_label") or "").lower() for w in modal_close_words)
+                    ]
+                    primary_modal_elems = [e for e in modal_elems if e not in close_btns]
+                    for m_elem in primary_modal_elems:
+                        _interact_with_element(m_elem, modal_path, f"{view_title} · Modal", allow_modal_check=False)
+                    for c_elem in close_btns[:1]:
+                        _interact_with_element(c_elem, modal_path, f"{view_title} · Modal", allow_modal_check=False)
+
+                def _visit_elements(elems: list[dict[str, Any]], view_path: str, view_title: str) -> None:
+                    # Prioritize modal elements first if a modal is already open
+                    ordered = sorted(elems, key=lambda e: 0 if e.get("in_modal") else 1)
+                    for elem in ordered:
+                        _interact_with_element(elem, view_path, view_title, allow_modal_check=True)
+
+                _visit_elements(elements, current_path, current_title)
+
+                # Smart SPA DOM Crawler: click every safe navigation/tab button to uncover hidden SPA views
+                nav_candidates = [
+                    e for e in elements
+                    if e.get("visible")
+                    and e.get("tag") in {"button", "a"}
+                    and (e.get("in_nav") or e.get("role") in {"tab", "button"})
+                    and not any(w in (e.get("text") or "").lower() for w in destructive_words)
+                ]
+                for nav_btn in nav_candidates:
+                    if len(crawled_pages) >= max_pages:
+                        break
+                    try:
+                        bx, by = nav_btn["x"], nav_btn["y"]
+                        blabel = nav_btn.get("text") or nav_btn.get("aria_label") or "tab"
+                        page.mouse.move(bx, by, steps=10)
+                        page.evaluate(
+                            "([cx, cy, lbl]) => window.__forgebenchCursor?.clickAt(cx, cy, lbl)",
+                            [bx, by, f"Click: {blabel}"],
+                        )
+                        page.mouse.click(bx, by)
+                        page.wait_for_timeout(450)
+                        click_entry = {
+                            "page_path": current_path,
+                            "action": "click",
+                            "selector": nav_btn["selector"],
+                            "x": bx,
+                            "y": by,
+                            "label": f"Click: {blabel}",
+                        }
+                        cursor_trace.append(click_entry)
+                        if operation_id:
+                            try:
+                                click_shot = base64.b64encode(page.screenshot(type="jpeg", quality=55)).decode("ascii")
+                            except Exception:
+                                click_shot = None
+                            _update_live_state(
+                                operation_id,
+                                status="crawling",
+                                current_path=current_path,
+                                screenshot_b64=click_shot,
+                                cursor=click_entry,
+                                cursor_trace=list(cursor_trace),
+                                generated_test_preview=build_live_playwright_preview(
+                                    primary.get("name", "app"),
+                                    crawled_pages,
+                                    cursor_trace,
+                                ),
+                            )
+                        new_elements = page.evaluate(extract_elements_js, max_elements)
+                        view_sig = "|".join(f"{e['selector']}:{e.get('text', '')}" for e in new_elements[:12])
+                        if view_sig and view_sig not in seen_spa_views:
+                            seen_spa_views.add(view_sig)
+                            slug = re.sub(r"[^a-z0-9]+", "-", blabel.lower()).strip("-") or "view"
+                            spa_path = f"/{slug}"
+                            spa_landmarks = page.evaluate(
+                                """() => Array.from(document.querySelectorAll('header, nav, main, footer, h1, h2'))
+                                .slice(0, 20)
+                                .map(el => `${el.tagName.toLowerCase()}:${(el.textContent || '').trim().slice(0, 40)}`)"""
+                            )
+                            new_only = [
+                                e for e in new_elements
+                                if (current_path, e["selector"]) not in seen_elem_keys
+                            ]
+                            _visit_elements(new_only or new_elements, spa_path, blabel)
+                            crawled_pages.append({
+                                "path": spa_path,
+                                "title": f"{current_title} · {blabel}",
+                                "landmarks": spa_landmarks,
+                                "interactive_count": len(new_elements),
+                                "links_found": [],
+                            })
+                    except Exception:
+                        continue
+
+                crawled_pages.append({
+                    "path": current_path,
+                    "title": current_title,
+                    "landmarks": page_landmarks,
+                    "interactive_count": len(elements),
+                    "links_found": sorted(set(links_found))[:20],
+                })
 
             runtime_status = "completed"
             context.close()
@@ -577,19 +1023,37 @@ def analyze_frontend_with_playwright_sync(
         if server is not None:
             server.shutdown()
             server.server_close()
+        if temp_build_dir is not None:
+            temp_build_dir.cleanup()
+
+    generated_preview = build_live_playwright_preview(
+        primary.get("name", "app"),
+        crawled_pages,
+        cursor_trace,
+    )
+    _update_live_state(
+        operation_id,
+        status=runtime_status,
+        crawled_pages=crawled_pages,
+        cursor_trace=cursor_trace,
+        generated_test_preview=generated_preview,
+    )
 
     return {
         "has_frontend": True,
         "runtime_status": runtime_status,
+        "dom_crawler_enabled": True,
         "inspected_url": target_url,
         "page_title": page_title,
         "landmarks": landmarks,
+        "crawled_pages": crawled_pages,
         "targets": targets,
         "cursor_enabled": True,
         "cursor_trace": cursor_trace,
         "interactive_elements": interactive_elements,
         "console_errors": console_errors[:25],
         "page_errors": page_errors[:25],
+        "generated_playwright_preview": generated_preview,
         "recommended_playwright_scenarios": _build_recommended_scenarios(primary, interactive_elements),
         "warnings": warnings,
     }
