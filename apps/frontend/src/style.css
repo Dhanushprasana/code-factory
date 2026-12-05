@@ -474,6 +474,10 @@ button.project-card:hover,.project-card:hover{border-color:#98a2b3;box-shadow:0 
 .harbor-metric-grid .metric-card small.harbor-metric-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:1100px){.harbor-metric-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:650px){.harbor-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.benchmark-score-grid.harbor-cards-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+.benchmark-score-grid.harbor-cards-grid>div{min-width:0}
+@media(max-width:1100px){.benchmark-score-grid.harbor-cards-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:650px){.benchmark-score-grid.harbor-cards-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .agent-results-table{width:100%;border-collapse:collapse;font-size:13px}
 .agent-results-table th{text-align:left;padding:10px 18px;font-size:11px;font-weight:700;letter-spacing:.04em;color:#667085;border-bottom:1px solid #edf0f4;background:#fafbfc}
 .agent-results-table td{padding:12px 18px;color:#344054;border-bottom:1px solid #edf0f4;vertical-align:middle}

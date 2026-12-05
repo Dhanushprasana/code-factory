@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Code2, RefreshCw, Trophy } from 'lucide-react';
+import { Code2, RefreshCw } from 'lucide-react';
 import { useProject } from '../context/ProjectContext';
 
 function formatDurationSeconds(seconds: number): string {
@@ -76,7 +76,6 @@ export function LeaderboardPage({
 }) {
   const navigate = useNavigate();
   const { projects, projectId } = useProject();
-  const [agents, setAgents] = useState<HarborAgentSummary[]>([]);
   const [packages, setPackages] = useState<HarborPackageItem[]>([]);
   const [tasks, setTasks] = useState<LeaderboardTask[]>([]);
   const [runs, setRuns] = useState<HarborRunEntry[]>([]);
@@ -89,13 +88,11 @@ export function LeaderboardPage({
     setError('');
     try {
       const tasksUrl = projectId ? `${apiUrl}/tasks?projectId=${encodeURIComponent(projectId)}` : `${apiUrl}/tasks`;
-      const [agentsRes, packagesRes, runsRes, tasksRes] = await Promise.all([
-        fetch(`${apiUrl}/agents`).then(r => (r.ok ? r.json() : [])),
+      const [packagesRes, runsRes, tasksRes] = await Promise.all([
         fetch(`${apiUrl}/harbor-packages`).then(r => (r.ok ? r.json() : [])),
         fetch(`${apiUrl}/harbor/runs`).then(r => (r.ok ? r.json() : [])),
         fetch(tasksUrl).then(r => (r.ok ? r.json() : [])),
       ]);
-      setAgents(Array.isArray(agentsRes) ? (agentsRes as HarborAgentSummary[]) : []);
       setPackages(Array.isArray(packagesRes) ? (packagesRes as HarborPackageItem[]) : []);
       setRuns(Array.isArray(runsRes) ? (runsRes as HarborRunEntry[]) : []);
       setTasks(Array.isArray(tasksRes) ? (tasksRes as LeaderboardTask[]) : []);
@@ -157,65 +154,6 @@ export function LeaderboardPage({
     }, 3000);
     return () => window.clearInterval(timer);
   }, [runs, apiUrl]);
-
-  const leaderboardRows = useMemo(() => {
-    const byAgent = new Map<string, {
-      agent: HarborAgentSummary;
-      totalRuns: number;
-      passedRuns: number;
-      failedRuns: number;
-      passRate: number;
-      avgScore: number;
-      bestScore: number;
-      avgDuration: number;
-      lastStatus: string;
-      lastRunAt: string | null;
-    }>();
-
-    for (const agent of agents) {
-      const agentRuns = runs.filter(r => r.agentId === agent.id);
-      const completed = agentRuns.filter(r => r.status === 'passed' || r.status === 'failed');
-      const passed = agentRuns.filter(r => r.status === 'passed');
-      const failed = agentRuns.filter(r => r.status === 'failed');
-      const avgScore = completed.length
-        ? Math.round(completed.reduce((acc, r) => acc + r.score, 0) / completed.length)
-        : 0;
-      const bestScore = completed.length
-        ? Math.max(...completed.map(r => r.score))
-        : 0;
-      const passRate = completed.length
-        ? Math.round((passed.length / completed.length) * 100)
-        : 0;
-      const avgDuration = completed.length
-        ? Math.round(completed.reduce((acc, r) => acc + r.durationSeconds, 0) / completed.length)
-        : 0;
-      byAgent.set(agent.id, {
-        agent,
-        totalRuns: agentRuns.length,
-        passedRuns: passed.length,
-        failedRuns: failed.length,
-        passRate,
-        avgScore,
-        bestScore,
-        avgDuration,
-        lastStatus: agentRuns[0]?.status ?? 'not_run',
-        lastRunAt: agentRuns[0]?.startedAt ?? null,
-      });
-    }
-
-    return [...byAgent.values()].sort((a, b) => {
-      if (b.avgScore !== a.avgScore) return b.avgScore - a.avgScore;
-      if (b.passedRuns !== a.passedRuns) return b.passedRuns - a.passedRuns;
-      if (a.avgDuration !== b.avgDuration) return (a.avgDuration || Infinity) - (b.avgDuration || Infinity);
-      return a.agent.name.localeCompare(b.agent.name);
-    });
-  }, [agents, runs]);
-
-  const readyCount = useMemo(
-    () => agents.filter(a => a.status === 'ready').length,
-    [agents],
-  );
-  const topScore = leaderboardRows[0]?.avgScore ?? 0;
 
   const projectTaskIds = useMemo(() => new Set(tasks.map(t => t.id)), [tasks]);
   const packageById = useMemo(
@@ -292,6 +230,63 @@ export function LeaderboardPage({
     }));
   }, [scopedPackages, scopedRuns, packageById, projects, tasks]);
 
+  const activeProjectName = projectId
+    ? (projects.find(p => p.id === projectId)?.name ?? 'Selected project')
+    : 'All projects';
+
+  const executionSummary = useMemo(() => {
+    const completed = scopedRuns.filter(r => r.status === 'passed' || r.status === 'failed');
+    const passed = scopedRuns.filter(r => r.status === 'passed');
+    const failed = scopedRuns.filter(r => r.status === 'failed');
+    const running = scopedRuns.filter(r => r.status === 'running' || r.status === 'queued');
+    const passRate = completed.length ? Math.round((passed.length / completed.length) * 100) : 0;
+    const avgDuration = completed.length
+      ? Math.round(completed.reduce((acc, r) => acc + (r.durationSeconds || 0), 0) / completed.length)
+      : 0;
+    const evaluatedTasks = projectGroups.reduce(
+      (count, group) => count + group.tasks.filter(t => t.runs.length > 0).length,
+      0,
+    );
+
+    const byModel = new Map<string, {
+      key: string;
+      agentName: string;
+      modelName: string;
+      scores: number[];
+      passedCount: number;
+    }>();
+    for (const run of completed) {
+      const key = `${run.agentId}::${run.modelName || ''}`;
+      const existing = byModel.get(key) ?? {
+        key,
+        agentName: run.agentName,
+        modelName: run.modelName || '—',
+        scores: [],
+        passedCount: 0,
+      };
+      existing.scores.push(run.score);
+      if (run.status === 'passed') existing.passedCount += 1;
+      byModel.set(key, existing);
+    }
+    const topPerformer = [...byModel.values()]
+      .map(entry => ({
+        ...entry,
+        avgScore: Math.round(entry.scores.reduce((sum, s) => sum + s, 0) / entry.scores.length),
+      }))
+      .sort((a, b) => b.avgScore - a.avgScore || b.passedCount - a.passedCount)[0] ?? null;
+
+    return {
+      completedCount: completed.length,
+      passedCount: passed.length,
+      failedCount: failed.length,
+      runningCount: running.length,
+      passRate,
+      avgDuration,
+      evaluatedTasks,
+      topPerformer,
+    };
+  }, [scopedRuns, projectGroups]);
+
   return (
     <div className="page leaderboard-page">
       <div className="page-header">
@@ -309,93 +304,53 @@ export function LeaderboardPage({
 
       <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}>
         <div className="metric-card">
-          <span>Registered Agents</span>
-          <strong>{agents.length}</strong>
-          <small>{readyCount} ready</small>
+          <span>Project Tasks</span>
+          <strong>{scopedPackages.length}</strong>
+          <small>
+            {projectId
+              ? `${activeProjectName} · ${executionSummary.evaluatedTasks} evaluated`
+              : `${projectGroups.length} ${projectGroups.length === 1 ? 'project' : 'projects'} · ${executionSummary.evaluatedTasks} evaluated`}
+          </small>
         </div>
         <div className="metric-card">
-          <span>Total Runs</span>
-          <strong>{runs.length}</strong>
-          <small>Persisted in Harbor volume</small>
+          <span>Model Executions</span>
+          <strong>{scopedRuns.length}</strong>
+          <small>
+            {executionSummary.passedCount} passed · {executionSummary.failedCount} failed
+            {executionSummary.runningCount > 0 ? ` · ${executionSummary.runningCount} running` : ''}
+          </small>
         </div>
         <div className="metric-card">
-          <span>Top Avg Score</span>
-          <strong style={{ color: '#247044' }}>{topScore}%</strong>
-          <small>Highest average score</small>
+          <span>Execution Pass Rate</span>
+          <strong style={{ color: executionSummary.completedCount > 0 ? '#247044' : undefined }}>
+            {executionSummary.completedCount > 0 ? `${executionSummary.passRate}%` : '—'}
+          </strong>
+          <small>
+            {executionSummary.completedCount > 0
+              ? `Avg duration ${formatDurationSeconds(executionSummary.avgDuration)}`
+              : 'No completed runs'}
+          </small>
         </div>
         <div className="metric-card">
-          <span>Finalized Packages</span>
-          <strong>{packages.length}</strong>
-          <small>Evaluated Harbor packages</small>
+          <span>Top Performing Model</span>
+          <strong style={{ color: executionSummary.topPerformer ? '#247044' : undefined }}>
+            {executionSummary.topPerformer ? `${executionSummary.topPerformer.avgScore}%` : '—'}
+          </strong>
+          <small>
+            {executionSummary.topPerformer
+              ? `${executionSummary.topPerformer.agentName} · ${executionSummary.topPerformer.modelName}`
+              : 'No completed runs'}
+          </small>
         </div>
       </div>
 
-      <section className="panel leaderboard-table-panel">
-        <div className="panel-head">
-          <div>
-            <h2><Trophy size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />Agent Rankings</h2>
-          </div>
+      {loading && projectGroups.length === 0 ? (
+        <div className="empty-state compact" style={{ marginTop: 16 }}>Loading leaderboard…</div>
+      ) : projectGroups.length === 0 ? (
+        <div className="empty-state compact" style={{ marginTop: 16 }}>
+          No finalized packages or Harbor runs yet.
         </div>
-
-        {loading ? (
-          <div className="empty-state compact">Loading leaderboard…</div>
-        ) : leaderboardRows.length === 0 ? (
-          <div className="empty-state compact">
-            No agents registered yet. Register agents in Settings and run evaluations from Benchmarks to populate rankings.
-          </div>
-        ) : (
-          <div className="leaderboard-table-wrap">
-            <table className="leaderboard-table">
-              <thead>
-                <tr>
-                  <th>Rank</th>
-                  <th>Agent</th>
-                  <th>Model</th>
-                  <th>Adapter</th>
-                  <th>Passed / Total</th>
-                  <th>Pass Rate</th>
-                  <th>Avg Score</th>
-                  <th>Best Score</th>
-                  <th>Avg Duration</th>
-                  <th>Last Run</th>
-                </tr>
-              </thead>
-              <tbody>
-                {leaderboardRows.map((row, idx) => (
-                  <tr key={row.agent.id}>
-                    <td><strong>#{idx + 1}</strong></td>
-                    <td>
-                      <div className="leaderboard-agent-cell">
-                        <strong>{row.agent.name}</strong>
-                        <small>{row.agent.provider}</small>
-                      </div>
-                    </td>
-                    <td><code>{row.agent.modelName || 'unassigned'}</code></td>
-                    <td><span className="tag-badge adapter">{row.agent.settings?.harborAgent || row.agent.adapterType}</span></td>
-                    <td>{row.passedRuns} / {row.totalRuns}</td>
-                    <td>{row.totalRuns > 0 ? `${row.passRate}%` : '—'}</td>
-                    <td>
-                      <div className="leaderboard-score-cell">
-                        <div className="leaderboard-score-bar">
-                          <div style={{ width: `${row.avgScore}%` }} />
-                        </div>
-                        <span>{row.avgScore}%</span>
-                      </div>
-                    </td>
-                    <td><strong>{row.totalRuns > 0 ? `${row.bestScore}%` : '—'}</strong></td>
-                    <td>{formatDurationSeconds(row.avgDuration)}</td>
-                    <td>
-                      <span className={`status ${row.lastStatus === 'passed' ? 'green' : row.lastStatus === 'failed' ? 'red' : row.lastStatus === 'running' || row.lastStatus === 'queued' ? 'amber' : 'gray'}`}>
-                        {row.lastStatus.replaceAll('_', ' ')}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      ) : null}
 
       {projectGroups.map(projectGroup => (
         <section className="panel" key={projectGroup.projectId} style={{ marginTop: 16 }}>

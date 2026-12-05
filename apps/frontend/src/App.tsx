@@ -4035,70 +4035,109 @@ function BenchmarksPage() {
               : 'Select agents and finalized Harbor packages to execute and compare Harbor runs.'}
           </div>
         ) : (
-          <section className="panel">
-            <div className="panel-head">
-              <div>
-                <h2>Agent results</h2>
-              </div>
-              <span className="form-hint" style={{ margin: 0 }}>
-                {scopedHarborRuns.length} Harbor {scopedHarborRuns.length === 1 ? 'run' : 'runs'}
-              </span>
-            </div>
-            <div style={{ overflowX: 'auto' }}>
-              <table className="agent-results-table">
-                <thead>
-                  <tr>
-                    <th>AGENT</th>
-                    <th>PACKAGE</th>
-                    <th>FEATURE TESTS</th>
-                    <th>REGRESSION</th>
-                    <th>SCORE</th>
-                    <th>STATUS</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {scopedHarborRuns.map(run => {
-                    const counts = harborTestCounts[run.jobId];
-                    const statusClass = run.status === 'passed'
-                      ? 'green'
-                      : run.status === 'failed'
-                        ? 'red'
-                        : run.status === 'running' || run.status === 'queued'
-                          ? 'amber'
-                          : 'gray';
-                    return (
-                      <tr
-                        key={run.id}
-                        onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
-                        style={{ cursor: 'pointer' }}
+          scopedHarborRuns.map(run => {
+            const counts = harborTestCounts[run.jobId];
+            const isRunning = run.status === 'running' || run.status === 'queued';
+            const canOpenIde = !isRunning;
+            const statusClass = run.status === 'passed'
+              ? 'green'
+              : run.status === 'failed'
+                ? 'red'
+                : isRunning
+                  ? 'amber'
+                  : 'gray';
+            return (
+              <section
+                className="panel benchmark-agent-card"
+                key={run.id}
+                onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
+                style={{ cursor: 'pointer' }}
+              >
+                <div className="panel-head">
+                  <div>
+                    <h2>{run.agentName}</h2>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {canOpenIde ? (
+                      <a
+                        className="secondary-button"
+                        href={`/ide/harbor/${encodeURIComponent(run.jobId)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={event => event.stopPropagation()}
                       >
-                        <td>
-                          <strong>{run.agentName}</strong>
-                        </td>
-                        <td>{run.taskTitle || run.packageId || 'All packages'}</td>
-                        <td>
-                          {counts && counts.featureTotal > 0
-                            ? `${counts.featurePassed}/${counts.featureTotal}`
-                            : run.status === 'running' || run.status === 'queued'
-                              ? 'Running…'
-                              : '—'}
-                        </td>
-                        <td>
-                          {counts && counts.regressionTotal > 0
-                            ? `${counts.regressionPassed}/${counts.regressionTotal}`
-                            : run.status === 'running' || run.status === 'queued'
-                              ? 'Running…'
-                              : '—'}
-                        </td>
-                        <td><strong>{run.score}%</strong></td>
-                        <td><span className={`status ${statusClass}`}>{run.status}</span></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
+                        <Code2 size={14} /> Open in IDE
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled
+                        title="Available once Harbor run completes"
+                        onClick={event => event.stopPropagation()}
+                      >
+                        <Code2 size={14} /> Open in IDE
+                      </button>
+                    )}
+                    <span className={`status ${statusClass}`}>{run.status}</span>
+                  </div>
+                </div>
+                <div className="benchmark-score-grid harbor-cards-grid">
+                  <div>
+                    <span>Score</span>
+                    <strong>{run.score}</strong>
+                    <small>%</small>
+                  </div>
+                  <div>
+                    <span>Feature tests</span>
+                    <strong>
+                      {counts && counts.featureTotal > 0
+                        ? `${counts.featurePassed} / ${counts.featureTotal}`
+                        : isRunning
+                          ? 'Running…'
+                          : '—'}
+                    </strong>
+                    <small>
+                      {counts && counts.featureTotal > 0
+                        ? `${counts.featurePassed} passed · ${counts.featureTotal - counts.featurePassed} failed`
+                        : 'new feature tests'}
+                    </small>
+                  </div>
+                  <div>
+                    <span>Regression tests</span>
+                    <strong>
+                      {counts && counts.regressionTotal > 0
+                        ? `${counts.regressionPassed} / ${counts.regressionTotal}`
+                        : isRunning
+                          ? 'Running…'
+                          : '—'}
+                    </strong>
+                    <small>
+                      {counts && counts.regressionTotal > 0
+                        ? `${counts.regressionPassed} passed · ${counts.regressionTotal - counts.regressionPassed} failed`
+                        : 'existing regression'}
+                    </small>
+                  </div>
+                  <div>
+                    <span>Duration</span>
+                    <strong>{run.durationSeconds ? `${Math.round(run.durationSeconds)}s` : '—'}</strong>
+                    <small>runtime</small>
+                  </div>
+                  <div>
+                    <span>Model</span>
+                    <strong style={{ fontSize: 13 }}>{run.modelName || '—'}</strong>
+                    <small>agent model</small>
+                  </div>
+                  <div>
+                    <span>Package</span>
+                    <strong style={{ fontSize: 13 }}>{run.taskTitle || run.packageId || 'All packages'}</strong>
+                    <small>{new Date(run.startedAt).toLocaleString()}</small>
+                  </div>
+                </div>
+                {run.error && <div className="inline-notice error" role="alert">{run.error}</div>}
+              </section>
+            );
+          })
         )}
   </div>;
 }
