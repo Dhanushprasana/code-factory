@@ -2243,20 +2243,11 @@ function AgentModal({
 }) {
   const isEdit = Boolean(agent);
   const [name, setName] = useState(agent?.name ?? '');
-  const [provider, setProvider] = useState(agent?.provider ?? 'Anthropic');
-  const [adapterType, setAdapterType] = useState(agent?.adapterType ?? 'direct-cli');
+  const [provider, setProvider] = useState(agent?.provider ?? 'Custom');
+  const [adapterType, setAdapterType] = useState(agent?.adapterType ?? 'harbor');
   const [modelName, setModelName] = useState(agent?.modelName ?? 'claude-3-7-sonnet');
   const [harborAgent, setHarborAgent] = useState(agent?.settings?.harborAgent ?? 'gemini-cli');
   const [status, setStatus] = useState(agent?.status ?? 'ready');
-  const [description, setDescription] = useState(agent?.description ?? '');
-  const [executionMode, setExecutionMode] = useState(agent?.settings?.executionMode ?? 'harbor-bridge');
-  const [timeoutMinutes, setTimeoutMinutes] = useState(agent?.settings?.timeoutMinutes ?? 25);
-  const [allowNetwork, setAllowNetwork] = useState(agent?.settings?.allowNetwork ?? false);
-  const [commandJson, setCommandJson] = useState(
-    Array.isArray(agent?.settings?.command)
-      ? JSON.stringify(agent.settings.command)
-      : '[]',
-  );
   const [credentialReference, setCredentialReference] = useState(agent?.credentialReference ?? '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -2269,7 +2260,6 @@ function AgentModal({
     setProvider(spec.defaultProvider);
     setModelName(spec.defaultModel);
     setAdapterType('harbor');
-    setExecutionMode('harbor-bridge');
     setCredentialReference(spec.defaultApiKeyEnv);
   };
 
@@ -2281,39 +2271,19 @@ function AgentModal({
 
     setBusy(true);
     setError('');
-
-    let command: string[] = [];
-    if (commandJson.trim()) {
-      try {
-        const parsed = JSON.parse(commandJson);
-        if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string' || !item)) {
-          setError('Agent command must be a JSON array of strings.');
-          return;
-        }
-        command = parsed as string[];
-      } catch {
-        setError('Agent command must be valid JSON, for example ["claude","--task","/workspace/TASK.md"].');
-        return;
-      }
-    }
-
-    setBusy(true);
     const payload = {
       name: name.trim(),
       provider: provider.trim(),
       adapterType: adapterType.trim(),
       modelName: modelName.trim(),
       status: status.trim(),
-      description: description.trim(),
+      description: agent?.description ?? '',
       credentialReference: credentialReference.trim() || null,
       settings: {
         ...(agent?.settings || {}),
         harborAgent: harborAgent.trim() || undefined,
-        executionMode,
-        timeoutMinutes: Number(timeoutMinutes) || 25,
-        allowNetwork,
-        ...(adapterType === 'harbor' ? { harborAgent } : {}),
-        ...(command.length ? { command } : {}),
+        executionMode: agent?.settings?.executionMode ?? 'harbor-bridge',
+        timeoutMinutes: agent?.settings?.timeoutMinutes ?? 25,
       },
     };
 
@@ -2392,31 +2362,8 @@ function AgentModal({
           </span>
         )}
 
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Provider
-            <select value={provider} onChange={e => setProvider(e.target.value)}>
-              <option value="Anthropic">Anthropic</option>
-              <option value="OpenAI">OpenAI</option>
-              <option value="Google DeepMind">Google DeepMind</option>
-              <option value="Google AI Studio">Google AI Studio</option>
-              <option value="Google">Google</option>
-              <option value="Self-Hosted">Self-Hosted</option>
-              <option value="Custom">Custom</option>
-            </select>
-          </label>
-
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Adapter Type
-            <select value={adapterType} onChange={e => setAdapterType(e.target.value)}>
-              <option value="direct-cli">direct-cli (Subshell)</option>
-              <option value="harbor">Harbor Framework</option>
-            </select>
-          </label>
-        </div>
-
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
+        <div className="field-grid">
+          <label>
             Model Name
             <input
               value={modelName}
@@ -2425,7 +2372,7 @@ function AgentModal({
             />
           </label>
 
-          <label style={{ margin: 0, marginTop: 12 }}>
+          <label>
             Status
             <select value={status} onChange={e => setStatus(e.target.value)}>
               <option value="ready">Ready (Active)</option>
@@ -2435,50 +2382,6 @@ function AgentModal({
         </div>
 
         <label>
-          Description
-          <textarea
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            placeholder="Brief description of the agent's specialization or harness..."
-            style={{ height: 60 }}
-          />
-        </label>
-
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Execution Sandbox Mode
-            <select value={executionMode} onChange={e => setExecutionMode(e.target.value)}>
-              <option value="docker-sandbox">Docker Sandbox (Isolated)</option>
-              <option value="cli-subshell">CLI Subshell</option>
-              <option value="container-worktree">Container Worktree</option>
-              <option value="harbor-bridge">Harbor Bridge</option>
-            </select>
-          </label>
-
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Timeout (minutes)
-            <input
-              type="number"
-              value={timeoutMinutes}
-              onChange={e => setTimeoutMinutes(Number(e.target.value))}
-              min={5}
-              max={120}
-            />
-          </label>
-        </div>
-
-        {adapterType === 'direct-cli' && (
-          <label>
-            Agent Command (JSON argument array)
-            <input
-              value={commandJson}
-              onChange={e => setCommandJson(e.target.value)}
-              placeholder='["npx","--yes","@google/gemini-cli","--prompt","Read TASK.md and implement it","--yolo"]'
-            />
-          </label>
-        )}
-
-        <label>
           Credential / Secret Reference (environment variable name only)
           <input
             value={credentialReference}
@@ -2486,17 +2389,8 @@ function AgentModal({
             placeholder="GEMINI_API_KEY (never paste the key here)"
           />
         </label>
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={allowNetwork}
-            onChange={e => setAllowNetwork(e.target.checked)}
-          />
-          Allow network access for this agent (required for hosted model APIs)
-        </label>
-        <p className="field-help">
-          The API key is resolved by the selected runner from its environment and is forwarded only to the
-          isolated agent. Set AGENT_EXECUTION_ALLOW_NETWORK=true in the root .env to enable outbound access.
+        <p className="field-help" style={{ marginLeft: 0, marginRight: 0 }}>
+          The API key is resolved by Harbor from your environment variables (e.g. <code>OPENROUTER_API_KEY</code>, <code>GEMINI_API_KEY</code>).
         </p>
 
         {error && <div className="form-error" role="alert">{error}</div>}
