@@ -1,8 +1,14 @@
-from fastapi import FastAPI
-from fastapi import HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from pathlib import Path
+import logging
 import os
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("ai_service")
 
 from app.analyzers.repository_analyzer import (
     ANALYZER_VERSION,
@@ -22,8 +28,14 @@ from app.task_factory import (
     generate_task_suggestions,
 )
 from app.reference_factory import (
+    BuildRepairRequest,
     ReferenceGenerationRequest,
     generate_reference_solution,
+    repair_reference_build,
+)
+from app.context_generator import (
+    DEFAULT_NEMOTRON_MODEL,
+    generate_repository_context_markdown,
 )
 
 app = FastAPI(title="ForgeBench AI Service", version="0.1.0")
@@ -113,7 +125,10 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
 
 
 @app.post("/api/v1/tasks/suggest")
-async def suggest_tasks(request: TaskGenerationRequest) -> TaskGenerationResponse:
+async def suggest_tasks(
+    request: TaskGenerationRequest,
+    authorization: str | None = Header(default=None),
+) -> TaskGenerationResponse:
     allowed_root = os.getenv("REPOSITORY_SCAN_ROOT")
     if allowed_root:
         try:
@@ -138,7 +153,7 @@ async def suggest_tasks(request: TaskGenerationRequest) -> TaskGenerationRespons
                     status_code=400,
                     detail="A task context path is outside the configured repository scan root.",
                 ) from error
-    return await generate_task_suggestions(request)
+    return await generate_task_suggestions(request, _bearer_api_key(authorization))
 
 
 @app.post("/api/v1/references/generate")
@@ -170,14 +185,51 @@ async def generate_reference(request: ReferenceGenerationRequest) -> dict:
     return await generate_reference_solution(request)
 
 
+@app.post("/api/v1/references/repair-build")
+async def repair_reference_build_endpoint(request: BuildRepairRequest) -> dict:
+    scan_root = os.getenv("REPOSITORY_SCAN_ROOT", "").strip()
+    if scan_root:
+        allowed_root = Path(scan_root).resolve()
+        for repository in request.repositories:
+            repo_path = Path(repository.repository_path).resolve()
+            if not repo_path.exists() or not repo_path.is_dir():
+                raise HTTPException(
+                    status_code=422,
+                    detail="A reference repository path is unavailable.",
+                )
+            try:
+                repo_path.relative_to(allowed_root)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="A reference repository path is outside the configured scan root.",
+                ) from error
+    return await repair_reference_build(request)
+
+
 @app.post("/api/v1/analysis/features")
-async def extract_analysis_features(request: FeatureExtractionRequest) -> dict:
-    return await extract_features_from_chunks(request)
+async def extract_analysis_features(
+    request: FeatureExtractionRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    return await extract_features_from_chunks(request, _bearer_api_key(authorization))
 
 
 @app.post("/api/v1/analysis/inventory")
-async def extract_analysis_inventory(request: FeatureExtractionRequest) -> dict:
-    return await extract_feature_inventory(request)
+async def extract_analysis_inventory(
+    request: FeatureExtractionRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    return await extract_feature_inventory(request, _bearer_api_key(authorization))
+
+
+def _bearer_api_key(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    scheme, separator, credentials = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not separator:
+        return None
+    return credentials.strip() or None
 
 
 @app.post("/api/v1/tasks/gaps")
@@ -188,3 +240,65 @@ async def analyze_task_gaps(request: GapAnalysisRequest) -> dict:
 @app.post("/api/v1/tasks/verify")
 async def verify_task(request: TaskVerificationRequest) -> dict:
     return await verify_task_candidate(request)
+
+
+class ContextGenerationRequest(BaseModel):
+    repository_path: str
+    repository_id: str | None = None
+    snapshot_id: str | None = None
+    commit_sha: str | None = None
+    summary: dict = Field(default_factory=dict)
+    report: dict = Field(default_factory=dict)
+    model: str | None = None
+    provider: str = "openrouter"
+    base_url: str | None = None
+
+
+class ContextGenerationResponse(BaseModel):
+    context_markdown: str
+    model: str
+    tokens_used: int | None = None
+
+
+@app.post("/api/v1/context/generate", response_model=ContextGenerationResponse)
+async def generate_context(
+    request: ContextGenerationRequest,
+    authorization: str | None = Header(default=None),
+) -> ContextGenerationResponse:
+    allowed_root = os.getenv("REPOSITORY_SCAN_ROOT")
+    if allowed_root:
+        try:
+            scan_root = Path(allowed_root).resolve(strict=True)
+        except OSError as error:
+            raise HTTPException(
+                status_code=400,
+                detail="Configured repository scan root is unavailable.",
+            ) from error
+        try:
+            root = Path(request.repository_path).resolve(strict=True)
+            root.relative_to(scan_root)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail="Repository path is outside the configured scan root.",
+            ) from error
+        except OSError as error:
+            raise HTTPException(
+                status_code=400,
+                detail="Repository path is unavailable.",
+            ) from error
+
+    result = await generate_repository_context_markdown(
+        repository_path=request.repository_path,
+        summary=request.summary,
+        report=request.report,
+        provider=request.provider,
+        model=request.model,
+        api_key=_bearer_api_key(authorization),
+        base_url=request.base_url,
+    )
+    return ContextGenerationResponse(
+        context_markdown=result["context_markdown"],
+        model=result["model"],
+        tokens_used=result.get("tokens_used"),
+    )

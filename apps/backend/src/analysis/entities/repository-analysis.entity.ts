@@ -52,6 +52,24 @@ export class RepositoryAnalysisEntity {
   @Column({ name: 'error_message', type: 'text', nullable: true })
   errorMessage: string | null;
 
+  @Column({ name: 'context_markdown', type: 'text', nullable: true })
+  contextMarkdown: string | null;
+
+  @Column({ name: 'context_status', type: 'varchar', length: 24, nullable: true, default: 'pending' })
+  contextStatus: string | null;
+
+  @Column({ name: 'context_error', type: 'text', nullable: true })
+  contextError: string | null;
+
+  @Column({ name: 'regression_status', type: 'varchar', length: 24, nullable: true, default: 'pending' })
+  regressionStatus: string | null;
+
+  @Column({ name: 'regression_results', type: 'jsonb', nullable: true })
+  regressionResults: Record<string, unknown> | null;
+
+  @Column({ name: 'regression_error', type: 'text', nullable: true })
+  regressionError: string | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt: Date;
 

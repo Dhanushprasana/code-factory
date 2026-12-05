@@ -1,5 +1,6 @@
 import hmac
 import io
+import json
 import logging
 import os
 import re
@@ -35,17 +36,38 @@ AGENT_EXECUTABLES = {
 HARBOR_AGENTS = {"gemini-cli", "antigravity-cli", "claude-code", "codex"}
 HARBOR_MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/_+-]{1,256}$")
 ALLOWED_EXECUTABLES = {
-    "npm", "pnpm", "yarn", "node", "npx", "python", "python3", "pip", "pytest",
+    "npm", "pnpm", "yarn", "nub", "node", "npx", "python", "python3", "pip", "pytest",
     "uv", "go", "cargo", "rustc", "mvn", "gradle", "make", "cmake", "ctest",
     "ninja", "meson", "g++", "gcc", "clang", "clang++", "pkg-config", "git",
 }
-MAX_COMMANDS_PER_PHASE = 20
+MAX_COMMANDS_PER_PHASE = 40
 MAX_ARGUMENT_LENGTH = 512
 MAX_LOG_BYTES = 16_384
+MAX_TEST_LOG_BYTES = 131_072
+MAX_LIVE_LOG_BYTES = 65_536
+_LIVE_LOGS: dict[str, bytearray] = {}
+_LIVE_LOG_LOCK = threading.Lock()
+
+
+def _init_live_log(reference_id: str) -> None:
+    with _LIVE_LOG_LOCK:
+        if len(_LIVE_LOGS) >= 20:
+            oldest = next(iter(_LIVE_LOGS))
+            _LIVE_LOGS.pop(oldest, None)
+        _LIVE_LOGS[reference_id] = bytearray()
+
+
+def _append_live_log(reference_id: str | None, chunk: bytes | str | None) -> None:
+    if not reference_id or not chunk:
+        return
+    data = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
+    with _LIVE_LOG_LOCK:
+        buf = _LIVE_LOGS.setdefault(reference_id, bytearray())
+        _append_bounded(buf, data, max_bytes=MAX_LIVE_LOG_BYTES)
 MAX_PATCH_BYTES = 8 * 1024 * 1024
 MAX_WORKSPACE_BYTES = int(os.getenv("VALIDATION_MAX_WORKSPACE_BYTES", str(512 * 1024 * 1024)))
 MAX_WORKSPACE_FILES = int(os.getenv("VALIDATION_MAX_WORKSPACE_FILES", "50000"))
-COMMAND_TIMEOUT_SECONDS = int(os.getenv("VALIDATION_COMMAND_TIMEOUT_SECONDS", "600"))
+COMMAND_TIMEOUT_SECONDS = int(os.getenv("VALIDATION_COMMAND_TIMEOUT_SECONDS", "1800"))
 VALIDATION_IMAGE = os.getenv("VALIDATION_IMAGE", "code-factory-validation:local")
 ARTIFACT_ROOT = Path(os.getenv("VALIDATION_ARTIFACT_ROOT", "/workspace/storage")).resolve()
 EGRESS_NETWORK = os.getenv("VALIDATION_EGRESS_NETWORK", "forgebench-validation-egress")
@@ -61,6 +83,7 @@ class RepositoryPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repository_id: str
+    source_path: str | None = None
     setup_commands: list[CommandSpec] = Field(default_factory=list, max_length=MAX_COMMANDS_PER_PHASE)
     build_commands: list[CommandSpec] = Field(default_factory=list, max_length=MAX_COMMANDS_PER_PHASE)
     test_commands: list[CommandSpec] = Field(default_factory=list, max_length=MAX_COMMANDS_PER_PHASE)
@@ -152,11 +175,23 @@ def _validate_harbor_request(request: AgentExecutionRequest) -> None:
         raise HTTPException(status_code=400, detail="A valid Harbor model name is required.")
 
 
-def _workspace_path(reference_id: str, repository_id: str) -> Path:
+def _workspace_path(reference_id: str, repository_id: str, source_path: str | None = None) -> Path:
     if not REFERENCE_ID_PATTERN.fullmatch(reference_id):
         raise HTTPException(status_code=400, detail="The reference identifier is invalid.")
     if not REPOSITORY_ID_PATTERN.fullmatch(repository_id):
         raise HTTPException(status_code=400, detail="The repository identifier is invalid.")
+    if source_path is not None:
+        candidate = Path(source_path)
+        if candidate.is_symlink():
+            raise HTTPException(status_code=400, detail="The repository source path cannot be a symbolic link.")
+        resolved_candidate = candidate.resolve()
+        allowed_roots = (
+            (ARTIFACT_ROOT / "repositories").resolve(),
+            (ARTIFACT_ROOT / "reference-workspaces").resolve(),
+        )
+        if not any(root in resolved_candidate.parents for root in allowed_roots) or not resolved_candidate.is_dir():
+            raise HTTPException(status_code=400, detail="The repository source path is outside allowed storage roots.")
+        return resolved_candidate
     workspace_root = ARTIFACT_ROOT / "reference-workspaces" / reference_id / "repositories"
     repository_path = workspace_root / repository_id
     if repository_path.is_symlink():
@@ -196,16 +231,26 @@ def _agent_workspace_path(execution_id: str, repository_id: str) -> Path:
     return resolved_path
 
 
-def _archive_workspace(repository_path: Path) -> bytes:
+def _archive_workspace(
+    repository_path: Path,
+    *,
+    skip_symlinks: bool = False,
+    skip_dirs: set[str] | None = None,
+) -> bytes:
     buffer = io.BytesIO()
     file_count = 0
     total_bytes = 0
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for current_root, directories, filenames in os.walk(repository_path, followlinks=False):
             root = Path(current_root)
+            if skip_dirs:
+                directories[:] = [name for name in directories if name not in skip_dirs]
             for name in list(directories):
                 source = root / name
                 if source.is_symlink():
+                    if skip_symlinks:
+                        directories.remove(name)
+                        continue
                     raise HTTPException(status_code=400, detail="The review workspace contains a symbolic link.")
                 file_count += 1
                 if file_count > MAX_WORKSPACE_FILES:
@@ -219,6 +264,8 @@ def _archive_workspace(repository_path: Path) -> bytes:
             for name in filenames:
                 source = root / name
                 if source.is_symlink() or not source.is_file():
+                    if skip_symlinks and source.is_symlink():
+                        continue
                     raise HTTPException(status_code=400, detail="The review workspace contains an unsupported file.")
                 total_bytes += source.stat().st_size
                 file_count += 1
@@ -243,13 +290,15 @@ def _agent_secret(reference: str | None) -> tuple[str | None, str | None]:
         value.strip()
         for value in os.getenv(
             "AGENT_SECRET_ENV_ALLOWLIST",
-            "GEMINI_API_KEY,GOOGLE_API_KEY,OPENAI_API_KEY,ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY,GOOGLE_API_KEY,OPENAI_API_KEY,ANTHROPIC_API_KEY,ANTIGRAVITY_API_KEY",
         ).split(",")
         if value.strip()
     }
     if reference not in allowlist or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", reference):
         raise HTTPException(status_code=400, detail="The credential reference is not an allowed secret name.")
     secret = os.getenv(reference)
+    if not secret and reference == "GEMINI_API_KEY":
+        secret = os.getenv("ANTIGRAVITY_API_KEY")
     if not secret:
         raise HTTPException(status_code=400, detail=f"The configured secret '{reference}' is not available to the runner.")
     return reference, secret
@@ -293,8 +342,8 @@ def _create_harbor_task(
         "WORKDIR /workspace\n"
         "COPY . /workspace\n"
         "USER root\n"
-        "RUN mkdir -p /logs/artifacts/repositories /logs/verifier "
-        "&& chown -R node:node /workspace /logs\n"
+        "RUN mkdir -p /logs/artifacts/repositories /logs/verifier /home/node/.cache /home/node/.local "
+        "&& chown -R node:node /workspace /logs /home/node\n"
         "USER node\n",
         encoding="utf-8",
     )
@@ -383,7 +432,140 @@ def _create_harbor_task(
     (task_root / "task.toml").write_text(task_config, encoding="utf-8")
 
 
-def _run_harbor_process(command: list[str], cwd: Path, environment: dict[str, str], timeout: int):
+def _format_harbor_agent_log_line(filename: str, line: str) -> str:
+    if not filename.endswith(".jsonl"):
+        return line
+    stripped = line.strip()
+    if not stripped:
+        return ""
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return line
+    step = payload.get("step_update") if isinstance(payload, dict) else None
+    if not isinstance(step, dict):
+        return line
+    idx = step.get("step_index", "?")
+    state = step.get("state", "")
+    step_type = step.get("step_type", "")
+    if step_type == "tool":
+        tool_name = step.get("tool_name", "tool")
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        target = params.get("Path") or params.get("CommandLine") or ""
+        if isinstance(target, str) and len(target) > 120:
+            target = target[:117] + "..."
+        dur = f" ({step['duration_seconds']:.2f}s)" if isinstance(step.get("duration_seconds"), (int, float)) else ""
+        detail = f" {target}" if target else ""
+        return f"[step {idx}] {tool_name}{detail} [{state}]{dur}"
+    if step_type == "agent_response":
+        dur = f" ({step['duration_seconds']:.1f}s)" if isinstance(step.get("duration_seconds"), (int, float)) else ""
+        return f"[step {idx}] agent_response [{state}]{dur}"
+    return f"[step {idx}] {step_type} [{state}]"
+
+
+def _stream_harbor_trial_logs(
+    execution_id: str,
+    jobs_root: Path,
+    stop_event: threading.Event,
+    secrets: list[str],
+) -> None:
+    offsets: dict[str, int] = {}
+    client = None
+    try:
+        client = _client()
+    except Exception:
+        return
+    try:
+        while not stop_event.wait(2.0):
+            trial_names: list[str] = []
+            try:
+                for run_dir in jobs_root.iterdir():
+                    if not run_dir.is_dir():
+                        continue
+                    for entry in run_dir.iterdir():
+                        if entry.is_dir() and entry.name.startswith("task__"):
+                            trial_names.append(entry.name.lower())
+            except OSError:
+                continue
+            if not trial_names:
+                continue
+            try:
+                containers = client.containers.list()
+            except Exception:
+                continue
+            for container in containers:
+                cname = (container.name or "").lower()
+                if not any(cname.startswith(f"{t}__") for t in trial_names):
+                    continue
+                try:
+                    res = container.exec_run(
+                        [
+                            "sh",
+                            "-c",
+                            "for f in /logs/agent/*; do [ -f \"$f\" ] && printf 'FILE:%s:%s\\n' \"$f\" \"$(wc -c < \"$f\")\"; done",
+                        ],
+                        demux=False,
+                    )
+                    if res.exit_code != 0 or not res.output:
+                        continue
+                    for meta_line in res.output.decode("utf-8", errors="replace").splitlines():
+                        if not meta_line.startswith("FILE:"):
+                            continue
+                        parts = meta_line.split(":", 2)
+                        if len(parts) != 3:
+                            continue
+                        fpath, size_str = parts[1], parts[2].strip()
+                        if not size_str.isdigit():
+                            continue
+                        size = int(size_str)
+                        prev = offsets.get(fpath, 0)
+                        if size <= prev:
+                            continue
+                        chunk_res = container.exec_run(
+                            ["sh", "-c", f"tail -c +{prev + 1} \"$1\" | head -c 32768", "sh", fpath],
+                            demux=False,
+                        )
+                        if chunk_res.exit_code != 0 or not chunk_res.output:
+                            continue
+                        raw = chunk_res.output
+                        # Advance only up to last newline for line-oriented .jsonl files
+                        fname = os.path.basename(fpath)
+                        if fname.endswith(".jsonl"):
+                            nl = raw.rfind(b"\n")
+                            if nl == -1:
+                                continue
+                            raw = raw[: nl + 1]
+                        offsets[fpath] = prev + len(raw)
+                        text = raw.decode("utf-8", errors="replace")
+                        if fname.endswith(".jsonl"):
+                            formatted = [
+                                _format_harbor_agent_log_line(fname, line)
+                                for line in text.splitlines()
+                            ]
+                            text = "\n".join(item for item in formatted if item)
+                            if text:
+                                text += "\n"
+                        if text:
+                            _append_live_log(execution_id, _redact(text, secrets))
+                except Exception:
+                    continue
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _run_harbor_process(
+    command: list[str],
+    cwd: Path,
+    environment: dict[str, str],
+    timeout: int,
+    execution_id: str | None = None,
+    secrets: list[str] | None = None,
+):
     if not shutil.which("harbor"):
         raise HTTPException(status_code=503, detail="The Harbor runner image does not have the Harbor CLI installed.")
     try:
@@ -408,6 +590,9 @@ def _run_harbor_process(command: list[str], cwd: Path, environment: dict[str, st
             chunk = process.stdout.read(4096)
             if not chunk:
                 return
+            if execution_id:
+                text = _redact(chunk.decode("utf-8", errors="replace"), secrets or [])
+                _append_live_log(execution_id, text)
             output_truncated = _append_bounded(output, chunk) or output_truncated
 
     reader = threading.Thread(target=collect_output, daemon=True)
@@ -493,6 +678,7 @@ def _run_harbor_agent(request: AgentExecutionRequest) -> dict:
         ]
         environment = {
             "CI": "true",
+            "PYTHONUNBUFFERED": "1",
             "HOME": str(temporary_root / "home"),
             "TMPDIR": str(temporary_root),
             "PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -503,12 +689,27 @@ def _run_harbor_agent(request: AgentExecutionRequest) -> dict:
             environment["DOCKER_HOST"] = docker_host
         if secret_name and secret:
             environment[secret_name] = secret
-        exit_code, output, output_truncated, timed_out = _run_harbor_process(
-            command,
-            temporary_root,
-            environment,
-            request.timeout_seconds + 600,
+        secrets = [secret] if secret else []
+        _append_live_log(request.execution_id, f"Starting Harbor job {job_name} ({harbor_agent} · {model_name})...\n")
+        stop_watcher = threading.Event()
+        watcher = threading.Thread(
+            target=_stream_harbor_trial_logs,
+            args=(request.execution_id, jobs_root, stop_watcher, secrets),
+            daemon=True,
         )
+        watcher.start()
+        try:
+            exit_code, output, output_truncated, timed_out = _run_harbor_process(
+                command,
+                temporary_root,
+                environment,
+                request.timeout_seconds + 600,
+                execution_id=request.execution_id,
+                secrets=secrets,
+            )
+        finally:
+            stop_watcher.set()
+            watcher.join(timeout=3)
         combined_output = bytearray(output)
         diagnostic_paths = sorted(jobs_root.rglob("exception.txt"))
         diagnostic_paths.extend(sorted(jobs_root.rglob("agent/*.txt")))
@@ -602,7 +803,14 @@ def _append_bounded(current: bytearray, chunk: bytes, max_bytes: int = MAX_LOG_B
     return truncated
 
 
-def _run_command(container, command: CommandSpec, phase: str, repository_id: str, venv_path: str) -> dict:
+def _run_command(
+    container,
+    command: CommandSpec,
+    phase: str,
+    repository_id: str,
+    venv_path: str,
+    reference_id: str | None = None,
+) -> dict:
     _validate_command(command)
     command_args = command.args
     if command_args[0] == "pnpm":
@@ -613,6 +821,8 @@ def _run_command(container, command: CommandSpec, phase: str, repository_id: str
     stderr = bytearray()
     stdout_truncated = False
     stderr_truncated = False
+    max_phase_bytes = MAX_TEST_LOG_BYTES if phase in ("public_test", "hidden_test", "test") else MAX_LOG_BYTES
+    _append_live_log(reference_id, f"\n=== [{phase}] {' '.join(command.args)} ===\n")
     command_id = None
     try:
         created = container.client.api.exec_create(
@@ -627,8 +837,10 @@ def _run_command(container, command: CommandSpec, phase: str, repository_id: str
                 "CI": "true",
                 "HOME": "/tmp",
                 "TMPDIR": "/tmp",
-                "NPM_CONFIG_CACHE": "/tmp/npm-cache",
-                "PIP_CACHE_DIR": "/tmp/pip-cache",
+                "XDG_CACHE_HOME": "/workspace/.forgebench-cache",
+                "XDG_DATA_HOME": "/workspace/.forgebench-data",
+                "NPM_CONFIG_CACHE": "/workspace/.forgebench-cache/npm",
+                "PIP_CACHE_DIR": "/workspace/.forgebench-cache/pip",
                 "COREPACK_ENABLE_PROJECT_SPEC": "0",
                 "COREPACK_HOME": "/home/node/.cache/corepack",
                 "PATH": f"{venv_path}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -637,8 +849,10 @@ def _run_command(container, command: CommandSpec, phase: str, repository_id: str
         command_id = created["Id"]
         for output in container.client.api.exec_start(command_id, stream=True, demux=True):
             out_chunk, err_chunk = output
-            stdout_truncated = _append_bounded(stdout, out_chunk) or stdout_truncated
-            stderr_truncated = _append_bounded(stderr, err_chunk) or stderr_truncated
+            _append_live_log(reference_id, out_chunk)
+            _append_live_log(reference_id, err_chunk)
+            stdout_truncated = _append_bounded(stdout, out_chunk, max_bytes=max_phase_bytes) or stdout_truncated
+            stderr_truncated = _append_bounded(stderr, err_chunk, max_bytes=max_phase_bytes) or stderr_truncated
         exit_code = container.client.api.exec_inspect(command_id)["ExitCode"]
         status = "passed" if exit_code == 0 else "failed"
         error = None
@@ -669,6 +883,8 @@ def _exec_in_container(
     environment: dict[str, str],
     max_output_bytes: int,
     workdir: str = "/workspace",
+    execution_id: str | None = None,
+    secrets: list[str] | None = None,
 ):
     stdout = bytearray()
     stderr = bytearray()
@@ -688,8 +904,12 @@ def _exec_in_container(
     for output in container.client.api.exec_start(command_id, stream=True, demux=True):
         out_chunk, err_chunk = output
         if out_chunk:
+            if execution_id:
+                _append_live_log(execution_id, _redact(out_chunk.decode("utf-8", errors="replace"), secrets or []))
             stdout_truncated = _append_bounded(stdout, out_chunk, max_output_bytes) or stdout_truncated
         if err_chunk:
+            if execution_id:
+                _append_live_log(execution_id, _redact(err_chunk.decode("utf-8", errors="replace"), secrets or []))
             stderr_truncated = _append_bounded(stderr, err_chunk, max_output_bytes) or stderr_truncated
     if stdout_truncated or stderr_truncated:
         raise HTTPException(status_code=413, detail="The agent command output exceeded the configured limit.")
@@ -747,11 +967,11 @@ def _run_agent(client, request: AgentExecutionRequest) -> dict:
             working_dir="/workspace",
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
-            pids_limit=256,
-            mem_limit="2g",
-            memswap_limit="2g",
+            pids_limit=512,
+            mem_limit="6g",
+            memswap_limit="6g",
             nano_cpus=2_000_000_000,
-            tmpfs={"/tmp": "rw,nosuid,nodev,size=1073741824,mode=1777"},
+            tmpfs={"/tmp": "rw,nosuid,nodev,exec,size=3221225472,mode=1777"},
             mounts=[Mount(target="/workspace", source=workspace_volume.name, type="volume")],
             environment={
                 "CI": "true",
@@ -790,6 +1010,8 @@ def _run_agent(client, request: AgentExecutionRequest) -> dict:
             child_environment,
             MAX_LOG_BYTES,
             workdir=f"/workspace/repositories/{request.repository_ids[0]}",
+            execution_id=request.execution_id,
+            secrets=secrets,
         )
         log = _redact(
             (stdout + b"\n" + stderr).decode("utf-8", errors="replace"),
@@ -913,8 +1135,12 @@ def _phase_status(results: list[dict], no_commands: str = "not_configured") -> s
 
 
 def _run_repository(client, request: ExecutionRequest, repository: RepositoryPlan, allow_network: bool) -> dict:
-    repository_path = _workspace_path(request.reference_id, repository.repository_id)
-    archive = _archive_workspace(repository_path)
+    repository_path = _workspace_path(request.reference_id, repository.repository_id, repository.source_path)
+    archive = _archive_workspace(
+        repository_path,
+        skip_symlinks=bool(repository.source_path),
+        skip_dirs={".git", "node_modules"} if repository.source_path else None,
+    )
     container = None
     workspace_volume = None
     network = None
@@ -929,11 +1155,6 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
         workspace_volume = client.volumes.create(
             name=f"forgebench-validation-workspace-{uuid4().hex}",
             driver="local",
-            driver_opts={
-                "type": "tmpfs",
-                "device": "tmpfs",
-                "o": "size=4294967296,uid=1000,gid=1000,mode=1777",
-            },
             labels={"forgebench.reference_id": request.reference_id, "forgebench.validation": "true"},
         )
         container = client.containers.create(
@@ -945,12 +1166,12 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
             working_dir="/workspace",
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
-            pids_limit=256,
-            mem_limit="2g",
-            memswap_limit="2g",
+            pids_limit=512,
+            mem_limit="6g",
+            memswap_limit="8g",
             nano_cpus=2_000_000_000,
             tmpfs={
-                "/tmp": "rw,nosuid,nodev,size=1073741824,mode=1777",
+                "/tmp": "rw,nosuid,nodev,exec,size=1073741824,mode=1777",
             },
             mounts=[Mount(target="/workspace", source=workspace_volume.name, type="volume")],
             environment={
@@ -977,7 +1198,7 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
         venv_path = "/workspace/.venv/bin"
         setup_failed = False
         for command in repository.setup_commands:
-            result = _run_command(container, command, "setup", repository.repository_id, venv_path)
+            result = _run_command(container, command, "setup", repository.repository_id, venv_path, request.reference_id)
             setup_results.append(result)
             if result["status"] != "passed":
                 setup_failed = True
@@ -996,14 +1217,14 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
             hidden_test_results = _blocked_commands(repository.hidden_test_commands, "hidden_test")
         else:
             for command in repository.build_commands:
-                build_results.append(_run_command(container, command, "build", repository.repository_id, venv_path))
+                build_results.append(_run_command(container, command, "build", repository.repository_id, venv_path, request.reference_id))
             for command in public_commands:
                 public_test_results.append(
-                    _run_command(container, command, "public_test", repository.repository_id, venv_path)
+                    _run_command(container, command, "public_test", repository.repository_id, venv_path, request.reference_id)
                 )
             for command in repository.hidden_test_commands:
                 hidden_test_results.append(
-                    _run_command(container, command, "hidden_test", repository.repository_id, venv_path)
+                    _run_command(container, command, "hidden_test", repository.repository_id, venv_path, request.reference_id)
                 )
 
         test_results = public_test_results + hidden_test_results
@@ -1075,6 +1296,28 @@ def health():
     return {"status": "ok", "image": VALIDATION_IMAGE}
 
 
+@app.get("/execute/{reference_id}/logs")
+def get_execution_logs(reference_id: str, authorization: str | None = Header(default=None)):
+    _authorize(authorization)
+    if not REFERENCE_ID_PATTERN.fullmatch(reference_id):
+        raise HTTPException(status_code=400, detail="The reference identifier is invalid.")
+    with _LIVE_LOG_LOCK:
+        buf = _LIVE_LOGS.get(reference_id)
+        logs = buf.decode("utf-8", errors="replace") if buf is not None else ""
+    return {"reference_id": reference_id, "logs": logs}
+
+
+@app.get("/execute-agent/{execution_id}/logs")
+def get_agent_execution_logs(execution_id: str, authorization: str | None = Header(default=None)):
+    _authorize(authorization)
+    if not REFERENCE_ID_PATTERN.fullmatch(execution_id):
+        raise HTTPException(status_code=400, detail="The execution identifier is invalid.")
+    with _LIVE_LOG_LOCK:
+        buf = _LIVE_LOGS.get(execution_id)
+        logs = buf.decode("utf-8", errors="replace") if buf is not None else ""
+    return {"execution_id": execution_id, "logs": logs}
+
+
 @app.post("/execute")
 def execute(request: ExecutionRequest, authorization: str | None = Header(default=None)):
     _authorize(authorization)
@@ -1094,6 +1337,8 @@ def execute(request: ExecutionRequest, authorization: str | None = Header(defaul
 
     server_allows_network = os.getenv("VALIDATION_ALLOW_NETWORK", "false").lower() == "true"
     allow_network = request.allow_network and server_allows_network
+    _init_live_log(request.reference_id)
+    _append_live_log(request.reference_id, f"Starting isolated container ({VALIDATION_IMAGE})...\n")
     client = _client()
     try:
         client.images.get(VALIDATION_IMAGE)
@@ -1150,6 +1395,7 @@ def execute_agent(request: AgentExecutionRequest, authorization: str | None = He
     if request.allow_network and os.getenv("AGENT_EXECUTION_ALLOW_NETWORK", "false").lower() != "true":
         raise HTTPException(status_code=403, detail="Agent network access is disabled by runner policy.")
     client = _client()
+    _init_live_log(request.execution_id)
     try:
         client.images.get(VALIDATION_IMAGE)
         if request.adapter_type == "harbor":

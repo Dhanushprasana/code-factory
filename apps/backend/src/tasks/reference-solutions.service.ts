@@ -4,7 +4,6 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -17,7 +16,12 @@ import * as path from 'path';
 import { request as undiciRequest } from 'undici';
 import { promisify } from 'util';
 import { Repository } from 'typeorm';
-import { VectorContextService } from '../analysis/vector-context.service';
+import { dedupeCommandArgs, findProjectManifests, suggestBuildAndTestCommands } from '../common/build-test-commands';
+import {
+  extractExistingFeaturesFromAnalysis,
+  extractWorkspaceTestCases,
+  parseRunnerTestCases,
+} from '../common/test-case-parser';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
 import { RepositoryEntity } from '../repositories/entities/repository.entity';
 import { RepositorySnapshotEntity } from '../repositories/entities/repository-snapshot.entity';
@@ -26,10 +30,10 @@ import { TaskEntity } from './entities/task.entity';
 import { TaskGenerationEntity } from './entities/task-generation.entity';
 import { TaskVersionEntity } from './entities/task-version.entity';
 
-type Provider = 'openrouter' | 'ollama';
+type Provider = 'openrouter' | 'ollama' | 'antigravity';
 type BuildOrTestStatus = 'not_run' | 'passed' | 'failed' | 'blocked' | 'not_configured';
 const execFileAsync = promisify(execFile);
-const MAX_PATCH_REPAIR_CHARS = 60_000;
+const MAX_PATCH_REPAIR_CHARS = 30_000;
 const MAX_PATCH_REPAIR_ERROR_CHARS = 2_000;
 const MAX_VALIDATION_RUNS = 5;
 
@@ -43,11 +47,22 @@ interface ReferenceGenerationResponse {
   provider: string;
   model: string;
   prompt_version: string;
+  target_files?: string[];
   implementation_plan?: Record<string, unknown>[];
+  modifications?: Record<string, unknown>[];
+  file_changes?: Array<{
+    repository_id: string;
+    file_path: string;
+    operation: string;
+    original_content: string;
+    modified_content: string;
+  }>;
   patches?: GeneratedRepositoryPatch[];
+  solve_script?: string;
   tests?: Record<string, unknown>[];
   context_manifest?: Record<string, unknown>;
   validation?: Record<string, unknown>;
+  error_message?: string;
 }
 
 interface GeneratedRepositoryPatch {
@@ -102,8 +117,6 @@ export class ReferenceSolutionsService {
     private readonly snapshots: Repository<RepositorySnapshotEntity>,
     @InjectRepository(RepositoryEntity)
     private readonly repositories: Repository<RepositoryEntity>,
-    @Optional()
-    private readonly vectorContext?: VectorContextService,
   ) {}
 
   async generate(taskId: string, input: GenerateReferenceInput = {}) {
@@ -112,8 +125,8 @@ export class ReferenceSolutionsService {
       throw new BadRequestException('This task has no task-generation record to select its AI provider.');
     }
     const generation = await this.generations.findOneBy({ id: task.generationId });
-    if (!generation || (generation.provider !== 'openrouter' && generation.provider !== 'ollama')) {
-      throw new BadRequestException('The task generation has no supported OpenRouter or Ollama provider.');
+    if (!generation || (generation.provider !== 'openrouter' && generation.provider !== 'ollama' && generation.provider !== 'antigravity')) {
+      throw new BadRequestException('The task generation has no supported OpenRouter, Antigravity, or Ollama provider.');
     }
     const reviewerFeedback = input.reviewerFeedback;
     if (reviewerFeedback !== undefined &&
@@ -182,15 +195,34 @@ export class ReferenceSolutionsService {
 
   async listForTask(taskId: string) {
     await this.findTask(taskId);
-    return this.references.find({
+    const items = await this.references.find({
       where: { taskId },
       order: { version: 'DESC' },
       take: 50,
     });
+    return items.map((item) => ({ ...item, fileChanges: null }));
   }
 
   async get(referenceId: string) {
     return this.findReference(referenceId);
+  }
+
+  async getArtifacts(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    return {
+      id: reference.id,
+      taskId: reference.taskId,
+      taskVersion: reference.taskVersion,
+      version: reference.version,
+      status: reference.status,
+      errorMessage: reference.errorMessage,
+      targetFiles: reference.targetFiles ?? [],
+      modifications: reference.modifications ?? [],
+      fileChanges: reference.fileChanges ?? [],
+      patches: reference.patches ?? [],
+      solveScript: reference.solveScript ?? null,
+      validation: reference.validation ?? {},
+    };
   }
 
   async applyPatches(referenceId: string) {
@@ -238,6 +270,9 @@ export class ReferenceSolutionsService {
       reference.validation = {
         ...reference.validation,
         patch_preflight: 'passed',
+        build: 'not_run',
+        tests: 'not_run',
+        execution_mode: 'not_run',
         workspace: {
           ...workspaceData,
           status: 'applied',
@@ -328,9 +363,18 @@ export class ReferenceSolutionsService {
             throw new BadRequestException('A generated test file is outside its review workspace.');
           }
           const content = test.content as string;
+          const patchedInRepo = Boolean(
+            patch && (patch.includes(`+++ b/${relativePath}\n`) || patch.includes(`--- a/${relativePath}\n`)),
+          );
           if (fs.existsSync(destination)) {
             const existing = await fs.promises.readFile(destination, 'utf8');
             if (existing !== content) {
+              if (patchedInRepo) {
+                this.logger.log(
+                  `Skipping generated test write for ${relativePath}; already updated by applied patch.`,
+                );
+                continue;
+              }
               throw new BadRequestException(
                 `Generated test ${relativePath} would overwrite an existing file in the review workspace.`,
               );
@@ -395,14 +439,7 @@ export class ReferenceSolutionsService {
   }
 
   async createWorkspaceArchive(referenceId: string) {
-    const reference = await this.findReference(referenceId);
-    if (reference.validation.apply_status !== 'applied') {
-      throw new BadRequestException('Apply the patches to a review workspace before downloading it.');
-    }
-    const workspaceRoot = this.workspacePath(reference.id);
-    if (!fs.existsSync(workspaceRoot)) {
-      throw new BadRequestException('The applied review workspace is no longer available.');
-    }
+    const { reference, workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
     const archivePath = `${workspaceRoot}-${randomUUID()}.tar.gz`;
     this.assertStoragePath(archivePath);
     await execFileAsync('tar', [
@@ -418,6 +455,333 @@ export class ReferenceSolutionsService {
     };
   }
 
+  async getWorkspaceTree(referenceId: string) {
+    const { reference, workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
+    const workspace = reference.validation.workspace as {
+      applied_at?: string;
+      repositories?: Array<{
+        repository_id?: string;
+        repository_name?: string;
+        directory?: string;
+      }>;
+    } | undefined;
+
+    const entries: Array<{ path: string; type: 'file' | 'directory' }> = [];
+    const maxEntries = 25_000;
+    const walk = (dirPath: string, relativeBase: string) => {
+      if (entries.length >= maxEntries) return;
+      const dirEntries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const entry of dirEntries) {
+        if (entries.length >= maxEntries) break;
+        if (entry.isSymbolicLink()) continue;
+        if (entry.name === '.git' || entry.name === 'node_modules') continue;
+        const relPath = relativeBase ? `${relativeBase}/${entry.name}` : entry.name;
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          entries.push({ path: relPath, type: 'directory' });
+          walk(fullPath, relPath);
+        } else if (entry.isFile()) {
+          entries.push({ path: relPath, type: 'file' });
+        }
+      }
+    };
+    walk(workspaceRoot, '');
+
+    const repositories = (workspace?.repositories ?? []).map((repo) => ({
+      repositoryId: repo.repository_id ?? '',
+      repositoryName: repo.repository_name ?? repo.repository_id ?? '',
+      directory: repo.directory ?? '',
+    }));
+    const changes = await this.computeWorkspaceChanges(reference, workspaceRoot, repositories);
+
+    return {
+      referenceId: reference.id,
+      taskId: reference.taskId,
+      appliedAt: workspace?.applied_at ?? null,
+      repositories,
+      entries,
+      changes,
+    };
+  }
+
+  async getWorkspaceFileContent(referenceId: string, filePath?: string) {
+    const { targetPath, relativePath } = await this.resolveWorkspaceFile(referenceId, filePath);
+    const preview = this.readWorkspaceFilePreview(targetPath);
+    return {
+      path: relativePath,
+      ...preview,
+    };
+  }
+
+  async getWorkspaceFileDiff(referenceId: string, filePath?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+
+    const { reference, workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
+    const workspaceTargetPath = path.resolve(workspaceRoot, normalizedInput);
+    const relativeToWorkspace = path.relative(workspaceRoot, workspaceTargetPath).replace(/\\/g, '/');
+    if (!relativeToWorkspace || relativeToWorkspace.startsWith('..') || path.isAbsolute(relativeToWorkspace)) {
+      throw new BadRequestException('File path must stay within the review workspace directory.');
+    }
+
+    const match = relativeToWorkspace.match(/^repositories\/([^/]+)\/(.+)$/);
+    if (!match) {
+      throw new BadRequestException('Diff path must point to a file inside a repository folder.');
+    }
+    const [, repositoryId, repoRelativePath] = match;
+    if (!this.isSafeRelativePath(repoRelativePath)) {
+      throw new BadRequestException('File path must stay within the repository directory.');
+    }
+
+    const baselineById = await this.tryResolveBaselineMap(reference.input.baselineManifest);
+    const baselineRepoPath = baselineById.get(repositoryId)?.repository_path;
+    const baselineTargetPath = typeof baselineRepoPath === 'string'
+      ? path.resolve(baselineRepoPath, repoRelativePath)
+      : null;
+    if (baselineTargetPath && typeof baselineRepoPath === 'string') {
+      const relBaseline = path.relative(path.resolve(baselineRepoPath), baselineTargetPath);
+      if (!relBaseline || relBaseline.startsWith('..') || path.isAbsolute(relBaseline)) {
+        throw new BadRequestException('File path must stay within the baseline repository directory.');
+      }
+    }
+
+    const hasBaselineFile = Boolean(
+      baselineTargetPath && fs.existsSync(baselineTargetPath) && fs.statSync(baselineTargetPath).isFile(),
+    );
+    const hasWorkspaceFile = fs.existsSync(workspaceTargetPath) && fs.statSync(workspaceTargetPath).isFile();
+    if (!hasBaselineFile && !hasWorkspaceFile) {
+      throw new NotFoundException('File was not found in the baseline snapshot or review workspace.');
+    }
+
+    const baselinePreview = hasBaselineFile && baselineTargetPath
+      ? this.readWorkspaceFilePreview(baselineTargetPath)
+      : null;
+    const workspacePreview = hasWorkspaceFile
+      ? this.readWorkspaceFilePreview(workspaceTargetPath)
+      : null;
+
+    const status: 'added' | 'modified' | 'deleted' = !hasBaselineFile
+      ? 'added'
+      : !hasWorkspaceFile
+        ? 'deleted'
+        : 'modified';
+    const binary = Boolean(baselinePreview?.binary || workspacePreview?.binary);
+    const truncated = Boolean(baselinePreview?.truncated || workspacePreview?.truncated);
+
+    return {
+      path: relativeToWorkspace,
+      status,
+      binary,
+      truncated,
+      size: workspacePreview?.size ?? baselinePreview?.size ?? 0,
+      originalContent: binary ? null : (baselinePreview?.content ?? ''),
+      modifiedContent: binary ? null : (workspacePreview?.content ?? ''),
+    };
+  }
+
+  private readWorkspaceFilePreview(targetPath: string) {
+    const stat = fs.statSync(targetPath);
+    const maxBytes = 512 * 1024;
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const buffer = Buffer.alloc(bytesToRead);
+    const fd = fs.openSync(targetPath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, bytesToRead, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const binary = buffer.includes(0);
+    return {
+      size: stat.size,
+      truncated: stat.size > maxBytes,
+      binary,
+      content: binary ? null : buffer.toString('utf8'),
+    };
+  }
+
+  private async tryResolveBaselineMap(baselineManifest: unknown) {
+    try {
+      const baselines = await this.resolveBaseline(baselineManifest);
+      return new Map(
+        baselines.map((baseline) => [baseline.repository_id as string, baseline]),
+      );
+    } catch {
+      return new Map<string, Record<string, unknown>>();
+    }
+  }
+
+  private extractPathsFromPatchDiff(patchDiff: string): string[] {
+    const paths = new Set<string>();
+    for (const line of patchDiff.split(/\r?\n/)) {
+      if (line.startsWith('diff --git ')) {
+        const rest = line.slice('diff --git '.length).trim();
+        const quoted = rest.match(/^"a\/(.+?)"\s+"b\/(.+?)"$/);
+        if (quoted) {
+          if (this.isSafeRelativePath(quoted[1])) paths.add(quoted[1]);
+          if (this.isSafeRelativePath(quoted[2])) paths.add(quoted[2]);
+          continue;
+        }
+        const unquoted = rest.match(/^a\/(\S+)\s+b\/(\S+)$/);
+        if (unquoted) {
+          if (this.isSafeRelativePath(unquoted[1])) paths.add(unquoted[1]);
+          if (this.isSafeRelativePath(unquoted[2])) paths.add(unquoted[2]);
+        }
+      } else if (line.startsWith('--- a/') || line.startsWith('+++ b/')) {
+        const candidate = line.slice(6).trim().replace(/^"(.*)"$/, '$1');
+        if (candidate !== '/dev/null' && this.isSafeRelativePath(candidate)) {
+          paths.add(candidate);
+        }
+      }
+    }
+    return [...paths];
+  }
+
+  private async computeWorkspaceChanges(
+    reference: ReferenceSolutionEntity,
+    workspaceRoot: string,
+    repositories: Array<{ repositoryId: string; repositoryName: string; directory: string }>,
+  ) {
+    const baselineById = await this.tryResolveBaselineMap(reference.input.baselineManifest);
+    const repoNameById = new Map(repositories.map((repo) => [repo.repositoryId, repo.repositoryName]));
+    const pathsByRepo = new Map<string, Set<string>>();
+    const addPath = (repositoryId: string, filePath: string) => {
+      const normalized = filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!this.isSafeRelativePath(normalized)) return;
+      const set = pathsByRepo.get(repositoryId) ?? new Set<string>();
+      set.add(normalized);
+      pathsByRepo.set(repositoryId, set);
+    };
+
+    for (const patch of reference.patches ?? []) {
+      if (typeof patch.repository_id !== 'string' || typeof patch.patch_diff !== 'string') continue;
+      for (const relPath of this.extractPathsFromPatchDiff(patch.patch_diff)) {
+        addPath(patch.repository_id, relPath);
+      }
+    }
+    for (const test of reference.tests ?? []) {
+      if (typeof test.repository_id !== 'string' || typeof test.file_path !== 'string') continue;
+      addPath(test.repository_id, test.file_path);
+    }
+
+    const changes: Array<{
+      path: string;
+      relativePath: string;
+      repositoryId: string;
+      repositoryName: string;
+      status: 'added' | 'modified' | 'deleted';
+    }> = [];
+
+    for (const [repositoryId, relPaths] of pathsByRepo.entries()) {
+      const baselineRepoPath = baselineById.get(repositoryId)?.repository_path;
+      const workspaceRepoPath = path.join(workspaceRoot, 'repositories', repositoryId);
+      const repositoryName = repoNameById.get(repositoryId) ?? repositoryId;
+
+      for (const relPath of relPaths) {
+        const baselineFile = typeof baselineRepoPath === 'string'
+          ? path.join(baselineRepoPath, relPath)
+          : null;
+        const workspaceFile = path.join(workspaceRepoPath, relPath);
+        const inBaseline = Boolean(baselineFile && fs.existsSync(baselineFile) && fs.statSync(baselineFile).isFile());
+        const inWorkspace = fs.existsSync(workspaceFile) && fs.statSync(workspaceFile).isFile();
+
+        let status: 'added' | 'modified' | 'deleted' | null = null;
+        if (!inBaseline && inWorkspace) {
+          status = 'added';
+        } else if (inBaseline && !inWorkspace) {
+          status = 'deleted';
+        } else if (inBaseline && inWorkspace && baselineFile) {
+          const left = fs.readFileSync(baselineFile);
+          const right = fs.readFileSync(workspaceFile);
+          if (Buffer.compare(left, right) !== 0) {
+            status = 'modified';
+          }
+        } else if (!baselineRepoPath && inWorkspace) {
+          status = 'modified';
+        }
+
+        if (status) {
+          changes.push({
+            path: path.posix.join('repositories', repositoryId, relPath),
+            relativePath: relPath,
+            repositoryId,
+            repositoryName,
+            status,
+          });
+        }
+      }
+    }
+
+    changes.sort((a, b) => a.path.localeCompare(b.path));
+    return changes;
+  }
+
+  async getWorkspaceRawFileStream(referenceId: string, filePath?: string) {
+    const { targetPath } = await this.resolveWorkspaceFile(referenceId, filePath);
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.bmp': 'image/bmp',
+      '.avif': 'image/avif',
+      '.pdf': 'application/pdf',
+    };
+    return {
+      stream: fs.createReadStream(targetPath),
+      mimeType: mimeMap[ext] ?? 'application/octet-stream',
+      fileName: path.basename(targetPath),
+    };
+  }
+
+  private async requireAppliedWorkspace(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    if (reference.validation.apply_status !== 'applied') {
+      throw new BadRequestException('Apply the patches to a review workspace before opening it.');
+    }
+    const workspaceRoot = this.workspacePath(reference.id);
+    this.assertStoragePath(workspaceRoot);
+    if (!fs.existsSync(workspaceRoot)) {
+      throw new NotFoundException('The applied review workspace is no longer available.');
+    }
+    return { reference, workspaceRoot: path.resolve(workspaceRoot) };
+  }
+
+  private async resolveWorkspaceFile(referenceId: string, filePath?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+
+    const { workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
+    const targetPath = path.resolve(workspaceRoot, normalizedInput);
+    const relative = path.relative(workspaceRoot, targetPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new BadRequestException('File path must stay within the review workspace directory.');
+    }
+    if (!fs.existsSync(targetPath)) {
+      throw new NotFoundException('File was not found in this review workspace.');
+    }
+    const stat = fs.statSync(targetPath);
+    if (!stat.isFile()) {
+      throw new BadRequestException('Selected path is not a file.');
+    }
+    return {
+      targetPath,
+      relativePath: relative.replace(/\\/g, '/'),
+      stat,
+    };
+  }
+
   async executeValidation(referenceId: string) {
     const reference = await this.findReference(referenceId);
     if (reference.status !== 'pending_review') {
@@ -428,10 +792,32 @@ export class ReferenceSolutionsService {
     }
     const workspace = reference.validation.workspace as {
       status?: string;
-      repositories?: Array<{ repository_id?: string }>;
+      repositories?: Array<Record<string, unknown> & { repository_id?: string }>;
     } | undefined;
     if (workspace?.status !== 'applied' || !workspace.repositories?.length) {
       throw new BadRequestException('The applied review workspace is unavailable for execution.');
+    }
+    const workspaceRoot = this.storagePath ? this.workspacePath(reference.id) : null;
+    if (workspaceRoot && fs.existsSync(workspaceRoot)) {
+      workspace.repositories = workspace.repositories.map((repository) => {
+        const repositoryId = repository.repository_id;
+        if (typeof repositoryId !== 'string') {
+          return repository;
+        }
+        const repositoryPath = path.join(workspaceRoot, 'repositories', repositoryId);
+        if (!fs.existsSync(repositoryPath)) {
+          return repository;
+        }
+        const commands = this.suggestBuildAndTestCommands(repositoryPath);
+        return {
+          ...repository,
+          build_commands: commands.build,
+          test_commands: commands.tests,
+          setup_commands: commands.setup,
+          build_command_args: commands.buildArgs,
+          test_command_args: commands.testArgs,
+        };
+      });
     }
     const runs = Array.isArray(reference.validation.execution_runs)
       ? reference.validation.execution_runs as Array<Record<string, unknown>>
@@ -503,41 +889,97 @@ export class ReferenceSolutionsService {
       const workspace = reference.validation.workspace as {
         repositories: Array<{
           repository_id: string;
+          directory?: string;
           setup_commands?: string[][];
           build_command_args?: string[][];
           test_command_args?: string[][];
         }>;
       };
-      const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${runnerToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          reference_id: reference.id,
-          allow_network: this.config.get<string>('REFERENCE_VALIDATION_ALLOW_NETWORK') === 'true',
-          repositories: workspace.repositories.map((repository) => ({
+      const executeContainerValidation = async () => {
+        const resolvedRepositories = workspace.repositories.map((repository) => {
+          const repoDir = repository.directory
+            ? path.join(this.storagePath, 'reference-workspaces', reference.id, repository.directory)
+            : '';
+          if (repoDir && fs.existsSync(repoDir)) {
+            const detected = this.suggestBuildAndTestCommands(repoDir);
+            return {
+              repository_id: repository.repository_id,
+              setup_commands: detected.setup.map((args) => ({ args })),
+              build_commands: detected.buildArgs.map((args) => ({ args })),
+              test_commands: detected.testArgs.map((args) => ({ args })),
+            };
+          }
+          return {
             repository_id: repository.repository_id,
             setup_commands: (repository.setup_commands ?? []).map((args) => ({ args })),
-            build_commands: (repository.build_command_args ?? []).map((args) => ({ args })),
+            build_commands: dedupeCommandArgs(repository.build_command_args ?? []).map((args) => ({ args })),
             test_commands: (repository.test_command_args ?? []).map((args) => ({ args })),
-          })),
-        }),
-        headersTimeout: 1_800_000,
-        bodyTimeout: 1_800_000,
-      });
-      const result = await response.body.json() as Record<string, unknown>;
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        const detail = typeof result.detail === 'string'
-          ? result.detail
-          : `Validation runner returned HTTP ${response.statusCode}.`;
-        throw new Error(detail);
+          };
+        });
+        const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${runnerToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            reference_id: reference.id,
+            allow_network: this.config.get<string>('REFERENCE_VALIDATION_ALLOW_NETWORK') === 'true',
+            repositories: resolvedRepositories,
+          }),
+          headersTimeout: 3_600_000,
+          bodyTimeout: 3_600_000,
+        });
+        const result = await response.body.json() as Record<string, unknown>;
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          const detail = typeof result.detail === 'string'
+            ? result.detail
+            : `Validation runner returned HTTP ${response.statusCode}.`;
+          throw new Error(detail);
+        }
+        if (!Array.isArray(result.repositories)) {
+          throw new Error('The validation runner returned an invalid evidence response.');
+        }
+        return result;
+      };
+
+      let result = await executeContainerValidation();
+      let repositoryResults = result.repositories as Array<Record<string, unknown>>;
+      let buildStatus = this.aggregateExecutionStatus(repositoryResults, 'build_status');
+      let buildRepairAttempts = Number(reference.validation.build_repair_attempts ?? 0);
+      const maxBuildRepairs = Math.max(
+        0,
+        Math.min(3, Number(this.config.get<string>('REFERENCE_BUILD_REPAIR_ATTEMPTS', '3')) || 3),
+      );
+
+      while (
+        buildStatus === 'failed'
+        && buildRepairAttempts < maxBuildRepairs
+        && reference.patches?.length
+        && reference.input?.baselineManifest
+      ) {
+        buildRepairAttempts += 1;
+        try {
+          const repaired = await this.attemptBuildRepair(reference, workspace.repositories, repositoryResults);
+          if (!repaired) {
+            break;
+          }
+          reference.patches = repaired.patches;
+          await this.references.save(reference);
+          await this.applyPatches(reference.id);
+          result = await executeContainerValidation();
+          repositoryResults = result.repositories as Array<Record<string, unknown>>;
+          buildStatus = this.aggregateExecutionStatus(repositoryResults, 'build_status');
+        } catch (repairError) {
+          this.logger.warn(
+            `Automatic build repair attempt ${buildRepairAttempts} failed for reference ${reference.id}: ${
+              repairError instanceof Error ? repairError.message : String(repairError)
+            }`,
+          );
+          continue;
+        }
       }
-      if (!Array.isArray(result.repositories)) {
-        throw new Error('The validation runner returned an invalid evidence response.');
-      }
-      const repositoryResults = result.repositories as Array<Record<string, unknown>>;
+
       run.status = result.status === 'passed' ? 'passed' : 'failed';
       run.environment = {
         execution_mode: 'automatic_container',
@@ -549,8 +991,9 @@ export class ReferenceSolutionsService {
       run.completed_at = new Date().toISOString();
       reference.validation = {
         ...reference.validation,
-        build: this.aggregateExecutionStatus(repositoryResults, 'build_status'),
+        build: buildStatus,
         tests: this.aggregateExecutionStatus(repositoryResults, 'test_status'),
+        build_repair_attempts: buildRepairAttempts,
         execution_mode: 'automatic_container',
         execution_runs: runs,
       };
@@ -623,30 +1066,6 @@ export class ReferenceSolutionsService {
       const request = reference.input;
       const task = request.task as Record<string, unknown>;
       const repositories = await this.resolveBaseline(request.baselineManifest);
-      if (this.vectorContext) {
-        const queryText = [
-          typeof task.title === 'string' ? task.title : '',
-          typeof task.description === 'string' ? task.description : '',
-          typeof task.proposedPublicApi === 'string' ? task.proposedPublicApi : '',
-          typeof task.proposed_public_api === 'string' ? task.proposed_public_api : '',
-          ...(Array.isArray(task.requirements) ? task.requirements.filter((v): v is string => typeof v === 'string') : []),
-          ...(Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria.filter((v): v is string => typeof v === 'string') : []),
-          ...(Array.isArray(task.affectedModules) ? task.affectedModules.filter((v): v is string => typeof v === 'string') : []),
-        ]
-          .filter(Boolean)
-          .join(' ');
-        if (queryText.trim()) {
-          const semanticBySnapshot = await this.vectorContext.retrieveSemanticChunks({
-            snapshotIds: repositories.map((repo) => String(repo.snapshot_id)),
-            queryText,
-            limit: 48,
-          });
-          for (const repository of repositories) {
-            const snapshotId = String(repository.snapshot_id);
-            repository.vector_chunks = semanticBySnapshot[snapshotId] ?? [];
-          }
-        }
-      }
       const repositoryPaths = new Map<string, string>();
       for (const repository of repositories) {
         if (typeof repository.repository_id === 'string'
@@ -684,6 +1103,23 @@ export class ReferenceSolutionsService {
           throw new Error(detail);
         }
         const result = await response.body.json() as ReferenceGenerationResponse;
+        if (result.status === 'failed') {
+          reference.model = result.model ?? reference.model;
+          reference.promptVersion = result.prompt_version ?? reference.promptVersion;
+          reference.targetFiles = result.target_files ?? null;
+          reference.implementationPlan = result.implementation_plan ?? null;
+          reference.modifications = result.modifications ?? null;
+          reference.tests = result.tests ?? null;
+          reference.contextManifest = result.context_manifest ?? null;
+          reference.status = 'failed';
+          reference.errorMessage = result.error_message || 'Reference solution failed patch validation.';
+          reference.validation = {
+            ...reference.validation,
+            ...(result.validation ?? {}),
+          };
+          await this.references.save(reference);
+          return;
+        }
         if (
           result.status !== 'pending_review'
           || result.provider !== reference.provider
@@ -722,7 +1158,11 @@ export class ReferenceSolutionsService {
           if (!result.implementation_plan || !result.tests || !result.context_manifest) {
             throw new Error('AI service returned an incomplete reference solution.');
           }
+          reference.targetFiles = result.target_files ?? null;
           reference.implementationPlan = result.implementation_plan;
+          reference.modifications = result.modifications ?? null;
+          reference.fileChanges = result.file_changes ?? null;
+          reference.solveScript = result.solve_script ?? null;
           reference.tests = result.tests;
           reference.contextManifest = result.context_manifest;
         }
@@ -831,6 +1271,7 @@ export class ReferenceSolutionsService {
         repository_path: snapshot.checkoutPath,
         summary: analysis.summary,
         report: analysis.report,
+        context_markdown: analysis.contextMarkdown ?? null,
       });
     }
     return resolved;
@@ -852,6 +1293,10 @@ export class ReferenceSolutionsService {
       'build',
       '.next',
       '.turbo',
+      'examples',
+      'example',
+      'samples',
+      'fixtures',
     ]);
     if (excludedNames.has(name)) {
       return false;
@@ -872,7 +1317,7 @@ export class ReferenceSolutionsService {
   }
 
   private async applyGitPatch(repositoryPath: string, patchPath: string, checkOnly: boolean) {
-    const args = ['apply', '--recount', '--allow-binary-replacement', '--whitespace=nowarn'];
+    const args = ['apply', '--recount', '--whitespace=nowarn'];
     if (checkOnly) {
       args.push('--check');
     }
@@ -999,26 +1444,9 @@ export class ReferenceSolutionsService {
           }
         }
         if (validHunk && oldCount + newCount > 0) {
-          let oldStart = Number(hunkHeader[1]);
-          if (pinnedLines) {
-            const expectedOldLines = section.slice(hunkIndex + 1);
-            const expected: string[] = [];
-            for (const hunkLine of expectedOldLines) {
-              if (hunkLine.startsWith('@@ ') || hunkLine.startsWith('diff --git ')) {
-                break;
-              }
-              if (hunkLine.startsWith(' ') || hunkLine.startsWith('-')) {
-                expected.push(hunkLine.slice(1));
-              }
-            }
-            const anchored = this.findUniqueLineAnchor(pinnedLines, expected, oldStart);
-            if (anchored !== undefined) {
-              oldStart = anchored;
-            }
-          }
-          oldStart = previousOldEnd === undefined
-            ? oldStart
-            : Math.max(oldStart, previousOldEnd + 1);
+          const oldStart = previousOldEnd === undefined
+            ? Number(hunkHeader[1])
+            : Math.max(Number(hunkHeader[1]), previousOldEnd + 1);
           const newStart = previousNewEnd === undefined
             ? Number(hunkHeader[2])
             : Math.max(Number(hunkHeader[2]), previousNewEnd + 1);
@@ -1050,29 +1478,6 @@ export class ReferenceSolutionsService {
       return undefined;
     }
     return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n').split('\n');
-  }
-
-  private findUniqueLineAnchor(pinnedLines: string[], expectedOld: string[], reportedStart: number): number | undefined {
-    if (expectedOld.length === 0 || expectedOld.length > pinnedLines.length) {
-      return undefined;
-    }
-    const zeroBasedReported = Math.max(0, reportedStart - 1);
-    if (
-      zeroBasedReported + expectedOld.length <= pinnedLines.length
-      && expectedOld.every((line, offset) => pinnedLines[zeroBasedReported + offset] === line)
-    ) {
-      return reportedStart;
-    }
-    const matches: number[] = [];
-    for (let start = 0; start <= pinnedLines.length - expectedOld.length; start += 1) {
-      if (expectedOld.every((line, offset) => pinnedLines[start + offset] === line)) {
-        matches.push(start + 1);
-        if (matches.length > 1) {
-          return undefined;
-        }
-      }
-    }
-    return matches.length === 1 ? matches[0] : undefined;
   }
 
   private hasUniqueAdjacentLines(lines: string[], previous: string, current: string, next: string) {
@@ -1132,286 +1537,11 @@ export class ReferenceSolutionsService {
   }
 
   private findProjectManifests(repositoryPath: string) {
-    const manifests = new Set([
-      'package.json',
-      'pyproject.toml',
-      'requirements.txt',
-      'CMakeLists.txt',
-      'meson.build',
-      'pom.xml',
-      'build.gradle',
-      'build.gradle.kts',
-      'go.mod',
-      'Cargo.toml',
-      'Makefile',
-    ]);
-    const excludedDirectories = new Set([
-      '.git',
-      'node_modules',
-      '.venv',
-      'venv',
-      '__pycache__',
-      'dist',
-      'build',
-      'target',
-      '.gradle',
-      '.next',
-      '.turbo',
-      'examples',
-      'docs',
-    ]);
-    const found: string[] = [];
-    const visit = (directory: string, depth: number) => {
-      if (depth > 4) {
-        return;
-      }
-      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-        if (entry.isSymbolicLink()) {
-          continue;
-        }
-        const entryPath = path.join(directory, entry.name);
-        if (entry.isDirectory()) {
-          if (!excludedDirectories.has(entry.name)) {
-            visit(entryPath, depth + 1);
-          }
-        } else if (entry.isFile() && manifests.has(entry.name)) {
-          found.push(entryPath);
-        }
-      }
-    };
-    visit(repositoryPath, 0);
-    return found.sort();
+    return findProjectManifests(repositoryPath);
   }
 
   private suggestBuildAndTestCommands(repositoryPath: string) {
-    const build: string[] = [];
-    const tests: string[] = [];
-    const setup: string[][] = [];
-    const buildArgs: string[][] = [];
-    const testArgs: string[][] = [];
-    const manifestFiles = this.findProjectManifests(repositoryPath);
-    const hasRootPnpmWorkspace = fs.existsSync(path.join(repositoryPath, 'pnpm-workspace.yaml'));
-    const rootPackageJsonPath = path.join(repositoryPath, 'package.json');
-    const rootPackageJson = fs.existsSync(rootPackageJsonPath)
-      ? JSON.parse(fs.readFileSync(rootPackageJsonPath, 'utf8')) as { workspaces?: unknown }
-      : null;
-    const isJsMonorepo = hasRootPnpmWorkspace || Boolean(rootPackageJson?.workspaces);
-    const hasRootCmake = manifestFiles.some(
-      (manifest) => path.basename(manifest) === 'CMakeLists.txt' && path.dirname(manifest) === repositoryPath,
-    );
-    const hasRootMeson = manifestFiles.some(
-      (manifest) => path.basename(manifest) === 'meson.build' && path.dirname(manifest) === repositoryPath,
-    );
-    let rootJsInstalled = false;
-
-    for (const manifest of manifestFiles) {
-      if (path.basename(manifest) === 'package.json') {
-        const packageDirectory = path.dirname(manifest);
-        const prefix = path.relative(repositoryPath, packageDirectory).replace(/\\/g, '/');
-        const isRootPackage = !prefix || prefix === '.';
-        const packageJson = JSON.parse(fs.readFileSync(manifest, 'utf8')) as {
-          packageManager?: string;
-          scripts?: Record<string, unknown>;
-          dependencies?: Record<string, unknown>;
-          devDependencies?: Record<string, unknown>;
-        };
-        const scripts = packageJson.scripts ?? {};
-        const dependencies = {
-          ...(packageJson.dependencies ?? {}),
-          ...(packageJson.devDependencies ?? {}),
-        };
-        const declaredPackageManager = typeof packageJson.packageManager === 'string'
-          ? packageJson.packageManager.split('@')[0]
-          : '';
-        const packageManager = ['npm', 'pnpm', 'yarn'].includes(declaredPackageManager)
-          ? declaredPackageManager
-          : fs.existsSync(path.join(repositoryPath, 'pnpm-lock.yaml')) || fs.existsSync(path.join(packageDirectory, 'pnpm-lock.yaml'))
-            ? 'pnpm'
-            : fs.existsSync(path.join(repositoryPath, 'yarn.lock')) || fs.existsSync(path.join(packageDirectory, 'yarn.lock'))
-              ? 'yarn'
-              : fs.existsSync(path.join(packageDirectory, 'package-lock.json'))
-                ? 'npm'
-                : 'npm';
-        const prefixArgs = prefix && prefix !== '.'
-          ? ['--prefix', prefix]
-          : [];
-        if (!isJsMonorepo || isRootPackage) {
-          if (!isJsMonorepo || !rootJsInstalled) {
-            if (packageManager === 'npm') {
-              setup.push([
-                'npm',
-                ...prefixArgs,
-                'install',
-              ]);
-            } else if (packageManager === 'pnpm') {
-              setup.push([
-                'pnpm',
-                '--dir',
-                prefix || '.',
-                'install',
-                fs.existsSync(path.join(packageDirectory, 'pnpm-lock.yaml'))
-                || fs.existsSync(path.join(repositoryPath, 'pnpm-lock.yaml'))
-                  ? '--frozen-lockfile'
-                  : '--no-frozen-lockfile',
-              ]);
-            } else {
-              setup.push([
-                'yarn',
-                '--cwd',
-                prefix || '.',
-                'install',
-                fs.existsSync(path.join(packageDirectory, '.yarnrc.yml')) ? '--immutable' : '--frozen-lockfile',
-              ]);
-            }
-            if (isRootPackage) {
-              rootJsInstalled = true;
-            }
-          }
-        }
-        const buildScriptName = typeof scripts.build === 'string'
-          ? 'build'
-          : typeof scripts.compile === 'string'
-            ? 'compile'
-            : typeof scripts.typecheck === 'string'
-              ? 'typecheck'
-              : null;
-        if (buildScriptName) {
-          build.push(`${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run ${buildScriptName}`);
-          buildArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'run', buildScriptName]
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'run', buildScriptName]
-              : ['--cwd', prefix || '.', 'run', buildScriptName])]);
-        }
-        if (typeof scripts.test === 'string') {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} test`;
-          tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'test']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'test']
-              : ['--cwd', prefix || '.', 'test'])]);
-        } else if (typeof scripts['test:unit'] === 'string') {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} run test:unit`;
-          tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'run', 'test:unit']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'run', 'test:unit']
-              : ['--cwd', prefix || '.', 'run', 'test:unit'])]);
-        } else if (typeof dependencies.vitest === 'string'
-          || fs.existsSync(path.join(packageDirectory, 'vitest.config.ts'))
-          || fs.existsSync(path.join(packageDirectory, 'vitest.config.js'))) {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec vitest -- run`;
-          tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'exec', 'vitest', '--', 'run']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'exec', 'vitest', 'run']
-              : ['--cwd', prefix || '.', 'exec', 'vitest', 'run'])]);
-        } else if (typeof dependencies.jest === 'string'
-          || fs.existsSync(path.join(packageDirectory, 'jest.config.ts'))
-          || fs.existsSync(path.join(packageDirectory, 'jest.config.js'))) {
-          const testCommand = `${packageManager}${prefix ? ` --prefix ${prefix}` : ''} exec jest -- --runInBand`;
-          tests.push(testCommand);
-          testArgs.push(packageManager === 'npm'
-            ? ['npm', ...prefixArgs, 'exec', 'jest', '--', '--runInBand']
-            : [packageManager, ...(packageManager === 'pnpm'
-              ? ['--dir', prefix || '.', 'exec', 'jest', '--runInBand']
-              : ['--cwd', prefix || '.', 'exec', 'jest', '--runInBand'])]);
-        }
-        continue;
-      }
-
-      const projectDirectory = path.dirname(manifest);
-      const prefix = path.relative(repositoryPath, projectDirectory).replace(/\\/g, '/');
-      if (path.basename(manifest) === 'pyproject.toml'
-        || path.basename(manifest) === 'requirements.txt') {
-        const virtualEnv = prefix && prefix !== '.'
-          ? path.posix.join(prefix, '.venv')
-          : '.venv';
-        setup.push(['python3', '-m', 'venv', '--system-site-packages', virtualEnv]);
-        if (path.basename(manifest) === 'requirements.txt') {
-          setup.push(['python3', '-m', 'pip', 'install', '-r', path.posix.join(prefix || '.', 'requirements.txt')]);
-        } else {
-          const pyprojectText = fs.readFileSync(manifest, 'utf8');
-          const hasTestExtra = /\[project\.optional-dependencies\][\s\S]*?^\s*(test|tests|dev)\s*=/im.test(pyprojectText);
-          const extraMatch = pyprojectText.match(/\[project\.optional-dependencies\][\s\S]*?^\s*(test|tests|dev)\s*=/im);
-          const target = hasTestExtra && extraMatch
-            ? `${prefix || '.'}[${extraMatch[1].toLowerCase()}]`
-            : (prefix || '.');
-          setup.push(['python3', '-m', 'pip', 'install', '-e', target]);
-        }
-        build.push(`python -m compileall -q ${prefix || '.'}`);
-        buildArgs.push(['python', '-m', 'compileall', '-q', prefix || '.']);
-        // Always suggest pytest — the reference solution will create new test files
-        tests.push(`python -m pytest ${prefix || '.'}`);
-        testArgs.push(['python', '-m', 'pytest', prefix || '.']);
-      } else if (path.basename(manifest) === 'CMakeLists.txt') {
-        if (hasRootCmake && projectDirectory !== repositoryPath) {
-          continue;
-        }
-        const sourceDir = prefix || '.';
-        const buildDir = prefix && prefix !== '.' ? path.posix.join(prefix, 'build') : 'build';
-        const cmakeText = fs.readFileSync(manifest, 'utf8');
-        build.push(`cmake -S ${sourceDir} -B ${buildDir} -DCMAKE_BUILD_TYPE=Release`);
-        build.push(`cmake --build ${buildDir} -j2`);
-        buildArgs.push(['cmake', '-S', sourceDir, '-B', buildDir, '-DCMAKE_BUILD_TYPE=Release']);
-        buildArgs.push(['cmake', '--build', buildDir, '-j2']);
-        if (/\b(enable_testing|add_test|BUILD_TESTING)\b/i.test(cmakeText)
-          || fs.existsSync(path.join(projectDirectory, 'test'))
-          || fs.existsSync(path.join(projectDirectory, 'tests'))) {
-          tests.push(`ctest --test-dir ${buildDir} --output-on-failure`);
-          testArgs.push(['ctest', '--test-dir', buildDir, '--output-on-failure']);
-        }
-      } else if (path.basename(manifest) === 'meson.build') {
-        if (hasRootCmake || (hasRootMeson && projectDirectory !== repositoryPath)) {
-          continue;
-        }
-        const buildDir = prefix && prefix !== '.' ? path.posix.join(prefix, 'build') : 'build';
-        const mesonText = fs.readFileSync(manifest, 'utf8');
-        build.push(`meson setup ${buildDir}`);
-        build.push(`meson compile -C ${buildDir}`);
-        buildArgs.push(['meson', 'setup', buildDir]);
-        buildArgs.push(['meson', 'compile', '-C', buildDir]);
-        if (/\btest\s*\(/.test(mesonText)) {
-          tests.push(`meson test -C ${buildDir}`);
-          testArgs.push(['meson', 'test', '-C', buildDir]);
-        }
-      } else if (path.basename(manifest) === 'go.mod') {
-        build.push(`go build ${prefix || '.'}`);
-        buildArgs.push(['go', 'build', prefix || '.']);
-        tests.push(`go test ${prefix || './...'}`);
-        testArgs.push(['go', 'test', prefix ? `${prefix}/...` : './...']);
-      } else if (path.basename(manifest) === 'Cargo.toml') {
-        build.push(`cargo build --manifest-path ${path.posix.join(prefix || '.', 'Cargo.toml')}`);
-        buildArgs.push(['cargo', 'build', '--manifest-path', path.posix.join(prefix || '.', 'Cargo.toml')]);
-        tests.push(`cargo test --manifest-path ${path.posix.join(prefix || '.', 'Cargo.toml')}`);
-        testArgs.push(['cargo', 'test', '--manifest-path', path.posix.join(prefix || '.', 'Cargo.toml')]);
-      } else if (path.basename(manifest) === 'pom.xml') {
-        build.push(`mvn -f ${path.posix.join(prefix || '.', 'pom.xml')} package`);
-        buildArgs.push(['mvn', '-f', path.posix.join(prefix || '.', 'pom.xml'), 'package']);
-        tests.push(`mvn -f ${path.posix.join(prefix || '.', 'pom.xml')} test`);
-        testArgs.push(['mvn', '-f', path.posix.join(prefix || '.', 'pom.xml'), 'test']);
-      } else if (path.basename(manifest) === 'build.gradle'
-        || path.basename(manifest) === 'build.gradle.kts') {
-        const gradlePrefix = prefix && prefix !== '.' ? ['-p', prefix] : [];
-        build.push(`gradle${gradlePrefix.length ? ` ${gradlePrefix.join(' ')}` : ''} build`);
-        buildArgs.push(['gradle', ...gradlePrefix, 'build']);
-        tests.push(`gradle${gradlePrefix.length ? ` ${gradlePrefix.join(' ')}` : ''} test`);
-        testArgs.push(['gradle', ...gradlePrefix, 'test']);
-      } else if (path.basename(manifest) === 'Makefile') {
-        if (hasRootCmake || hasRootMeson) {
-          continue;
-        }
-        const makePrefix = prefix && prefix !== '.' ? ['-C', prefix] : [];
-        build.push(`make${makePrefix.length ? ` ${makePrefix.join(' ')}` : ''} build`);
-        buildArgs.push(['make', ...makePrefix, 'build']);
-        tests.push(`make${makePrefix.length ? ` ${makePrefix.join(' ')}` : ''} test`);
-        testArgs.push(['make', ...makePrefix, 'test']);
-      }
-    }
-    return { build, tests, setup, buildArgs, testArgs };
+    return suggestBuildAndTestCommands(repositoryPath);
   }
 
   private toReferenceTaskInput(task: Record<string, unknown>, taskVersion: number) {
@@ -1424,6 +1554,7 @@ export class ReferenceSolutionsService {
       acceptance_criteria: task.acceptanceCriteria ?? task.acceptance_criteria,
       constraints: task.constraints,
       affected_modules: task.affectedModules ?? task.affected_modules,
+      target_files: task.targetFiles ?? task.target_files ?? [],
       task_version: taskVersion,
     };
   }
@@ -1434,6 +1565,97 @@ export class ReferenceSolutionsService {
       throw new NotFoundException('Task was not found.');
     }
     return task;
+  }
+
+  async getValidationLogs(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    const runs = Array.isArray(reference.validation?.execution_runs)
+      ? (reference.validation.execution_runs as Array<{ status?: string }>)
+      : [];
+    const status = runs[0]?.status ?? 'not_run';
+    const runnerUrl = this.config.get<string>('VALIDATION_RUNNER_URL');
+    const runnerToken = this.config.get<string>('VALIDATION_RUNNER_TOKEN');
+    if (!runnerUrl || !runnerToken) {
+      return { referenceId, status, logs: '' };
+    }
+    try {
+      const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute/${referenceId}/logs`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${runnerToken}` },
+        headersTimeout: 10_000,
+        bodyTimeout: 10_000,
+      });
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        const body = await response.body.json() as { logs?: string };
+        return {
+          referenceId,
+          status,
+          logs: typeof body.logs === 'string' ? body.logs : '',
+        };
+      }
+    } catch {
+      // Runner may be restarting or log not yet initialized.
+    }
+    return { referenceId, status, logs: '' };
+  }
+
+  async getReferenceTestCases(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    const task = await this.tasks.findOneBy({ id: reference.taskId });
+    const manifest = Array.isArray(task?.baselineManifest) ? task.baselineManifest : [];
+    const firstEntry = manifest[0] as { analysisId?: string; snapshotId?: string; repositoryId?: string } | undefined;
+    const analysis = firstEntry?.analysisId
+      ? await this.analyses.findOneBy({ id: firstEntry.analysisId })
+      : firstEntry?.repositoryId
+        ? await this.analyses.findOne({
+          where: { repositoryId: firstEntry.repositoryId, status: 'completed' },
+          order: { createdAt: 'DESC' },
+        })
+        : null;
+
+    const existingFeatures = extractExistingFeaturesFromAnalysis(analysis);
+    const report = (analysis?.report ?? {}) as { tests?: { files?: unknown } };
+    const reportTestFiles = Array.isArray(report.tests?.files)
+      ? report.tests.files.filter((item): item is string => typeof item === 'string')
+      : [];
+    const generatedTestFiles = (reference.tests ?? [])
+      .map((item) => item?.file_path)
+      .filter((item): item is string => typeof item === 'string' && item.length > 0);
+    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
+
+    const repoId = firstEntry?.repositoryId ?? '';
+    const appliedRepoDir = repoId
+      ? path.join(this.workspacePath(reference.id), 'repositories', repoId)
+      : '';
+    let checkoutPath = appliedRepoDir && fs.existsSync(appliedRepoDir) ? appliedRepoDir : '';
+    if (!checkoutPath && firstEntry?.snapshotId) {
+      const snapshot = await this.snapshots
+        .createQueryBuilder('snapshot')
+        .addSelect('snapshot.checkoutPath')
+        .where('snapshot.id = :snapshotId', { snapshotId: firstEntry.snapshotId })
+        .getOne();
+      if (snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)) {
+        checkoutPath = snapshot.checkoutPath;
+      }
+    }
+
+    if (!checkoutPath) {
+      return { referenceId, testCases: [], existingFeatures };
+    }
+
+    const runs = Array.isArray(reference.validation?.execution_runs)
+      ? (reference.validation.execution_runs as Array<{ repositories?: Array<Record<string, unknown>> }>)
+      : [];
+    const latestRunRepos = runs[0]?.repositories ?? [];
+    const runnerCases = parseRunnerTestCases(latestRunRepos);
+    const overallStatus = String(reference.validation?.tests ?? 'not_run');
+    const testCases = extractWorkspaceTestCases({
+      checkoutPath,
+      testFiles: allTestFiles,
+      runnerCases,
+      overallStatus,
+    });
+    return { referenceId, status: overallStatus, testCases, existingFeatures };
   }
 
   private async findReference(referenceId: string) {
@@ -1458,6 +1680,92 @@ export class ReferenceSolutionsService {
     return statuses.length > 0 && statuses.every((status) => status === 'passed')
       ? 'passed'
       : 'not_configured';
+  }
+
+  private async attemptBuildRepair(
+    reference: ReferenceSolutionEntity,
+    workspaceRepos: Array<{ repository_id: string; directory?: string }>,
+    repositoryResults: Array<Record<string, unknown>>,
+  ): Promise<{ patches: GeneratedRepositoryPatch[] } | null> {
+    const failedBuildLines: string[] = [];
+    let buildCommand = 'build';
+    for (const repoResult of repositoryResults) {
+      const buildCommands = Array.isArray(repoResult.build)
+        ? (repoResult.build as Array<Record<string, unknown>>)
+        : [];
+      for (const cmd of buildCommands) {
+        if (cmd.status === 'failed') {
+          if (Array.isArray(cmd.command)) {
+            buildCommand = cmd.command.map(String).join(' ');
+          }
+          const combined = [cmd.stdout, cmd.stderr, cmd.error]
+            .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+            .join('\n');
+          if (combined) {
+            failedBuildLines.push(combined);
+          }
+        }
+      }
+    }
+    const errorLogs = failedBuildLines.join('\n---\n').slice(0, 18000);
+    if (!errorLogs) {
+      return null;
+    }
+
+    const modifiedSources: Array<{ repository_id: string; file_path: string; content: string }> = [];
+    for (const patch of reference.patches ?? []) {
+      const wsRepo = workspaceRepos.find((r) => r.repository_id === patch.repository_id);
+      if (!wsRepo?.directory) {
+        continue;
+      }
+      const repoDir = path.join(this.storagePath, 'reference-workspaces', reference.id, wsRepo.directory);
+      const matches = Array.from(patch.patch_diff.matchAll(/^diff --git a\/(.+?) b\/(.+?)$/gm));
+      const uniquePaths = Array.from(new Set(matches.flatMap((m) => [m[1], m[2]])));
+      for (const relPath of uniquePaths.slice(0, 8)) {
+        const fullPath = path.resolve(repoDir, relPath);
+        if (!fullPath.startsWith(path.resolve(repoDir) + path.sep) || !fs.existsSync(fullPath)) {
+          continue;
+        }
+        try {
+          const content = fs.readFileSync(fullPath, 'utf8');
+          modifiedSources.push({
+            repository_id: patch.repository_id,
+            file_path: relPath,
+            content: content.slice(0, 50000),
+          });
+        } catch {
+          // Ignore unreadable modified files
+        }
+      }
+    }
+
+    const repositories = await this.resolveBaseline(reference.input.baselineManifest);
+    const serviceUrl = this.config.get<string>('AI_SERVICE_URL', 'http://localhost:8000').replace(/\/+$/, '');
+    const response = await undiciRequest(`${serviceUrl}/api/v1/references/repair-build`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        operation_id: `${reference.id}-build-repair`,
+        provider: reference.provider,
+        task: this.toReferenceTaskInput(reference.input.task as Record<string, unknown>, reference.taskVersion),
+        repositories,
+        current_patches: reference.patches,
+        build_command: buildCommand,
+        error_logs: errorLogs,
+        modified_sources: modifiedSources,
+      }),
+      headersTimeout: 1_220_000,
+      bodyTimeout: 1_220_000,
+      signal: AbortSignal.timeout(1_210_000),
+    });
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new Error(this.readProviderError(response.statusCode, await response.body.text()));
+    }
+    const repaired = await response.body.json() as { patches?: GeneratedRepositoryPatch[] };
+    if (!Array.isArray(repaired.patches) || !repaired.patches.length) {
+      return null;
+    }
+    return { patches: repaired.patches };
   }
 
   private assertStoragePath(checkoutPath: string) {

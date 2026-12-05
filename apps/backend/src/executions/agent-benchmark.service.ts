@@ -16,6 +16,12 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { request as undiciRequest } from 'undici';
 import { Repository } from 'typeorm';
+import { dedupeCommandArgs } from '../common/build-test-commands';
+import {
+  extractExistingFeaturesFromAnalysis,
+  extractWorkspaceTestCases,
+  parseRunnerTestCases,
+} from '../common/test-case-parser';
 import { AgentConfigEntity } from '../agents/entities/agent-config.entity';
 import { AgentEntity } from '../agents/entities/agent.entity';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
@@ -73,12 +79,13 @@ export class AgentBenchmarkService {
     const agentIds = Array.isArray(input.agentIds)
       ? input.agentIds.filter((value): value is string => typeof value === 'string')
       : [];
-    if (agentIds.length !== 2 || new Set(agentIds).size !== 2) {
-      throw new BadRequestException('Select exactly two different coding agents.');
+    const uniqueAgentIds = Array.from(new Set(agentIds));
+    if (uniqueAgentIds.length === 0 || uniqueAgentIds.length !== agentIds.length) {
+      throw new BadRequestException('Select at least one unique coding agent.');
     }
-    const selectedAgents = await Promise.all(agentIds.map((id) => this.agents.findOneBy({ id })));
+    const selectedAgents = await Promise.all(uniqueAgentIds.map((id) => this.agents.findOneBy({ id })));
     if (selectedAgents.some((agent) => !agent || agent.status !== 'ready')) {
-      throw new BadRequestException('Both selected agents must exist and be ready.');
+      throw new BadRequestException('All selected agents must exist and be ready.');
     }
     const agents = selectedAgents as AgentEntity[];
     const baseline = task.baselineManifest;
@@ -222,13 +229,13 @@ export class AgentBenchmarkService {
       }
 
       const runnerUrl = this.config.get<string>(
-        isHarbor ? 'HARBOR_RUNNER_URL' : 'VALIDATION_RUNNER_URL',
+        isHarbor ? 'AGENT_BENCHMARK_HARBOR_RUNNER_URL' : 'VALIDATION_RUNNER_URL',
       );
       const runnerToken = this.config.get<string>('VALIDATION_RUNNER_TOKEN');
       if (!runnerUrl || !runnerToken) {
         throw new ServiceUnavailableException(
           isHarbor
-            ? 'Harbor execution is not configured. Set HARBOR_RUNNER_URL and VALIDATION_RUNNER_TOKEN.'
+            ? 'Harbor benchmark execution is not configured. Set AGENT_BENCHMARK_HARBOR_RUNNER_URL and VALIDATION_RUNNER_TOKEN.'
             : 'Isolated agent execution is not configured. Set VALIDATION_RUNNER_URL and VALIDATION_RUNNER_TOKEN.',
         );
       }
@@ -484,7 +491,7 @@ export class AgentBenchmarkService {
         repositoryPlans.push({
           repository_id: repositoryId,
           setup_commands: (repositoryWorkspace?.setup_commands ?? []).map((args) => ({ args })),
-          build_commands: (repositoryWorkspace?.build_command_args ?? []).map((args) => ({ args })),
+          build_commands: dedupeCommandArgs(repositoryWorkspace?.build_command_args ?? []).map((args) => ({ args })),
           public_test_commands: (repositoryWorkspace?.test_command_args ?? []).map((args) => ({ args })),
           hidden_test_commands: hiddenSuite
             .filter((hidden) => hidden.repositoryId === repositoryId)
@@ -630,10 +637,310 @@ export class AgentBenchmarkService {
   async getExecution(executionId: string) {
     const execution = await this.executions.findOne({
       where: { id: executionId },
+      relations: ['assignment', 'assignment.agent', 'submissions', 'submissions.evaluations'],
+    });
+    if (!execution) throw new NotFoundException('Agent execution was not found.');
+    const executionLog = await this.readExecutionLogTail(execution.logArtifact, 100_000);
+    return {
+      ...execution,
+      executionLog,
+    };
+  }
+
+  async getExecutionWorkspaceTree(executionId: string) {
+    const { execution, workspaceRoot, repositories, baselineById } = await this.ensureExecutionReviewWorkspace(executionId);
+    const entries: Array<{ path: string; type: 'file' | 'directory' }> = [];
+    const maxEntries = 25_000;
+    const walk = (dirPath: string, relativeBase: string) => {
+      if (entries.length >= maxEntries) return;
+      const dirEntries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const entry of dirEntries) {
+        if (entries.length >= maxEntries) break;
+        if (entry.isSymbolicLink()) continue;
+        if (entry.name === '.git' || entry.name === 'node_modules') continue;
+        const relPath = relativeBase ? `${relativeBase}/${entry.name}` : entry.name;
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          entries.push({ path: relPath, type: 'directory' });
+          walk(fullPath, relPath);
+        } else if (entry.isFile()) {
+          entries.push({ path: relPath, type: 'file' });
+        }
+      }
+    };
+    walk(workspaceRoot, '');
+
+    const submission = execution.submissions?.[0];
+    const patchBundles = (submission?.metadata?.patchBundles ?? {}) as Record<string, string>;
+    const changes: Array<{
+      path: string;
+      relativePath: string;
+      repositoryId: string;
+      repositoryName: string;
+      status: 'added' | 'modified' | 'deleted';
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const repo of repositories) {
+      const patch = patchBundles[repo.repositoryId] ?? '';
+      if (!patch.trim()) continue;
+      const baselineRepoPath = baselineById.get(repo.repositoryId)?.repository_path as string | undefined;
+      const workspaceRepoPath = path.join(workspaceRoot, 'repositories', repo.repositoryId);
+      for (const relPath of this.extractPathsFromPatchDiff(patch)) {
+        const fullRelPath = `repositories/${repo.repositoryId}/${relPath}`;
+        if (seen.has(fullRelPath)) continue;
+        seen.add(fullRelPath);
+        const baselineTarget = baselineRepoPath ? path.resolve(baselineRepoPath, relPath) : null;
+        const workspaceTarget = path.resolve(workspaceRepoPath, relPath);
+        const hasBaseline = Boolean(baselineTarget && fs.existsSync(baselineTarget) && fs.statSync(baselineTarget).isFile());
+        const hasWorkspace = fs.existsSync(workspaceTarget) && fs.statSync(workspaceTarget).isFile();
+        if (!hasBaseline && !hasWorkspace) continue;
+        changes.push({
+          path: fullRelPath,
+          relativePath: relPath,
+          repositoryId: repo.repositoryId,
+          repositoryName: repo.repositoryName,
+          status: !hasBaseline ? 'added' : !hasWorkspace ? 'deleted' : 'modified',
+        });
+      }
+    }
+
+    return {
+      executionId: execution.id,
+      taskId: execution.assignment.taskId,
+      repositories,
+      entries,
+      changes,
+    };
+  }
+
+  async getExecutionWorkspaceFileContent(executionId: string, filePath?: string) {
+    const { workspaceRoot } = await this.ensureExecutionReviewWorkspace(executionId);
+    const { targetPath, relativePath } = this.resolveExecutionWorkspaceFile(workspaceRoot, filePath);
+    const preview = this.readWorkspaceFilePreview(targetPath);
+    return {
+      path: relativePath,
+      ...preview,
+    };
+  }
+
+  async getExecutionWorkspaceFileDiff(executionId: string, filePath?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+    const { workspaceRoot, baselineById } = await this.ensureExecutionReviewWorkspace(executionId);
+    const workspaceTargetPath = path.resolve(workspaceRoot, normalizedInput);
+    const relativeToWorkspace = path.relative(workspaceRoot, workspaceTargetPath).replace(/\\/g, '/');
+    if (!relativeToWorkspace || relativeToWorkspace.startsWith('..') || path.isAbsolute(relativeToWorkspace)) {
+      throw new BadRequestException('File path must stay within the execution workspace directory.');
+    }
+
+    const match = relativeToWorkspace.match(/^repositories\/([^/]+)\/(.+)$/);
+    if (!match) {
+      throw new BadRequestException('Diff path must point to a file inside a repository folder.');
+    }
+    const [, repositoryId, repoRelativePath] = match;
+    if (!this.isSafeRelativePath(repoRelativePath)) {
+      throw new BadRequestException('File path must stay within the repository directory.');
+    }
+
+    const baselineRepoPath = baselineById.get(repositoryId)?.repository_path as string | undefined;
+    const baselineTargetPath = typeof baselineRepoPath === 'string'
+      ? path.resolve(baselineRepoPath, repoRelativePath)
+      : null;
+    if (baselineTargetPath && typeof baselineRepoPath === 'string') {
+      const relBaseline = path.relative(path.resolve(baselineRepoPath), baselineTargetPath);
+      if (!relBaseline || relBaseline.startsWith('..') || path.isAbsolute(relBaseline)) {
+        throw new BadRequestException('File path must stay within the baseline repository directory.');
+      }
+    }
+
+    const hasBaselineFile = Boolean(
+      baselineTargetPath && fs.existsSync(baselineTargetPath) && fs.statSync(baselineTargetPath).isFile(),
+    );
+    const hasWorkspaceFile = fs.existsSync(workspaceTargetPath) && fs.statSync(workspaceTargetPath).isFile();
+    if (!hasBaselineFile && !hasWorkspaceFile) {
+      throw new NotFoundException('File was not found in the baseline snapshot or execution workspace.');
+    }
+
+    const baselinePreview = hasBaselineFile && baselineTargetPath
+      ? this.readWorkspaceFilePreview(baselineTargetPath)
+      : null;
+    const workspacePreview = hasWorkspaceFile
+      ? this.readWorkspaceFilePreview(workspaceTargetPath)
+      : null;
+
+    const status: 'added' | 'modified' | 'deleted' = !hasBaselineFile
+      ? 'added'
+      : !hasWorkspaceFile
+        ? 'deleted'
+        : 'modified';
+    const binary = Boolean(baselinePreview?.binary || workspacePreview?.binary);
+    const truncated = Boolean(baselinePreview?.truncated || workspacePreview?.truncated);
+
+    return {
+      path: relativeToWorkspace,
+      status,
+      binary,
+      truncated,
+      size: workspacePreview?.size ?? baselinePreview?.size ?? 0,
+      originalContent: binary ? null : (baselinePreview?.content ?? ''),
+      modifiedContent: binary ? null : (workspacePreview?.content ?? ''),
+    };
+  }
+
+  async getExecutionWorkspaceRawFileStream(executionId: string, filePath?: string) {
+    const { workspaceRoot } = await this.ensureExecutionReviewWorkspace(executionId);
+    const { targetPath, relativePath } = this.resolveExecutionWorkspaceFile(workspaceRoot, filePath);
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.pdf': 'application/pdf',
+    };
+    return {
+      stream: fs.createReadStream(targetPath),
+      mimeType: mimeByExt[ext] ?? 'application/octet-stream',
+      fileName: path.basename(relativePath),
+    };
+  }
+
+  private async ensureExecutionReviewWorkspace(executionId: string) {
+    const execution = await this.executions.findOne({
+      where: { id: executionId },
       relations: ['assignment', 'assignment.agent', 'submissions'],
     });
     if (!execution) throw new NotFoundException('Agent execution was not found.');
-    return execution;
+
+    const baseline = await this.resolveBaseline(execution.assignment.baselineManifest);
+    const baselineById = new Map(
+      baseline.map((item) => [item.repository_id as string, item]),
+    );
+    const repositories = baseline.map((item) => ({
+      repositoryId: item.repository_id as string,
+      repositoryName: (item.repository_name as string) ?? (item.repository_id as string),
+      directory: `repositories/${item.repository_id as string}`,
+    }));
+
+    const workspaceRoot = path.join(this.storagePath, 'agent-review-workspaces', execution.id);
+    this.assertStoragePath(workspaceRoot);
+    const markerPath = path.join(workspaceRoot, '.forgebench-review-marker.json');
+    const submission = execution.submissions?.[0];
+    const patchBundles = (submission?.metadata?.patchBundles ?? {}) as Record<string, string>;
+    const markerSignature = JSON.stringify({
+      executionId: execution.id,
+      status: execution.status,
+      completedAt: execution.completedAt?.toISOString() ?? null,
+      patchBytes: submission?.metadata?.patchBytes ?? 0,
+    });
+
+    let alreadyMaterialized = false;
+    if (fs.existsSync(markerPath)) {
+      try {
+        const existing = fs.readFileSync(markerPath, 'utf8');
+        if (existing === markerSignature) {
+          alreadyMaterialized = true;
+        }
+      } catch {
+        alreadyMaterialized = false;
+      }
+    }
+
+    if (!alreadyMaterialized) {
+      await fs.promises.rm(workspaceRoot, { recursive: true, force: true });
+      await fs.promises.mkdir(workspaceRoot, { recursive: true });
+      for (const item of baseline) {
+        const repositoryId = item.repository_id as string;
+        const sourcePath = item.repository_path as string;
+        const repositoryPath = path.join(workspaceRoot, 'repositories', repositoryId);
+        await fs.promises.mkdir(path.dirname(repositoryPath), { recursive: true });
+        await fs.promises.cp(sourcePath, repositoryPath, {
+          recursive: true,
+          filter: (source) => this.shouldCopySnapshotEntry(source),
+        });
+        const repositoryPatch = patchBundles[repositoryId] ?? '';
+        if (repositoryPatch.trim()) {
+          const patchPath = path.join(workspaceRoot, `.review-${repositoryId}.patch`);
+          await fs.promises.writeFile(patchPath, repositoryPatch, 'utf8');
+          await this.tryApplyEvaluationPatch(repositoryPath, patchPath);
+        }
+      }
+      await fs.promises.writeFile(markerPath, markerSignature, 'utf8');
+    }
+
+    return {
+      execution,
+      workspaceRoot,
+      repositories,
+      baselineById,
+    };
+  }
+
+  private resolveExecutionWorkspaceFile(workspaceRoot: string, filePath?: string) {
+    const normalized = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalized) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+    const targetPath = path.resolve(workspaceRoot, normalized);
+    const rel = path.relative(workspaceRoot, targetPath).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new BadRequestException('File path must stay within the execution workspace directory.');
+    }
+    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      throw new NotFoundException('File was not found in the execution workspace.');
+    }
+    return { targetPath, relativePath: rel };
+  }
+
+  private readWorkspaceFilePreview(targetPath: string) {
+    const stat = fs.statSync(targetPath);
+    const maxBytes = 512 * 1024;
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const buffer = Buffer.alloc(bytesToRead);
+    const fd = fs.openSync(targetPath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, bytesToRead, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const binary = buffer.includes(0);
+    return {
+      size: stat.size,
+      truncated: stat.size > maxBytes,
+      binary,
+      content: binary ? null : buffer.toString('utf8'),
+    };
+  }
+
+  private extractPathsFromPatchDiff(patchDiff: string): string[] {
+    const paths = new Set<string>();
+    for (const line of patchDiff.split(/\r?\n/)) {
+      if (line.startsWith('diff --git ')) {
+        const rest = line.slice('diff --git '.length).trim();
+        const quoted = rest.match(/^"a\/(.+?)"\s+"b\/(.+?)"$/);
+        if (quoted) {
+          if (this.isSafeRelativePath(quoted[1])) paths.add(quoted[1]);
+          if (this.isSafeRelativePath(quoted[2])) paths.add(quoted[2]);
+          continue;
+        }
+        const unquoted = rest.match(/^a\/(\S+)\s+b\/(\S+)$/);
+        if (unquoted) {
+          if (this.isSafeRelativePath(unquoted[1])) paths.add(unquoted[1]);
+          if (this.isSafeRelativePath(unquoted[2])) paths.add(unquoted[2]);
+        }
+      }
+    }
+    return Array.from(paths);
   }
 
   async getEvaluation(evaluationId: string) {
@@ -645,6 +952,71 @@ export class AgentBenchmarkService {
     return evaluation;
   }
 
+  async getEvaluationTestCases(evaluationId: string) {
+    const evaluation = await this.evaluations.findOne({
+      where: { id: evaluationId },
+      relations: ['reference', 'submission', 'submission.execution', 'submission.execution.assignment'],
+    });
+    if (!evaluation) throw new NotFoundException('Evaluation was not found.');
+
+    const assignment = evaluation.submission?.execution?.assignment;
+    const manifest = Array.isArray(assignment?.baselineManifest) ? assignment.baselineManifest : [];
+    const firstEntry = manifest[0] as { analysisId?: string; snapshotId?: string; repositoryId?: string } | undefined;
+    const analysis = firstEntry?.analysisId
+      ? await this.analyses.findOneBy({ id: firstEntry.analysisId })
+      : firstEntry?.repositoryId
+        ? await this.analyses.findOne({
+          where: { repositoryId: firstEntry.repositoryId, status: 'completed' },
+          order: { createdAt: 'DESC' },
+        })
+        : null;
+
+    const existingFeatures = extractExistingFeaturesFromAnalysis(analysis);
+    const report = (analysis?.report ?? {}) as { tests?: { files?: unknown } };
+    const reportTestFiles = Array.isArray(report.tests?.files)
+      ? report.tests.files.filter((item): item is string => typeof item === 'string')
+      : [];
+    const generatedTestFiles = (evaluation.reference?.tests ?? [])
+      .map((item) => item?.file_path)
+      .filter((item): item is string => typeof item === 'string' && item.length > 0);
+    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
+
+    const repoId = firstEntry?.repositoryId ?? '';
+    const evalRepoDir = evaluation.workspacePath && repoId
+      ? path.join(evaluation.workspacePath, 'repositories', repoId)
+      : '';
+    let checkoutPath = evalRepoDir && fs.existsSync(evalRepoDir) ? evalRepoDir : '';
+    if (!checkoutPath && firstEntry?.snapshotId) {
+      const snapshot = await this.snapshots
+        .createQueryBuilder('snapshot')
+        .addSelect('snapshot.checkoutPath')
+        .where('snapshot.id = :snapshotId', { snapshotId: firstEntry.snapshotId })
+        .getOne();
+      if (snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)) {
+        checkoutPath = snapshot.checkoutPath;
+      }
+    }
+
+    if (!checkoutPath) {
+      return { evaluationId, status: evaluation.status, testCases: [], existingFeatures };
+    }
+
+    const runnerRepos = Array.isArray(evaluation.testResults)
+      ? (evaluation.testResults as Array<Record<string, unknown>>)
+      : [];
+    const runnerCases = parseRunnerTestCases(runnerRepos);
+    const overallStatus = evaluation.status === 'completed'
+      ? ((evaluation.metrics as { publicRegressionTests?: number } | null)?.publicRegressionTests === 20 ? 'passed' : 'failed')
+      : evaluation.status;
+    const testCases = extractWorkspaceTestCases({
+      checkoutPath,
+      testFiles: allTestFiles,
+      runnerCases,
+      overallStatus,
+    });
+    return { evaluationId, status: evaluation.status, testCases, existingFeatures };
+  }
+
   async getTaskBenchmark(taskId: string) {
     const task = await this.tasks.findOneBy({ id: taskId });
     if (!task) throw new NotFoundException('Task was not found.');
@@ -653,11 +1025,74 @@ export class AgentBenchmarkService {
       relations: ['agent', 'executions', 'executions.submissions', 'executions.submissions.evaluations'],
       order: { assignedAt: 'DESC' },
     });
+    const enrichedAssignments = await Promise.all(
+      assignments.map(async (assignment) => ({
+        ...assignment,
+        executions: await Promise.all(
+          (assignment.executions ?? []).map(async (execution) => ({
+            ...execution,
+            executionLog: await this.readExecutionLogTail(execution.logArtifact),
+          })),
+        ),
+      })),
+    );
     return {
       taskId,
       taskVersion: task.currentVersion,
-      assignments,
+      assignments: enrichedAssignments,
     };
+  }
+
+  private async readExecutionLogTail(logPath: string | null | undefined, maxChars = 12000): Promise<string | null> {
+    if (!logPath) return null;
+    try {
+      const content = await fs.promises.readFile(logPath, 'utf8');
+      if (content.length <= maxChars) return content;
+      return `… earlier log output omitted …\n${content.slice(-maxChars)}`;
+    } catch {
+      return null;
+    }
+  }
+
+  async getExecutionLogs(executionId: string): Promise<{ executionId: string; status: string; logs: string }> {
+    const execution = await this.executions.findOne({
+      where: { id: executionId },
+      relations: ['assignment', 'assignment.agent'],
+    });
+    if (!execution) throw new NotFoundException('Agent execution was not found.');
+    if (execution.status === 'submitted' || execution.status === 'failed') {
+      const saved = await this.readExecutionLogTail(execution.logArtifact);
+      if (saved) {
+        return { executionId, status: execution.status, logs: saved };
+      }
+    }
+    const isHarbor = execution.assignment?.agent?.adapterType === 'harbor';
+    const runnerUrl = this.config.get<string>(
+      isHarbor ? 'AGENT_BENCHMARK_HARBOR_RUNNER_URL' : 'VALIDATION_RUNNER_URL',
+    );
+    const runnerToken = this.config.get<string>('VALIDATION_RUNNER_TOKEN');
+    if (!runnerUrl || !runnerToken) {
+      return { executionId, status: execution.status, logs: '' };
+    }
+    try {
+      const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute-agent/${executionId}/logs`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${runnerToken}` },
+        headersTimeout: 5000,
+        bodyTimeout: 5000,
+      });
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return { executionId, status: execution.status, logs: '' };
+      }
+      const payload = await response.body.json() as { logs?: unknown };
+      return {
+        executionId,
+        status: execution.status,
+        logs: typeof payload.logs === 'string' ? payload.logs : '',
+      };
+    } catch {
+      return { executionId, status: execution.status, logs: '' };
+    }
   }
 
   private readAdapterCommand(settings: Record<string, unknown>) {

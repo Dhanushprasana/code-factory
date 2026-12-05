@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { In, Repository } from 'typeorm';
 import { VectorContextService } from '../analysis/vector-context.service';
+import { LlmConfigsService, ResolvedLlmConfig } from '../llm-configs/llm-configs.service';
 import { ProjectEntity } from '../projects/entities/project.entity';
 import { ProjectRepositoryEntity } from '../repositories/entities/project-repository.entity';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
@@ -40,6 +41,7 @@ const TASK_CATEGORIES = [
 const TASK_DIFFICULTIES = ['easy', 'medium', 'hard'] as const;
 
 interface SuggestTasksInput {
+  llmConfigId?: unknown;
   provider?: unknown;
   analysisIds?: unknown;
   userIdea?: unknown;
@@ -63,6 +65,8 @@ interface SaveTaskInput {
   acceptanceCriteria?: unknown;
   constraints?: unknown;
   affectedModules?: unknown;
+  targetFiles?: unknown;
+  evidence?: unknown;
 }
 
 interface TaskSuggestionResponse {
@@ -76,7 +80,7 @@ interface TaskSuggestionResponse {
   context_manifest: Record<string, unknown>;
 }
 
-type TaskProvider = 'openrouter' | 'ollama';
+type TaskProvider = 'openrouter' | 'ollama' | 'antigravity';
 
 @Injectable()
 export class TasksService {
@@ -103,6 +107,8 @@ export class TasksService {
     private readonly versions: Repository<TaskVersionEntity>,
     @Optional()
     private readonly vectorContext?: VectorContextService,
+    @Optional()
+    private readonly llmConfigs?: LlmConfigsService,
   ) {}
 
   async getProjectContext(projectId: string) {
@@ -144,6 +150,9 @@ export class TasksService {
         analyzedAt: analysis?.createdAt ?? null,
         modules,
         ready: Boolean(analysis && snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)),
+        regressionStatus: analysis?.regressionStatus ?? null,
+        regressionError: analysis?.regressionError ?? null,
+        testsPassed: analysis?.regressionStatus === 'passed',
       };
     }));
     return { projectId, components };
@@ -153,17 +162,58 @@ export class TasksService {
     await this.requireProject(projectId);
     const items = await this.tasks.find({
       where: { projectId },
+      relations: ['project'],
       order: { updatedAt: 'DESC' },
     });
-    return items.map((task) => this.toTask(task));
+    return this.enrichTasks(items);
   }
 
   async listTasks(projectId?: string) {
     if (projectId) {
       return this.listProjectTasks(projectId);
     }
-    const items = await this.tasks.find({ order: { updatedAt: 'DESC' }, take: 200 });
-    return items.map((task) => this.toTask(task));
+    const items = await this.tasks.find({
+      relations: ['project'],
+      order: { updatedAt: 'DESC' },
+      take: 200,
+    });
+    return this.enrichTasks(items);
+  }
+
+  private async enrichTasks(items: TaskEntity[]) {
+    if (items.length === 0) return [];
+    const projectIds = Array.from(new Set(items.map((item) => item.projectId).filter(Boolean)));
+    const associations = projectIds.length > 0
+      ? await this.projectRepositories.find({
+          where: { projectId: In(projectIds) },
+          relations: ['repository'],
+        })
+      : [];
+    const repoNameById = new Map<string, string>();
+    for (const assoc of associations) {
+      if (assoc.repository?.fullName) {
+        repoNameById.set(assoc.repositoryId, assoc.repository.fullName);
+      }
+    }
+    return items.map((task) => {
+      const repoNames = Array.isArray(task.baselineManifest)
+        ? Array.from(
+            new Set(
+              task.baselineManifest
+                .map((entry) => {
+                  const repoId = typeof entry?.repositoryId === 'string' ? entry.repositoryId : '';
+                  return repoId ? repoNameById.get(repoId) : undefined;
+                })
+                .filter((name): name is string => Boolean(name)),
+            ),
+          )
+        : [];
+      return {
+        ...this.toTask(task),
+        projectName: task.project?.name ?? null,
+        repositoryNames: repoNames,
+      };
+    });
   }
 
   async listGenerations(projectId: string) {
@@ -198,11 +248,23 @@ export class TasksService {
         repository.vector_chunks = semanticBySnapshot[snapshotId] ?? [];
       }
     }
+    const resolvedLlm: ResolvedLlmConfig | null = validated.llmConfigId && this.llmConfigs
+      ? await this.llmConfigs.resolveById(validated.llmConfigId)
+      : validated.provider && this.llmConfigs
+        ? this.llmConfigs.resolveFromEnv(validated.provider)
+        : null;
+    const effectiveProvider = resolvedLlm?.provider ?? validated.provider;
+    if (!effectiveProvider) {
+      throw new BadRequestException('Choose an LLM configuration or provider for task generation.');
+    }
+
     const generation = await this.generations.save(this.generations.create({
       projectId,
       status: 'running',
       input: {
-        provider: validated.provider,
+        llmConfigId: resolvedLlm?.id ?? null,
+        provider: effectiveProvider,
+        model: resolvedLlm?.model ?? null,
         analysisIds: validated.analysisIds,
         userIdea: validated.userIdea,
         category: validated.category,
@@ -218,25 +280,47 @@ export class TasksService {
     try {
       const serviceUrl = this.config.get<string>('AI_SERVICE_URL', 'http://localhost:8000')
         .replace(/\/+$/, '');
-      const response = await fetch(`${serviceUrl}/api/v1/tasks/suggest`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          operation_id: generation.id,
-          project_id: projectId,
-          provider: validated.provider,
-          user_idea: validated.userIdea,
-          category: validated.category,
-          difficulty: validated.difficulty,
-          constraints: validated.constraints,
-          count: validated.count,
-          scope_filter: validated.scopeFilter,
-          task_categories: validated.taskCategories,
-          verify_tasks: validated.verifyTasks,
-          repositories,
-        }),
-        signal: AbortSignal.timeout(310_000),
-      });
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const openRouterApiKey = this.config.get<string>('OPENROUTER_API_KEY')?.trim();
+      const antigravityApiKey = (
+        this.config.get<string>('ANTIGRAVITY_API_KEY')
+        || this.config.get<string>('GEMINI_API_KEY')
+      )?.trim();
+      const effectiveApiKey = resolvedLlm?.apiKey
+        ?? (effectiveProvider === 'openrouter' ? openRouterApiKey : effectiveProvider === 'antigravity' ? antigravityApiKey : undefined);
+      if (effectiveProvider !== 'ollama' && effectiveApiKey) {
+        headers.authorization = `Bearer ${effectiveApiKey}`;
+      }
+      const aiRequestTimeout = AbortSignal.timeout(420_000);
+      let response: Response;
+      try {
+        response = await fetch(`${serviceUrl}/api/v1/tasks/suggest`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            operation_id: generation.id,
+            project_id: projectId,
+            provider: effectiveProvider,
+            ...(resolvedLlm?.model ? { model: resolvedLlm.model } : {}),
+            ...(resolvedLlm?.baseUrl ? { base_url: resolvedLlm.baseUrl } : {}),
+            user_idea: validated.userIdea,
+            category: validated.category,
+            difficulty: validated.difficulty,
+            constraints: validated.constraints,
+            count: validated.count,
+            scope_filter: validated.scopeFilter,
+            task_categories: validated.taskCategories,
+            verify_tasks: validated.verifyTasks,
+            repositories,
+          }),
+          signal: aiRequestTimeout,
+        });
+      } catch (error) {
+        if (aiRequestTimeout.aborted) {
+          throw new GatewayTimeoutException('Task generation timed out while waiting for the AI service.');
+        }
+        throw error;
+      }
       if (!response.ok) {
         const detail = await this.readProviderError(response);
         generation.status = 'failed';
@@ -318,6 +402,7 @@ export class TasksService {
       acceptance_criteria: input.acceptanceCriteria ?? original.acceptance_criteria,
       constraints: input.constraints ?? original.constraints,
       affected_modules: input.affectedModules ?? original.affected_modules,
+      target_files: input.targetFiles ?? original.target_files ?? [],
     };
     const content = this.normalizeTask(candidate);
     const baselineManifest = this.getBaselineManifest(generation.contextManifest);
@@ -361,6 +446,8 @@ export class TasksService {
       acceptance_criteria: input.acceptanceCriteria ?? current.acceptanceCriteria,
       constraints: input.constraints ?? current.constraints,
       affected_modules: input.affectedModules ?? current.affectedModules,
+      target_files: input.targetFiles ?? current.targetFiles ?? [],
+      evidence: input.evidence ?? current.evidence,
     };
     const content = this.normalizeTask(changes);
     Object.assign(task, content);
@@ -410,6 +497,11 @@ export class TasksService {
       if (!analysis.summary || !analysis.report) {
         throw new BadRequestException('A selected analysis does not contain a complete report.');
       }
+      if (analysis.regressionStatus !== 'passed') {
+        throw new BadRequestException(
+          `Existing repository tests must pass for ${association.repository.fullName} before generating tasks (status: ${analysis.regressionStatus ?? 'not_run'}).`,
+        );
+      }
       resolved.push({
         repository_id: analysis.repositoryId,
         repository_name: association.repository.fullName,
@@ -419,6 +511,7 @@ export class TasksService {
         repository_path: snapshot.checkoutPath,
         summary: analysis.summary,
         report: analysis.report,
+        context_markdown: analysis.contextMarkdown ?? null,
       });
     }
     return resolved;
@@ -435,9 +528,15 @@ export class TasksService {
   }
 
   private validateSuggestionInput(input: SuggestTasksInput) {
-    const provider = input.provider;
-    if (provider !== 'openrouter' && provider !== 'ollama') {
-      throw new BadRequestException('Choose OpenRouter or Ollama as the task-generation provider.');
+    const llmConfigId = typeof input.llmConfigId === 'string' && input.llmConfigId.trim()
+      ? input.llmConfigId.trim()
+      : undefined;
+    const rawProvider = input.provider;
+    let provider: TaskProvider | undefined;
+    if (rawProvider === 'openrouter' || rawProvider === 'ollama' || rawProvider === 'antigravity') {
+      provider = rawProvider;
+    } else if (!llmConfigId) {
+      throw new BadRequestException('Choose an LLM configuration or provider for task generation.');
     }
     if (!Array.isArray(input.analysisIds) || input.analysisIds.length < 1 || input.analysisIds.length > 10) {
       throw new BadRequestException('Select between 1 and 10 completed repository analyses.');
@@ -473,6 +572,7 @@ export class TasksService {
       : [];
     const verifyTasks = input.verifyTasks !== false;
     return {
+      llmConfigId,
       provider,
       analysisIds,
       userIdea: typeof input.userIdea === 'string' ? input.userIdea.trim() : '',
@@ -512,6 +612,12 @@ export class TasksService {
       1,
       10,
     );
+    const targetFiles = this.requireStringList(
+      candidate.target_files ?? candidate.targetFiles ?? [],
+      'Invalid target files.',
+      0,
+      20,
+    );
     const evidence = Array.isArray(candidate.evidence) ? candidate.evidence : [];
     if (!evidence.length) {
       throw new BadRequestException('Task evidence is required.');
@@ -525,6 +631,7 @@ export class TasksService {
       acceptanceCriteria,
       constraints,
       affectedModules,
+      targetFiles,
       evidence: evidence as Record<string, unknown>[],
     };
   }
@@ -571,6 +678,7 @@ export class TasksService {
       acceptanceCriteria: task.acceptanceCriteria,
       constraints: task.constraints,
       affectedModules: task.affectedModules,
+      targetFiles: task.targetFiles ?? [],
       baselineManifest: task.baselineManifest,
       contextManifest: task.contextManifest,
       evidence: task.evidence,

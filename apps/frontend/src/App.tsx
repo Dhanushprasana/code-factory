@@ -1,46 +1,144 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  BarChart3,
   Boxes,
+  CheckCircle2,
   ClipboardList,
   ChevronRight,
   CircleGauge,
+  Code2,
+  Download,
   Edit2,
+  ExternalLink,
   FolderKanban,
   GitBranch,
   History,
   Plus,
   Power,
-  RefreshCw,
+  Search,
   Settings,
   Sparkles,
   Trash2,
-  X,
   Trophy,
+  X,
 } from 'lucide-react';
+import { LeaderboardPage, type HarborPackageItem, type HarborRunEntry } from './components/LeaderboardPage';
+import { HarborRunDetailsPage } from './components/HarborRunDetailsPage';
+import { BenchmarkExecutionDetailsPage } from './components/BenchmarkExecutionDetailsPage';
+import { AgentOverviewCharts, type AgentChartStat } from './components/AgentOverviewCharts';
+import { MultiSelectDropdown } from './components/MultiSelectDropdown';
+import { HARBOR_INSTALLED_AGENTS } from './components/harborAgents';
+import {
+  type ReferenceArtifactsData,
+  type ReferenceFileChange,
+  type ReferenceModification,
+  ReferenceSolutionViewer,
+} from './components/ReferenceSolutionViewer';
+import {
+  buildFileTree,
+  countTreeFiles,
+  FileTreeRows,
+  filterFileTree,
+  findFileTreeNode,
+  getFilePreviewKind,
+} from './components/FileTreeHelpers';
+import { IdePage } from './components/IdePage';
+import { FileDetailPath } from './components/CopyPathButton';
+import {
+  type ExtractedTestCaseItem,
+  RemoteTestCasesByFeature,
+  TestCasesByFeatureAccordion,
+} from './components/TestCasesByFeatureAccordion';
+import { ProjectProvider, useProject } from './context/ProjectContext';
 
-const nav = [
-  { to: '/', label: 'Overview', icon: CircleGauge },
-  { to: '/projects', label: 'Projects', icon: FolderKanban },
-  { to: '/tasks/new', label: 'Task generator', icon: Sparkles },
-  { to: '/tasks', label: 'Task library', icon: ClipboardList },
-  { to: '/benchmarks', label: 'Benchmarks', icon: Trophy },
+type NavItem = {
+  to: string;
+  label: string;
+  icon: typeof CircleGauge;
+};
+
+type NavSection = {
+  id: string;
+  title: string;
+  items: NavItem[];
+};
+
+const navSections: NavSection[] = [
+  {
+    id: 'workspace',
+    title: 'Workspace',
+    items: [
+      { to: '/', label: 'Overview', icon: CircleGauge },
+      { to: '/projects', label: 'Projects', icon: FolderKanban },
+      { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
+      { to: '/tasks/new', label: 'Task Generator', icon: Sparkles },
+      { to: '/tasks', label: 'Task Library', icon: ClipboardList },
+    ],
+  },
+  {
+    id: 'evaluation',
+    title: 'Evaluation',
+    items: [
+      { to: '/benchmarks', label: 'Agent evaluation', icon: BarChart3 },
+    ],
+  },
+  {
+    id: 'leaderboard',
+    title: 'Leaderboard',
+    items: [
+      { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
+    ],
+  },
+];
+
+const moreToolsNav: NavItem[] = [
   { to: '/settings', label: 'Settings', icon: Settings },
-  { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
 ];
 
 const apiUrl = 'http://127.0.0.1:4000/api/v1';
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.message ?? `Request failed (${response.status}).`);
-  }
-  return response.json();
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
-type ProjectOption = { id: string; name: string };
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return part;
+  });
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  const text = await response.text();
+  if (!response.ok) {
+    let body: { message?: string } | null = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = null;
+    }
+    throw new Error(body?.message ?? `Request failed (${response.status}).`);
+  }
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
+}
+
 type ProjectRepository = {
   id: string;
   repositoryId: string;
@@ -56,19 +154,19 @@ type AnalysisRecord = {
   commitSha: string;
   status: string;
   analyzerVersion: string;
+  repository?: { fullName: string; cloneUrl: string; provider: string };
   createdAt: string;
   updatedAt?: string;
   errorMessage?: string | null;
+  regressionStatus?: string | null;
+  regressionResults?: Record<string, any> | null;
+  regressionError?: string | null;
   warnings?: string[];
   summary?: Record<string, any> | null;
   report?: Record<string, any> | null;
-};
-
-type FileTreeNode = {
-  name: string;
-  path: string;
-  type: 'directory' | 'file';
-  children: FileTreeNode[];
+  contextMarkdown?: string | null;
+  contextStatus?: 'pending' | 'queued' | 'running' | 'completed' | 'failed' | null;
+  contextError?: string | null;
 };
 
 type FeatureArea = {
@@ -89,110 +187,6 @@ type ModuleConnection = {
   calls: number;
 };
 
-function buildFileTree(entries: any[]): FileTreeNode[] {
-  type MutableNode = { name: string; path: string; type: 'directory' | 'file'; children: Map<string, MutableNode> };
-  const root = new Map<string, MutableNode>();
-  for (const entry of entries) {
-    const parts = String(entry.path ?? '').split('/').filter(Boolean);
-    let siblings = root;
-    let parentPath = '';
-    parts.forEach((name: string, index: number) => {
-      const path = parentPath ? `${parentPath}/${name}` : name;
-      const isFile = index === parts.length - 1 && entry.type === 'file';
-      let node = siblings.get(name);
-      if (!node) {
-        node = { name, path, type: isFile ? 'file' : 'directory', children: new Map() };
-        siblings.set(name, node);
-      }
-      if (!isFile) {
-        siblings = node.children;
-        parentPath = path;
-      }
-    });
-  }
-  const sortNodes = (nodes: FileTreeNode[]) => {
-    nodes.sort((left, right) => left.type === right.type
-      ? left.name.localeCompare(right.name)
-      : left.type === 'directory' ? -1 : 1);
-    nodes.forEach(node => sortNodes(node.children));
-    return nodes;
-  };
-  const convert = (nodes: Map<string, MutableNode>): FileTreeNode[] => sortNodes(
-    [...nodes.values()].map(node => ({
-      name: node.name,
-      path: node.path,
-      type: node.type,
-      children: convert(node.children),
-    })),
-  );
-  return convert(root);
-}
-
-function filterFileTree(nodes: FileTreeNode[], query: string): FileTreeNode[] {
-  if (!query) return nodes;
-  return nodes.flatMap(node => {
-    if (node.path.toLowerCase().includes(query)) return [node];
-    const children = filterFileTree(node.children, query);
-    return children.length ? [{ ...node, children }] : [];
-  });
-}
-
-function countTreeFiles(node: FileTreeNode): number {
-  return node.type === 'file' ? 1 : node.children.reduce((sum, child) => sum + countTreeFiles(child), 0);
-}
-
-function findFileTreeNode(nodes: FileTreeNode[], path: string): FileTreeNode | undefined {
-  for (const node of nodes) {
-    if (node.path === path) return node;
-    const child = findFileTreeNode(node.children, path);
-    if (child) return child;
-  }
-  return undefined;
-}
-
-function FileTreeRows({
-  nodes,
-  depth,
-  query,
-  expandedPaths,
-  selectedPath,
-  onToggle,
-  onSelect,
-}: {
-  nodes: FileTreeNode[];
-  depth: number;
-  query: string;
-  expandedPaths: Set<string>;
-  selectedPath: string;
-  onToggle: (path: string) => void;
-  onSelect: (node: FileTreeNode) => void;
-}) {
-  return <>{nodes.map(node => {
-    const isExpanded = query ? true : expandedPaths.has(node.path);
-    return <div key={node.path}>
-      <button
-        type="button"
-        role="treeitem"
-        className={`tree-node ${node.type} ${selectedPath === node.path ? 'selected' : ''}`}
-        style={{ paddingLeft: `${10 + depth * 15}px` }}
-        aria-level={depth + 1}
-        aria-selected={selectedPath === node.path}
-        aria-expanded={node.type === 'directory' ? isExpanded : undefined}
-        onClick={() => {
-          onSelect(node);
-          if (node.type === 'directory') onToggle(node.path);
-        }}
-      >
-        <span className="tree-caret">{node.type === 'directory' ? (isExpanded ? '▾' : '›') : '·'}</span>
-        <span className="tree-name">{node.name}</span>
-        {node.type === 'directory' && <span className="tree-count">{countTreeFiles(node)}</span>}
-      </button>
-      {node.type === 'directory' && isExpanded && node.children.length > 0 &&
-        <FileTreeRows nodes={node.children} depth={depth + 1} query={query} expandedPaths={expandedPaths} selectedPath={selectedPath} onToggle={onToggle} onSelect={onSelect} />}
-    </div>;
-  })}</>;
-}
-
 function ModuleMapSvg({
   areas,
   connections,
@@ -204,41 +198,93 @@ function ModuleMapSvg({
   selectedAreaId: string;
   onSelect: (id: string) => void;
 }) {
-  const nodes = areas.slice(0, 18);
+  const degreeMap = new Map<string, number>();
+  for (const edge of connections) {
+    degreeMap.set(edge.source, (degreeMap.get(edge.source) ?? 0) + edge.calls);
+    degreeMap.set(edge.target, (degreeMap.get(edge.target) ?? 0) + edge.calls);
+  }
+  const ranked = [...areas]
+    .filter(area => area.fileCount > 1 || (degreeMap.get(area.id) ?? 0) > 0 || area.routeCount > 0 || area.entityCount > 0)
+    .sort((a, b) => {
+      const degDiff = (degreeMap.get(b.id) ?? 0) - (degreeMap.get(a.id) ?? 0);
+      if (degDiff !== 0) return degDiff;
+      return b.fileCount - a.fileCount;
+    });
+  const nodes = (ranked.length > 0 ? ranked : areas).slice(0, 18);
   const positions = new Map(nodes.map((area, index) => [area.id, {
     x: 28 + (index % 3) * 302,
-    y: 110 + Math.floor(index / 3) * 108,
+    y: 24 + Math.floor(index / 3) * 116,
   }]));
-  const visibleConnections = connections.filter(edge => positions.has(edge.source) && positions.has(edge.target));
-  const height = Math.max(210, Math.ceil(nodes.length / 3) * 108 + 140);
+  const visibleConnections = connections.filter(edge => positions.has(edge.source) && positions.has(edge.target) && edge.source !== edge.target);
+  const connectedIds = new Set<string>();
+  if (selectedAreaId) {
+    connectedIds.add(selectedAreaId);
+    for (const edge of visibleConnections) {
+      if (edge.source === selectedAreaId) connectedIds.add(edge.target);
+      if (edge.target === selectedAreaId) connectedIds.add(edge.source);
+    }
+  }
+  const height = Math.max(180, Math.ceil(nodes.length / 3) * 116 + 36);
+  const shortenPath = (fullPath: string) => {
+    if (fullPath.length <= 36) return fullPath;
+    const parts = fullPath.split('/');
+    if (parts.length <= 2) return `…${fullPath.slice(-33)}`;
+    return `${parts[0]}/…/${parts.slice(-2).join('/')}`.slice(0, 36);
+  };
   return <svg className="module-map-svg" viewBox={`0 0 940 ${height}`} role="img" aria-label="Repository module dependency map">
-    <defs><marker id="module-map-arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#9aa4b5" /></marker></defs>
-    <g className="module-map-root">
-      <rect x="349" y="20" width="242" height="64" rx="8" />
-      <text className="module-map-title" x="470" y="47" textAnchor="middle">Repository snapshot</text>
-      <text className="module-map-meta" x="470" y="66" textAnchor="middle">contains detected source areas</text>
-    </g>
-    {nodes.map(area => {
-      const target = positions.get(area.id)!;
-      return <path key={`contains-${area.id}`} className="module-map-containment" d={`M 470 84 C 470 100, ${target.x + 121} 90, ${target.x + 121} ${target.y}`} markerEnd="url(#module-map-arrow)" />;
-    })}
+    <defs>
+      <marker id="module-map-arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#9aa4b5" /></marker>
+      <marker id="module-map-arrow-out" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#4f46e5" /></marker>
+      <marker id="module-map-arrow-in" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#0d9488" /></marker>
+    </defs>
     {visibleConnections.map(edge => {
       const source = positions.get(edge.source)!;
       const target = positions.get(edge.target)!;
-      return <g key={`${edge.source}-${edge.target}`}>
-        <path className="module-map-edge" d={`M ${source.x + 242} ${source.y + 31} C ${source.x + 272} ${source.y + 31}, ${target.x - 26} ${target.y + 31}, ${target.x - 8} ${target.y + 31}`} markerEnd="url(#module-map-arrow)" />
-        {edge.calls > 1 && <text className="module-map-edge-label" x={(source.x + target.x) / 2 + 120} y={(source.y + target.y) / 2 + 25}>{edge.calls}</text>}
+      const isOutgoing = Boolean(selectedAreaId) && edge.source === selectedAreaId;
+      const isIncoming = Boolean(selectedAreaId) && edge.target === selectedAreaId;
+      const isDimmed = Boolean(selectedAreaId) && !isOutgoing && !isIncoming;
+      const startX = source.x <= target.x ? source.x + 242 : source.x;
+      const endX = source.x <= target.x ? target.x - 6 : target.x + 248;
+      const startY = source.y + 38;
+      const endY = target.y + 38;
+      const midX = (startX + endX) / 2;
+      const midY = (startY + endY) / 2;
+      const ctrlOffset = source.y === target.y && Math.abs(source.x - target.x) > 350 ? -42 : 0;
+      const stroke = isOutgoing ? '#4f46e5' : isIncoming ? '#0d9488' : '#8692a7';
+      const marker = isOutgoing ? 'url(#module-map-arrow-out)' : isIncoming ? 'url(#module-map-arrow-in)' : 'url(#module-map-arrow)';
+      return <g key={`${edge.source}-${edge.target}`} style={{ opacity: isDimmed ? 0.14 : isOutgoing || isIncoming ? 1 : 0.6 }}>
+        <path
+          className="module-map-edge"
+          style={{ stroke, strokeWidth: isOutgoing || isIncoming ? 2.4 : 1.5 }}
+          d={`M ${startX} ${startY} Q ${midX} ${midY + ctrlOffset}, ${endX} ${endY}`}
+          markerEnd={marker}
+        />
+        {(isOutgoing || isIncoming || edge.calls > 1) && <g transform={`translate(${midX}, ${midY + ctrlOffset * 0.5})`}>
+          <rect x="-18" y="-9" width="36" height="18" rx="9" fill="#fff" stroke={stroke} strokeWidth="1" />
+          <text className="module-map-edge-label" x="0" y="3.5" style={{ fill: stroke, fontWeight: 600 }}>{edge.calls}</text>
+        </g>}
       </g>;
     })}
     {nodes.map(area => {
       const position = positions.get(area.id)!;
+      const isSelected = selectedAreaId === area.id;
+      const isRelated = !selectedAreaId || connectedIds.has(area.id);
+      const linkCount = degreeMap.get(area.id) ?? 0;
+      const metricsParts = [
+        `${area.fileCount} files`,
+        area.testFileCount > 0 ? `${area.testFileCount} tests` : null,
+        area.routeCount > 0 ? `${area.routeCount} routes` : null,
+        area.entityCount > 0 ? `${area.entityCount} entities` : null,
+        linkCount > 0 ? `${linkCount} links` : null,
+      ].filter(Boolean).join(' · ');
       return <g
         key={area.id}
-        className={`module-map-node ${selectedAreaId === area.id ? 'selected' : ''}`}
+        className={`module-map-node ${isSelected ? 'selected' : ''}`}
+        style={{ opacity: isRelated ? 1 : 0.45 }}
         transform={`translate(${position.x},${position.y})`}
         role="button"
         tabIndex={0}
-        aria-label={`${area.name} module, ${area.fileCount} files`}
+        aria-label={`${area.path} module, ${area.fileCount} files`}
         onClick={() => onSelect(area.id)}
         onKeyDown={event => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -247,32 +293,141 @@ function ModuleMapSvg({
           }
         }}
       >
-        <rect width="242" height="64" rx="8" />
-        <text className="module-map-title" x="13" y="25">{area.name.length > 29 ? `${area.name.slice(0, 26)}…` : area.name}</text>
-        <text className="module-map-meta" x="13" y="46">{area.fileCount} files · {area.routeCount} routes · {area.entityCount} entities</text>
+        <rect width="242" height="76" rx="8" />
+        <text className="module-map-title" x="13" y="23">{area.name.length > 26 ? `${area.name.slice(0, 23)}…` : area.name}</text>
+        <text className="module-map-meta" x="13" y="40" style={{ fill: '#475467' }}>{shortenPath(area.path)}</text>
+        <text className="module-map-meta" x="13" y="58">{metricsParts}</text>
       </g>;
     })}
   </svg>;
 }
 
 function Shell() {
+  const { pathname } = useLocation();
   const [modal, setModal] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('forgebench.sidebarCollapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [moreToolsOpen, setMoreToolsOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('forgebench.moreToolsOpen');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const { projects, projectId, setProjectId, loadingProjects } = useProject();
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('forgebench.sidebarCollapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const toggleMoreTools = () => {
+    setMoreToolsOpen(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('forgebench.moreToolsOpen', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const renderNavLink = ({ to, label, icon: Icon }: NavItem) => (
+    <NavLink
+      key={to}
+      to={to}
+      end={to === '/'}
+      title={sidebarCollapsed ? label : undefined}
+      className={({ isActive }) => {
+        const active = to === '/tasks' ? isActive && pathname !== '/tasks/new' : isActive;
+        return `nav-item ${active ? 'active' : ''}`;
+      }}
+    >
+      <Icon size={18} /><span>{label}</span>
+    </NavLink>
+  );
+
+  const showMoreToolsItems = sidebarCollapsed || moreToolsOpen || moreToolsNav.some(item => pathname.startsWith(item.to));
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark">F</div><div><strong>ForgeBench</strong><span>Benchmark Studio</span></div></div>
+        <div className="sidebar-top">
+          <button
+            type="button"
+            className={`sidebar-hamburger ${!sidebarCollapsed ? 'open' : ''}`}
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!sidebarCollapsed}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            <span className="hamburger-icon" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+          </button>
+        </div>
         <nav aria-label="Primary navigation">
-          {nav.map(({ to, label, icon: Icon }) => (
-            <NavLink key={to} to={to} end={to === '/'} className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-              <Icon size={18} /><span>{label}</span>
-            </NavLink>
+          {navSections.map((section, index) => (
+            <div key={section.id} className={`nav-section ${index > 0 ? 'nav-section-spaced' : ''}`}>
+              <div className="nav-section-label">{section.title}</div>
+              {section.items.map(renderNavLink)}
+            </div>
           ))}
+          <div className="nav-section nav-section-more">
+            <button
+              type="button"
+              className="nav-group-toggle"
+              onClick={toggleMoreTools}
+              aria-expanded={showMoreToolsItems}
+            >
+              <span>More tools</span>
+              <span className="nav-group-symbol" aria-hidden="true">{showMoreToolsItems ? '−' : '+'}</span>
+            </button>
+            {showMoreToolsItems && moreToolsNav.map(renderNavLink)}
+          </div>
         </nav>
       </aside>
       <main>
         <header className="topbar">
-          <span>Project workspace</span>
-          <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+          <div className="topbar-left">
+            <div className="brand">
+              <div className="brand-mark">F</div>
+              <div className="brand-text"><strong>ForgeBench</strong><span>Benchmark Studio</span></div>
+            </div>
+          </div>
+          <div className="topbar-right">
+            <div className="global-project-filter">
+              <label htmlFor="global-project-select">Project</label>
+              <select
+                id="global-project-select"
+                value={projectId}
+                onChange={event => setProjectId(event.target.value)}
+                disabled={loadingProjects}
+              >
+                <option value="">All projects</option>
+                {projects.map(project => (
+                  <option key={project.id} value={project.id}>{project.name}</option>
+                ))}
+              </select>
+            </div>
+            <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+          </div>
         </header>
         <Routes>
           <Route path="/" element={<Overview />} />
@@ -281,6 +436,10 @@ function Shell() {
           <Route path="/tasks/:taskId" element={<TaskLibraryPage />} />
           <Route path="/tasks" element={<TaskLibraryPage />} />
           <Route path="/benchmarks" element={<BenchmarksPage />} />
+          <Route path="/benchmarks/executions/:executionId" element={<BenchmarkExecutionDetailsPage apiUrl={apiUrl} />} />
+          <Route path="/benchmarks/harbor-runs/:jobId" element={<HarborRunDetailsPage apiUrl={apiUrl} />} />
+          <Route path="/leaderboard" element={<LeaderboardPage apiUrl={apiUrl} />} />
+          <Route path="/leaderboard/runs/:jobId" element={<HarborRunDetailsPage apiUrl={apiUrl} />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/analysis/:analysisId" element={<AnalysisPage />} />
@@ -297,21 +456,47 @@ function PageHeader({ eyebrow, title, action }: { eyebrow: string; title: string
 }
 
 function Overview() {
+  const navigate = useNavigate();
+  const { setProjectId } = useProject();
   const [dashboard, setDashboard] = useState<{ totalProjects: number; repositoriesConnected: number } | null>(null);
   const [projects, setProjects] = useState<any[]>([]);
   const [agentsCount, setAgentsCount] = useState<number | null>(null);
+  const [agentStats, setAgentStats] = useState<AgentChartStat[]>([]);
   const [error, setError] = useState('');
   useEffect(() => {
     const load = async () => {
       try {
-        const [summary, projectItems, repositoryItems, agentItems] = await Promise.all([
+        const [summary, projectItems, repositoryItems, agentItems, harborRuns] = await Promise.all([
           request<{ totalProjects: number; repositoriesConnected: number }>(`${apiUrl}/dashboard`),
           request<any[]>(`${apiUrl}/projects`),
           request<any[]>(`${apiUrl}/repositories`),
           request<any[]>(`${apiUrl}/agents`).catch(() => []),
+          request<HarborRunEntry[]>(`${apiUrl}/harbor/runs`).catch(() => []),
         ]);
         setDashboard(summary);
         setAgentsCount(agentItems.length);
+        setAgentStats(
+          agentItems.map((agent: any) => {
+            const runs = harborRuns.filter(r => r.agentId === agent.id);
+            const completed = runs.filter(r => r.status === 'passed' || r.status === 'failed');
+            const passed = runs.filter(r => r.status === 'passed');
+            const avgScore = completed.length
+              ? Math.round(completed.reduce((acc, r) => acc + r.score, 0) / completed.length)
+              : 0;
+            const avgDuration = completed.length
+              ? Math.round(completed.reduce((acc, r) => acc + r.durationSeconds, 0) / completed.length)
+              : 0;
+            return {
+              agentId: agent.id,
+              agentName: agent.name,
+              provider: agent.provider,
+              avgScore,
+              avgDuration,
+              totalRuns: runs.length,
+              passedRuns: passed.length,
+            };
+          }),
+        );
         setProjects(projectItems.map(project => ({
           ...project,
           repositoryCount: repositoryItems.filter(item => item.projectId === project.id).length,
@@ -334,41 +519,42 @@ function Overview() {
         <div className="metric-card"><span>Connected repositories</span><strong>{dashboard?.repositoriesConnected ?? '—'}</strong><small>{dashboard ? 'Unique GitHub repositories' : 'Loading workspace data'}</small></div>
         <div className="metric-card"><span>Coding agents</span><strong>{agentsCount ?? '—'}</strong><small>{agentsCount !== null ? 'Registered benchmark agents' : 'Loading agents'}</small></div>
       </div>
+      <AgentOverviewCharts stats={agentStats} />
       <section className="panel">
         <div className="panel-head"><div><span className="eyebrow">Workspace data</span><h2>Projects</h2></div></div>
-        {projects.length ? projects.slice(0, 5).map(project => <ProjectRow key={project.id} name={project.name} repos={`${project.repositoryCount} connected repositories`} status={project.status === 'active' ? 'Active' : project.status} />) : !error && <div className="empty-state compact">{dashboard ? 'No projects yet. Create a project to connect repositories.' : 'Loading projects…'}</div>}
+        {projects.length ? projects.slice(0, 5).map(project => (
+          <ProjectRow
+            key={project.id}
+            name={project.name}
+            repos={`${project.repositoryCount} connected ${project.repositoryCount === 1 ? 'repository' : 'repositories'}`}
+            status={project.status === 'active' ? 'Active' : project.status}
+            onClick={() => {
+              setProjectId(project.id);
+              navigate('/projects');
+            }}
+          />
+        )) : !error && <div className="empty-state compact">{dashboard ? 'No projects yet. Create a project to connect repositories.' : 'Loading projects…'}</div>}
       </section>
     </div>
   );
 }
 
-function ProjectRow({ name, repos, status }: { name: string; repos: string; status: string }) {
-  return <div className="project-row"><div className="project-icon"><Boxes size={18} /></div><div className="row-main"><strong>{name}</strong><span>{repos}</span></div><span className={`status ${status === 'Active' ? 'green' : 'gray'}`}>{status}</span><ChevronRight size={16} /></div>;
+function ProjectRow({ name, repos, status, onClick }: { name: string; repos: string; status: string; onClick: () => void }) {
+  return <button type="button" className="project-row" onClick={onClick}><div className="project-icon"><Boxes size={18} /></div><div className="row-main"><strong>{name}</strong><span>{repos}</span></div><span className={`status ${status === 'Active' ? 'green' : 'gray'}`}>{status}</span><ChevronRight size={16} /></button>;
 }
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<any[]>([]);
-  const [projectId, setProjectId] = useState('');
+  const { projects, projectId, setProjectId, projectsError, refreshProjects } = useProject();
   const [components, setComponents] = useState<any[]>([]);
   const [repoModal, setRepoModal] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const loadProjects = async () => {
-    try {
-      const result = await request<any[]>(`${apiUrl}/projects`);
-      setError('');
-      setProjects(result);
-      setProjectId(current => result.some(project => project.id === current) ? current : (result[0]?.id ?? ''));
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not load projects.');
-    }
-  };
   useEffect(() => {
-    loadProjects();
-    window.addEventListener('forgebench-projects-updated', loadProjects);
-    return () => window.removeEventListener('forgebench-projects-updated', loadProjects);
-  }, []);
+    if (projectsError) {
+      setError(projectsError);
+    }
+  }, [projectsError]);
   useEffect(() => {
     if (!projectId) {
       setComponents([]);
@@ -407,7 +593,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
     if (!selectedProject || !window.confirm(`Delete "${selectedProject.name}"? Project links will be removed; repository records and snapshots are retained.`)) return;
     try {
       await request(`${apiUrl}/projects/${projectId}`, { method: 'DELETE' });
-      await loadProjects();
+      await refreshProjects();
       setNotice('Project deleted. Repository records and snapshots were retained.');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not delete project.');
@@ -415,11 +601,36 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
   };
   return (
     <div className="page">
-      <PageHeader eyebrow="Portfolio" title="Projects" action={<button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button>} />
+      <PageHeader eyebrow="Portfolio" title="Projects" />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       {notice && <div className="inline-notice" role="status">{notice}</div>}
-      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button></section> : <>
-        <div className="project-picker"><label htmlFor="project-select">Project</label><select id="project-select" value={projectId} onChange={event => setProjectId(event.target.value)}>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div>
+      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> New project</button></section> : !selectedProject ? (
+        <div className="project-cards-grid">
+          {projects.map(project => (
+            <button
+              key={project.id}
+              type="button"
+              className="project-card"
+              onClick={() => setProjectId(project.id)}
+            >
+              <div className="project-card-head">
+                <div className="project-card-identity">
+                  <div className="project-logo">{(project.name ?? 'P').slice(0, 2).toUpperCase()}</div>
+                  <h2>{project.name}</h2>
+                </div>
+                <span className={`status ${project.status === 'active' ? 'green' : 'gray'}`}>
+                  {project.status === 'active' ? 'Active' : project.status}
+                </span>
+              </div>
+              <p>{project.description || 'Project repositories and immutable baselines.'}</p>
+              <div className="project-card-meta">
+                <span>Open project workspace</span>
+                <ChevronRight size={15} />
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : <>
         <div className="project-detail">
           <aside className="project-summary">
             <div className="project-logo">{(selectedProject?.name ?? 'P').slice(0, 2).toUpperCase()}</div><h2>{selectedProject?.name}</h2><p>{selectedProject?.description || 'Project repositories and immutable baselines.'}</p>
@@ -445,21 +656,60 @@ function AnalysisPage() {
   const navigate = useNavigate();
   const { analysisId } = useParams();
   const [searchParams] = useSearchParams();
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [projectId, setProjectId] = useState(searchParams.get('projectId') ?? '');
+  const { projectId, setProjectId, projectsError } = useProject();
   const [associations, setAssociations] = useState<ProjectRepository[]>([]);
   const [repositoryId, setRepositoryId] = useState(searchParams.get('repositoryId') ?? '');
   const [history, setHistory] = useState<AnalysisRecord[]>([]);
   const [analysis, setAnalysis] = useState<AnalysisRecord | null>(null);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
-  const [analysisView, setAnalysisView] = useState<'overview' | 'existing_features' | 'features' | 'structure' | 'modules'>('overview');
-  const [featureQuery, setFeatureQuery] = useState('');
-  const [featureLayer, setFeatureLayer] = useState('all');
+  const [analysisView, setAnalysisView] = useState<
+    'overview' | 'existing_features' | 'structure' | 'tests' | 'modules'
+  >('overview');
+  const [testQuery, setTestQuery] = useState('');
+  const [selectedTestFilePath, setSelectedTestFilePath] = useState('');
+  const [fileContentState, setFileContentState] = useState<{
+    path: string;
+    loading: boolean;
+    error: string;
+    content: string | null;
+    binary: boolean;
+    truncated: boolean;
+    size: number;
+  } | null>(null);
   const [existingFeatureQuery, setExistingFeatureQuery] = useState('');
   const [existingFeatureCategory, setExistingFeatureCategory] = useState('all');
-  const [featureProvider, setFeatureProvider] = useState<'openrouter' | 'ollama'>('openrouter');
+  const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
+  const [activeLlm, setActiveLlm] = useState<LlmConfig | null>(null);
+  const [selectedFeatureLlmId, setSelectedFeatureLlmId] = useState('');
+  const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
+  const [analyzeModelId, setAnalyzeModelId] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(event.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setHistoryOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [historyOpen]);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
+  const [runningRegression, setRunningRegression] = useState(false);
+  const [regressionLogs, setRegressionLogs] = useState('');
+  const [extractedTestCases, setExtractedTestCases] = useState<ExtractedTestCaseItem[]>([]);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
   const [selectedAreaId, setSelectedAreaId] = useState('');
@@ -467,8 +717,9 @@ function AnalysisPage() {
 
   useEffect(() => {
     setAnalysisView('overview');
-    setFeatureQuery('');
-    setFeatureLayer('all');
+    setTestQuery('');
+    setSelectedTestFilePath('');
+    setFileContentState(null);
     setExistingFeatureQuery('');
     setExistingFeatureCategory('all');
     setFileQuery('');
@@ -479,17 +730,29 @@ function AnalysisPage() {
 
   useEffect(() => {
     let active = true;
-    request<ProjectOption[]>(`${apiUrl}/projects`)
+    request<LlmConfig[]>(`${apiUrl}/llm-configs`)
       .then(items => {
         if (!active) return;
-        setProjects(items);
-        setProjectId(current => items.some(item => item.id === current) ? current : (items[0]?.id ?? ''));
+        setLlmConfigs(items);
+        const preferred = items.find(item => item.isSelected) ?? items[0] ?? null;
+        setActiveLlm(preferred);
+        setSelectedFeatureLlmId(current => current || preferred?.id || '');
+        setAnalyzeModelId(current => current || preferred?.id || '');
       })
-      .catch(reason => {
-        if (active) setError(reason instanceof Error ? reason.message : 'Could not load projects.');
-      });
+      .catch(() => {});
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    const paramProjectId = searchParams.get('projectId');
+    if (paramProjectId) {
+      setProjectId(paramProjectId);
+    }
+  }, [searchParams, setProjectId]);
+
+  useEffect(() => {
+    if (projectsError) setError(projectsError);
+  }, [projectsError]);
 
   useEffect(() => {
     if (!projectId) {
@@ -541,7 +804,12 @@ function AnalysisPage() {
         if (!active) return;
         setAnalysis(result);
         setError('');
-        if (result.status === 'queued' || result.status === 'running') {
+        if (
+          result.status === 'queued' ||
+          result.status === 'running' ||
+          result.regressionStatus === 'queued' ||
+          result.regressionStatus === 'running'
+        ) {
           timer = window.setTimeout(load, 1500);
         }
       } catch (reason) {
@@ -555,18 +823,98 @@ function AnalysisPage() {
     };
   }, [analysisId]);
 
+  useEffect(() => {
+    if (!analysisId || (analysis?.regressionStatus !== 'queued' && analysis?.regressionStatus !== 'running')) {
+      return;
+    }
+    let active = true;
+    let timer: number | undefined;
+    const pollLogs = async () => {
+      try {
+        const res = await request<{ logs?: string }>(`${apiUrl}/analyses/${analysisId}/regression/logs`);
+        if (!active) return;
+        if (typeof res.logs === 'string') {
+          setRegressionLogs(res.logs);
+        }
+      } catch {
+        // Ignore transient log polling errors while runner starts.
+      }
+      if (active) {
+        timer = window.setTimeout(pollLogs, 1500);
+      }
+    };
+    void pollLogs();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [analysisId, analysis?.regressionStatus]);
+
+  useEffect(() => {
+    if (!analysisId || analysis?.status !== 'completed') {
+      setExtractedTestCases([]);
+      return;
+    }
+    let active = true;
+    request<{ testCases?: typeof extractedTestCases }>(`${apiUrl}/analyses/${analysisId}/test-cases`)
+      .then(res => {
+        if (active && Array.isArray(res.testCases)) {
+          setExtractedTestCases(res.testCases);
+        }
+      })
+      .catch(() => {
+        if (active) setExtractedTestCases([]);
+      });
+    return () => { active = false; };
+  }, [analysisId, analysis?.status, analysis?.regressionStatus]);
+
+  useEffect(() => {
+    if (!analysis?.summary || !llmConfigs.length) return;
+    const summaryLlmId = typeof analysis.summary.ai_features_llm_config_id === 'string'
+      ? analysis.summary.ai_features_llm_config_id
+      : typeof analysis.summary.requested_llm_config_id === 'string'
+        ? analysis.summary.requested_llm_config_id
+        : '';
+    if (summaryLlmId && llmConfigs.some(cfg => cfg.id === summaryLlmId)) {
+      setSelectedFeatureLlmId(summaryLlmId);
+      return;
+    }
+    const modelName = typeof analysis.summary.ai_features_model === 'string' ? analysis.summary.ai_features_model : '';
+    const providerName = typeof analysis.summary.ai_features_provider === 'string' ? analysis.summary.ai_features_provider : '';
+    if (modelName) {
+      const matched = llmConfigs.find(cfg => cfg.model === modelName && (!providerName || cfg.provider === providerName));
+      if (matched) {
+        setSelectedFeatureLlmId(matched.id);
+      }
+    }
+  }, [analysis?.id, analysis?.summary?.ai_features_llm_config_id, analysis?.summary?.requested_llm_config_id, analysis?.summary?.ai_features_model, analysis?.summary?.ai_features_provider, llmConfigs]);
+
   const selectedAssociation = associations.find(item => item.repositoryId === repositoryId);
-  const startAnalysis = async () => {
+
+  const openAnalyzeModal = () => {
+    if (!selectedAssociation?.selectedCommitSha) return;
+    setAnalyzeModelId(selectedFeatureLlmId || activeLlm?.id || llmConfigs[0]?.id || '');
+    setAnalyzeModalOpen(true);
+  };
+
+  const startAnalysis = async (chosenLlmConfigId?: string) => {
     if (!selectedAssociation?.selectedCommitSha) return;
     setStarting(true);
     setError('');
+    setAnalyzeModalOpen(false);
+    if (chosenLlmConfigId) {
+      setSelectedFeatureLlmId(chosenLlmConfigId);
+    }
     try {
       const result = await request<AnalysisRecord>(
         `${apiUrl}/repositories/${selectedAssociation.repositoryId}/analyze`,
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ commitSha: selectedAssociation.selectedCommitSha }),
+          body: JSON.stringify({
+            commitSha: selectedAssociation.selectedCommitSha,
+            ...(chosenLlmConfigId ? { llmConfigId: chosenLlmConfigId } : {}),
+          }),
         },
       );
       navigate(`/analysis/${result.id}`);
@@ -617,6 +965,8 @@ function AnalysisPage() {
   const apiRoutes = Array.isArray(summary?.api_routes) ? summary.api_routes : [];
   const databaseEntities = Array.isArray(summary?.database_entities) ? summary.database_entities : [];
   const testFiles = Array.isArray(report?.tests?.files) ? report.tests.files : [];
+  const declaredTestSymbols = Array.isArray(report?.tests?.declared_test_symbols) ? report.tests.declared_test_symbols : [];
+  const visibleTestFiles = testFiles.filter((file: string) => file.toLowerCase().includes(testQuery.trim().toLowerCase()));
   const fileTree = useMemo(() => buildFileTree(directoryTree), [directoryTree]);
   const filteredFileTree = useMemo(() => filterFileTree(fileTree, fileQuery.trim().toLowerCase()), [fileTree, fileQuery]);
   const featureAreas = useMemo<FeatureArea[]>(() => {
@@ -650,20 +1000,17 @@ function AnalysisPage() {
       documented: true,
     }));
   }, [modules, directoryTree, apiRoutes, databaseEntities, testFiles, features]);
-  const visibleAreas = featureAreas.filter(area => {
-    const queryMatches = `${area.name} ${area.path}`.toLowerCase().includes(featureQuery.trim().toLowerCase());
-    const layerMatches = featureLayer === 'all'
-      || (featureLayer === 'api' && area.routeCount > 0)
-      || (featureLayer === 'data' && area.entityCount > 0)
-      || (featureLayer === 'tests' && area.testFileCount > 0);
-    return queryMatches && layerMatches;
-  });
   const selectedArea = featureAreas.find(area => area.id === selectedAreaId) ?? featureAreas[0];
   const selectedTreeNode = findFileTreeNode(fileTree, selectedFilePath);
   const selectedRoutes = selectedTreeNode?.type === 'file' ? apiRoutes.filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedEntities = selectedTreeNode?.type === 'file' ? databaseEntities.filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedSymbols = selectedTreeNode?.type === 'file' ? (report?.symbols ?? []).filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedModule = featureAreas.filter(area => !area.documented && (selectedFilePath === area.path || selectedFilePath.startsWith(`${area.path}/`))).sort((a, b) => b.path.length - a.path.length)[0];
+  const activePreviewPath = analysisView === 'structure' && selectedTreeNode?.type === 'file'
+    ? selectedFilePath
+    : analysisView === 'tests'
+      ? selectedTestFilePath
+      : '';
   const moduleConnections = useMemo<ModuleConnection[]>(() => {
     const nodeById = new Map((graph?.nodes ?? []).map((node: any) => [node.id, node]));
     const moduleForFile = (filePath?: string) => {
@@ -692,6 +1039,63 @@ function AnalysisPage() {
     }
   }, [featureAreas, selectedAreaId]);
 
+  useEffect(() => {
+    if (testFiles.length && (!selectedTestFilePath || !testFiles.includes(selectedTestFilePath))) {
+      setSelectedTestFilePath(testFiles[0]);
+    } else if (!testFiles.length && selectedTestFilePath) {
+      setSelectedTestFilePath('');
+    }
+  }, [testFiles, selectedTestFilePath]);
+
+  useEffect(() => {
+    if (!analysis?.id || !activePreviewPath) {
+      setFileContentState(null);
+      return;
+    }
+    let active = true;
+    setFileContentState({
+      path: activePreviewPath,
+      loading: true,
+      error: '',
+      content: null,
+      binary: false,
+      truncated: false,
+      size: 0,
+    });
+    request<{
+      path: string;
+      size: number;
+      truncated: boolean;
+      binary: boolean;
+      content: string | null;
+    }>(`${apiUrl}/analyses/${analysis.id}/file?path=${encodeURIComponent(activePreviewPath)}`)
+      .then(result => {
+        if (!active) return;
+        setFileContentState({
+          path: result.path,
+          loading: false,
+          error: '',
+          content: result.content,
+          binary: result.binary,
+          truncated: result.truncated,
+          size: result.size,
+        });
+      })
+      .catch(reason => {
+        if (!active) return;
+        setFileContentState({
+          path: activePreviewPath,
+          loading: false,
+          error: reason instanceof Error ? reason.message : 'Could not load file contents.',
+          content: null,
+          binary: false,
+          truncated: false,
+          size: 0,
+        });
+      });
+    return () => { active = false; };
+  }, [analysis?.id, activePreviewPath]);
+
   const toggleDirectory = (path: string) => {
     setExpandedPaths(current => {
       const next = new Set(current);
@@ -700,19 +1104,16 @@ function AnalysisPage() {
       return next;
     });
   };
-  const selectFeatureArea = (id: string) => {
-    setSelectedAreaId(id);
-    setAnalysisView('modules');
-  };
   const extractAiFeatures = async () => {
     if (!analysis) return;
     setExtractingFeatures(true);
     setError('');
     try {
+      const llmId = selectedFeatureLlmId || activeLlm?.id;
       const updated = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}/features`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ provider: featureProvider }),
+        body: JSON.stringify(llmId ? { llmConfigId: llmId } : {}),
       });
       setAnalysis(updated);
     } catch (reason) {
@@ -722,41 +1123,166 @@ function AnalysisPage() {
     }
   };
 
+  const repoFullName = analysis?.repository?.fullName ?? selectedAssociation?.repository.fullName ?? 'Repository analysis';
+  const rawCloneUrl = analysis?.repository?.cloneUrl;
+  const githubRepoUrl = rawCloneUrl && /^https?:\/\//i.test(rawCloneUrl)
+    ? rawCloneUrl.replace(/\.git$/i, '')
+    : repoFullName.includes('/')
+      ? `https://github.com/${repoFullName}`
+      : '';
+
+  const renderFileContentsPreview = (targetPath: string) => {
+    const previewKind = getFilePreviewKind(targetPath);
+    const rawFileUrl = analysis?.id
+      ? `${apiUrl}/analyses/${analysis.id}/file/raw?path=${encodeURIComponent(targetPath)}`
+      : '';
+    if (previewKind === 'image' && rawFileUrl) {
+      return (
+        <div className="file-preview-media">
+          <img src={rawFileUrl} alt={targetPath} />
+          {fileContentState?.size ? (
+            <p className="analysis-hint">Image preview ({fileContentState.size.toLocaleString()} bytes)</p>
+          ) : null}
+        </div>
+      );
+    }
+    if (previewKind === 'pdf' && rawFileUrl) {
+      return (
+        <div className="file-preview-pdf">
+          <iframe src={rawFileUrl} title={targetPath} />
+          <p className="analysis-hint">
+            PDF preview{fileContentState?.size ? ` (${fileContentState.size.toLocaleString()} bytes)` : ''} ·{' '}
+            <a href={rawFileUrl} target="_blank" rel="noopener noreferrer">Open PDF in new tab</a>
+          </p>
+        </div>
+      );
+    }
+    if (fileContentState?.loading) {
+      return <p className="analysis-hint">Loading file contents…</p>;
+    }
+    if (fileContentState?.error) {
+      return <div className="inline-notice error">{fileContentState.error}</div>;
+    }
+    if (fileContentState?.binary) {
+      return <p className="analysis-hint">Binary file ({fileContentState.size.toLocaleString()} bytes) — preview is not available.</p>;
+    }
+    if (fileContentState?.content !== null && fileContentState?.content !== undefined) {
+      return (
+        <>
+          <pre className="file-content-code"><code>{fileContentState.content}</code></pre>
+          {fileContentState.truncated && <p className="analysis-hint">Showing the first 512 KB of {fileContentState.size.toLocaleString()} bytes.</p>}
+        </>
+      );
+    }
+    return null;
+  };
+
   return (
     <div className="page">
-      <PageHeader eyebrow="Repository intelligence" title="Repository Analysis" />
+      <PageHeader
+        eyebrow="Repository intelligence"
+        title="Repository Analysis"
+        action={
+          <div className="page-header-actions">
+            <div className="history-menu-wrap" ref={historyMenuRef}>
+              <button
+                type="button"
+                className={`icon-button history-trigger ${historyOpen ? 'active' : ''}`}
+                onClick={() => setHistoryOpen(open => !open)}
+                aria-label="Analysis history"
+                aria-expanded={historyOpen}
+                aria-haspopup="menu"
+                title="Analysis history"
+              >
+                <History size={16} />
+                {repositoryId && history.length > 0 && <span className="history-count-badge">{history.length}</span>}
+              </button>
+              {historyOpen && (
+                <div className="history-menu" role="menu" aria-label="Analysis history">
+                  <div className="history-menu-head">
+                    <strong>Analysis history</strong>
+                    <span>{repositoryId ? `${history.length} ${history.length === 1 ? 'run' : 'runs'}` : 'No repo selected'}</span>
+                  </div>
+                  {!repositoryId ? (
+                    <div className="history-menu-empty">Select a repository first to view analysis history.</div>
+                  ) : history.length ? (
+                    <div className="history-menu-list">
+                      {history.map(item => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          className={`history-menu-item ${analysisId === item.id ? 'selected' : ''}`}
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            navigate(`/analysis/${item.id}`);
+                          }}
+                        >
+                          <div className="history-menu-item-top">
+                            <strong>{new Date(item.createdAt).toLocaleString()}</strong>
+                            <span className={`status ${item.status === 'completed' ? 'green' : item.status === 'failed' ? 'red' : 'amber'}`}>
+                              {item.status}
+                            </span>
+                          </div>
+                          <small>{item.repository?.fullName ? `${item.repository.fullName} · ` : ''}Commit {item.commitSha.slice(0, 12)}</small>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="history-menu-empty">No analyses yet. Clone a repository snapshot, then start an analysis.</div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        }
+      />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       <section className="panel analysis-controls">
         <div className="panel-head"><div><span className="eyebrow">Analyze a pinned baseline</span><h2>Select a project repository</h2></div></div>
         <div className="analysis-selectors">
-          <label>Project<select value={projectId} onChange={event => {
-            setProjectId(event.target.value);
-            setRepositoryId('');
-          }}><option value="">Select a project</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
-          <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)}><option value="">Select a repository</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
-          <button className="primary-button" onClick={startAnalysis} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
+          <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
+          <button className="primary-button" onClick={openAnalyzeModal} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
       </section>
-
-      {repositoryId && <section className="panel analysis-history">
-        <div className="panel-head"><div><span className="eyebrow">Saved reports</span><h2>Analysis history</h2></div><span>{history.length} runs</span></div>
-        {history.length === 0
-          ? <div className="empty-state compact">No analyses yet. Clone a repository snapshot, then start an analysis.</div>
-          : history.map(item => <button className={`analysis-history-row ${analysisId === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/analysis/${item.id}`)}>
-            <span className={`status ${item.status === 'completed' ? 'green' : item.status === 'failed' ? 'red' : 'amber'}`}>{item.status}</span>
-            <code>{item.commitSha.slice(0, 12)}</code>
-            <span>{new Date(item.createdAt).toLocaleString()}</span>
-            <ChevronRight size={16} />
-          </button>)}
-      </section>}
 
       {analysis && <section className="analysis-report">
         <div className="analysis-repository-banner">
           <div className="analysis-banner-copy">
             <span className={`status ${analysis.status === 'completed' ? 'green' : analysis.status === 'failed' ? 'red' : 'amber'}`}>{analysis.status}</span>
-            <h2>{selectedAssociation?.repository.fullName ?? 'Repository analysis'}</h2>
+            <h2>{repoFullName}</h2>
             <p>Commit-pinned repository analysis · Analyzer {analysis.analyzerVersion}</p>
+            <div className="analysis-banner-actions">
+              {githubRepoUrl && (
+                <a
+                  href={githubRepoUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="analysis-banner-action"
+                >
+                  <ExternalLink size={13} /> View on GitHub
+                </a>
+              )}
+              {analysis.status === 'completed' && directoryTree.length > 0 ? (
+                <a
+                  href={`/ide/analysis/${analysis.id}${selectedTreeNode?.type === 'file' && selectedFilePath ? `?file=${encodeURIComponent(selectedFilePath)}` : ''}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="analysis-banner-action primary"
+                >
+                  <Code2 size={13} /> Open in-browser IDE
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="analysis-banner-action primary"
+                  disabled
+                >
+                  <Code2 size={13} /> Open in-browser IDE
+                </button>
+              )}
+            </div>
           </div>
           <div className="analysis-repo-facts">
             <span><b>Commit</b>{analysis.commitSha.slice(0, 12)}</span>
@@ -770,19 +1296,19 @@ function AnalysisPage() {
           : analysis.status === 'failed'
             ? <div className="inline-notice error">{analysis.errorMessage ?? 'Repository analysis failed.'}</div>
             : summary && report && <>
-              {(analysis.warnings ?? []).length > 0 && <div className="inline-notice analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
-              <div className="analysis-metrics">
+              {(analysis.warnings ?? []).length > 0 && <div className="inline-notice warning analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
+              {/* <div className="analysis-metrics">
                 <div className="metric-card"><span>Files discovered</span><strong>{summary.file_count ?? '—'}</strong></div>
                 <div className="metric-card"><span>Source files parsed</span><strong>{summary.analyzed_source_file_count ?? '—'}</strong></div>
                 <div className="metric-card"><span>Symbols</span><strong>{Array.isArray(report.symbols) ? report.symbols.length : '—'}</strong></div>
                 <div className="metric-card"><span>API routes</span><strong>{summary.api_route_count ?? (Array.isArray(summary.api_routes) ? summary.api_routes.length : 0)}</strong></div>
-              </div>
+              </div> */}
               <div className="analysis-tabs" role="tablist" aria-label="Repository analysis views">
                 {([
                   ['overview', 'Overview'],
                   ['existing_features', 'Existing features', activeExistingFeatures.length],
-                  ['features', 'Feature map', featureAreas.length],
                   ['structure', 'File structure'],
+                  ['tests', 'Tests', testFiles.length],
                   ['modules', 'Module map', featureAreas.length],
                 ] as const).map(([id, label, count]) => <button
                   type="button"
@@ -792,7 +1318,7 @@ function AnalysisPage() {
                   aria-controls={`analysis-panel-${id}`}
                   aria-selected={analysisView === id}
                   className={`analysis-tab ${analysisView === id ? 'active' : ''}`}
-                  onClick={() => setAnalysisView(id)}
+                  onClick={() => setAnalysisView(id as any)}
                 >{label}{typeof count === 'number' && <span>{count}</span>}</button>)}
               </div>
 
@@ -800,7 +1326,7 @@ function AnalysisPage() {
                 <section className="panel analysis-card analysis-card-wide">
                   <div className="panel-head"><div><span className="eyebrow">Repository purpose</span><h2>What this repository is about</h2></div><span className="status gray">{repositoryProfile?.repository_kind ?? 'Commit pinned'}</span></div>
                   <div className="analysis-card-body">
-                    <p className="analysis-summary-copy">{aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.'}</p>
+                    <p className="analysis-summary-copy analysis-summary-markdown">{renderInlineMarkdown(aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.')}</p>
                     <div className="tag-list">
                       {repositoryProfile?.primary_language && <span className="analysis-tag">Primary: {repositoryProfile.primary_language}</span>}
                       {repositoryProfile?.license && <span className="analysis-tag">License: {repositoryProfile.license}</span>}
@@ -828,7 +1354,10 @@ function AnalysisPage() {
                 <section className="panel analysis-card">
                   <div className="panel-head"><div><span className="eyebrow">Technology</span><h2>Detected stack</h2></div></div>
                   <div className="analysis-card-body">
-                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => <span className="analysis-tag" key={language}>{language}{summary.language_file_counts?.[language] ? ` · ${summary.language_file_counts[language]} files` : ''}</span>)}</div>
+                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => {
+                      const count = summary.language_file_counts?.[language];
+                      return <span className="analysis-tag" key={language}>{language}{count ? ` · ${count} ${count === 1 ? 'file' : 'files'}` : ''}</span>;
+                    })}</div>
                     <h3>Frameworks and data</h3><div className="tag-list">{[...(summary.frameworks ?? []), ...(summary.database ?? []), ...(summary.orm ?? [])].map((item: string) => <span className="analysis-tag" key={item}>{item}</span>)}</div>
                     <h3>Package managers</h3><p>{(summary.package_managers ?? []).join(', ') || 'Not detected'}</p>
                     <h3>Build and test commands</h3><p><strong>Build:</strong> {(summary.build_commands ?? []).join(', ') || 'Not detected'}</p><p><strong>Test:</strong> {(summary.test_commands ?? []).join(', ') || 'Not detected'}</p>
@@ -853,11 +1382,78 @@ function AnalysisPage() {
                   </div>
                 </section>
                 <section className="panel analysis-card analysis-card-wide">
-                  <div className="panel-head"><div><span className="eyebrow">Verification signals</span><h2>Test files and development notes</h2></div><span>{testFiles.length} test files</span></div>
+                  <div className="panel-head">
+                    <div><span className="eyebrow">Verification signals</span><h2>Test files and baseline regression</h2></div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' || analysis.regressionStatus === 'not_configured' ? 'amber' : 'gray'}`}>
+                        Regression: {analysis.regressionStatus ?? 'pending'}
+                      </span>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={runningRegression || analysis.status !== 'completed' || analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'}
+                        onClick={async () => {
+                          setRunningRegression(true);
+                          setError('');
+                          try {
+                            await request(`${apiUrl}/analyses/${analysis.id}/regression`, { method: 'POST' });
+                            const poll = async () => {
+                              const refreshed = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}`);
+                              setAnalysis(refreshed);
+                              if (refreshed.regressionStatus === 'queued' || refreshed.regressionStatus === 'running') {
+                                window.setTimeout(() => { void poll(); }, 1500);
+                              }
+                            };
+                            void poll();
+                          } catch (reason) {
+                            setError(reason instanceof Error ? reason.message : 'Could not start regression tests.');
+                          } finally {
+                            setRunningRegression(false);
+                          }
+                        }}
+                      >
+                        {analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'
+                          ? 'Running tests…'
+                          : analysis.regressionResults ? 'Re-run regression tests' : 'Run regression tests'}
+                      </button>
+                    </div>
+                  </div>
                   <div className="analysis-card-body">
                     <div className="analysis-test-files">{testFiles.slice(0, 24).map((file: string) => <span className="analysis-tag" key={file}>{file}</span>)}</div>
                     {(report.potential_development_areas ?? []).map((item: string) => <p className="analysis-opportunity" key={item}>{item}</p>)}
-                    <p className="analysis-hint">Coverage is not inferred from test-file names. The analyzer lists test files and configured commands but does not execute tests.</p>
+                    {analysis.regressionError && <div className="inline-notice error" role="alert" style={{ marginTop: '8px' }}>{analysis.regressionError}</div>}
+                    {analysis.regressionResults?.repositories?.length > 0 && <details className="benchmark-evidence" style={{ margin: '10px 0 0' }}>
+                      <summary>Regression test results · {analysis.regressionStatus}</summary>
+                      <div className="reference-execution-evidence" style={{ padding: '10px' }}>
+                        {analysis.regressionResults?.repositories?.map((repoResult: Record<string, any>) => (
+                          <details className="reference-repository-evidence" key={repoResult.repository_id} open>
+                            <summary>{repoResult.repository_id} · {repoResult.status} · {repoResult.environment?.node_version ?? ''} {repoResult.environment?.python_version ?? ''}</summary>
+                            {(['setup', 'build', 'tests'] as const).map(phase => {
+                              const commands = (repoResult[phase] ?? []) as Array<Record<string, any>>;
+                              const phaseStatus = phase === 'setup'
+                                ? repoResult.setup_status
+                                : phase === 'build'
+                                  ? repoResult.build_status
+                                  : repoResult.test_status;
+                              return <section className="reference-command-evidence" key={phase}>
+                                <h4>{phase} · {phaseStatus}</h4>
+                                {commands.length === 0 && <p style={{ color: '#667085' }}>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
+                                {commands.map((command, index) => <details key={`${phase}-${index}`}>
+                                  <summary>
+                                    <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                                    <code>{(command.command ?? []).join(' ')}</code>
+                                    <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                                  </summary>
+                                  {command.error && <p>{command.error}</p>}
+                                  {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                  {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                </details>)}
+                              </section>;
+                            })}
+                          </details>
+                        ))}
+                      </div>
+                    </details>}
                   </div>
                 </section>
               </div>}
@@ -875,9 +1471,21 @@ function AnalysisPage() {
                       <option value="all">All categories</option>
                       {existingFeatureCategories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
                     </select>
-                    <select aria-label="Select LLM provider for feature extraction" value={featureProvider} onChange={event => setFeatureProvider(event.target.value as 'openrouter' | 'ollama')}>
-                      <option value="openrouter">OpenRouter</option>
-                      <option value="ollama">Ollama</option>
+                    <select
+                      aria-label="Select LLM model for AI descriptions"
+                      value={selectedFeatureLlmId}
+                      onChange={event => setSelectedFeatureLlmId(event.target.value)}
+                      disabled={extractingFeatures || llmConfigs.length === 0}
+                    >
+                      {llmConfigs.length === 0 ? (
+                        <option value="">No LLM configured</option>
+                      ) : (
+                        llmConfigs.map(cfg => (
+                          <option key={cfg.id} value={cfg.id}>
+                            LLM: {cfg.name} ({cfg.model})
+                          </option>
+                        ))
+                      )}
                     </select>
                     <button type="button" className="secondary-button" onClick={extractAiFeatures} disabled={extractingFeatures}>
                       {extractingFeatures ? 'Extracting…' : aiExistingFeatures.length > 0 ? 'Refresh AI descriptions' : 'Generate AI descriptions'}
@@ -987,32 +1595,6 @@ function AnalysisPage() {
                 </div>}
               </section>}
 
-              {analysisView === 'features' && <section id="analysis-panel-features" role="tabpanel" aria-labelledby="analysis-tab-features" className="analysis-feature-view">
-                <div className="analysis-view-intro">
-                  <div><span className="eyebrow">Source-grounded map</span><h2>Feature map</h2><p>Areas are grouped from detected source folders. They are structural evidence, not AI-assigned product capabilities.</p></div>
-                  <div className="analysis-feature-filters">
-                    <input type="search" aria-label="Filter feature areas" placeholder="Filter feature areas" value={featureQuery} onChange={event => setFeatureQuery(event.target.value)} />
-                    <select aria-label="Filter feature areas by evidence" value={featureLayer} onChange={event => setFeatureLayer(event.target.value)}>
-                      <option value="all">All areas</option><option value="api">Has API routes</option><option value="data">Has entities</option><option value="tests">Has test files</option>
-                    </select>
-                  </div>
-                </div>
-                {featureAreas.some(area => area.documented) && <div className="inline-notice">No source modules were detected. These fallback areas come from README headings only.</div>}
-                <div className="analysis-feature-grid">
-                  {visibleAreas.map(area => <button type="button" className={`analysis-feature-card ${selectedAreaId === area.id ? 'selected' : ''}`} key={area.id} onClick={() => selectFeatureArea(area.id)}>
-                    <span className="analysis-feature-card-heading"><strong>{area.name}</strong><span className="status gray">{area.documented ? 'README' : 'Source module'}</span></span>
-                    <code>{area.path}</code>
-                    <div className="analysis-feature-stats"><span><b>{area.fileCount}</b> files</span><span><b>{area.routeCount}</b> routes</span><span><b>{area.entityCount}</b> entities</span></div>
-                    <small>{area.testFileCount} test files · Select to inspect relationships</small>
-                  </button>)}
-                  {!visibleAreas.length && <div className="empty-state compact">No feature areas match these filters.</div>}
-                </div>
-                {features.length > 0 && <section className="panel analysis-card">
-                  <div className="panel-head"><div><span className="eyebrow">Repository documentation</span><h2>README headings</h2></div><span>Documentation signals only</span></div>
-                  <div className="analysis-card-body"><div className="tag-list">{features.slice(0, 30).map((item: any, index: number) => <span className="analysis-tag" key={`${item.name ?? item}-${index}`}>{item.name ?? item}</span>)}</div></div>
-                </section>}
-              </section>}
-
               {analysisView === 'structure' && <div id="analysis-panel-structure" role="tabpanel" aria-labelledby="analysis-tab-structure" className="file-explorer-layout">
                 <section className="panel file-tree-panel">
                   <div className="panel-head"><div><span className="eyebrow">Pinned snapshot</span><h2>Project files</h2></div><span>{directoryTree.length.toLocaleString()} entries</span></div>
@@ -1027,21 +1609,163 @@ function AnalysisPage() {
                   <div className="panel-head"><div><span className="eyebrow">Snapshot item</span><h2>{selectedTreeNode?.name ?? 'Select a file or folder'}</h2></div><span className="status gray">{selectedTreeNode?.type === 'directory' ? 'Directory' : selectedTreeNode ? 'File' : 'Overview'}</span></div>
                   <div className="analysis-card-body">
                     {selectedTreeNode ? <>
-                      <code className="file-detail-path">{selectedTreeNode.path}</code>
+                      <FileDetailPath path={selectedTreeNode.path} />
                       {selectedTreeNode.type === 'directory'
                         ? <p>{countTreeFiles(selectedTreeNode)} files are listed under this folder in the bounded snapshot tree.</p>
                         : <>
                           <p>{selectedModule ? `Source area: ${selectedModule.name} (${selectedModule.path}).` : 'This path is present in the selected pinned snapshot.'} {testFiles.includes(selectedFilePath) ? 'Detected as a test file.' : ''}</p>
+                          <h3>File contents</h3>
+                          {renderFileContentsPreview(selectedFilePath)}
                           <h3>Detected symbols ({selectedSymbols.length})</h3>
                           {selectedSymbols.length ? <div className="tag-list">{selectedSymbols.slice(0, 24).map((symbol: any, index: number) => <span className="analysis-tag" key={`${symbol.name}-${symbol.start_line}-${index}`}>{symbol.kind} · {symbol.name}</span>)}</div> : <p>No symbols were parsed from this file.</p>}
                           <h3>API routes</h3>{selectedRoutes.length ? selectedRoutes.map((route: any, index: number) => <div className="analysis-reference" key={`${route.method}-${route.line}-${index}`}><strong>{route.method} {route.path || '(path not resolved)'}</strong><code>line {route.line}</code></div>) : <p>No route declarations detected in this file.</p>}
                           <h3>Database entities</h3>{selectedEntities.length ? selectedEntities.map((entity: any, index: number) => <div className="analysis-reference" key={`${entity.name}-${entity.line}-${index}`}><strong>{entity.name}</strong><code>line {entity.line}</code></div>) : <p>No entity declarations detected in this file.</p>}
                         </>}
-                      <p className="analysis-hint">File contents are not displayed. This view only presents metadata extracted from the pinned snapshot.</p>
-                    </> : <p>Select a folder or file to inspect its location and analysis evidence.</p>}
+                    </> : <p>Select a folder or file to inspect its contents and analysis evidence.</p>}
                   </div>
                 </section>
               </div>}
+
+              {analysisView === 'tests' && <section id="analysis-panel-tests" role="tabpanel" aria-labelledby="analysis-tab-tests" className="analysis-tests-view">
+                <div className="analysis-view-intro">
+                  <div>
+                    <span className="eyebrow">Test suite inventory</span>
+                    <h2>Tests</h2>
+                    <p>Detected test files, declared test symbols, and test runner commands from the pinned snapshot.</p>
+                  </div>
+                  <div className="tag-list">
+                    <span className="analysis-tag">{testFiles.length} test files</span>
+                    <span className="analysis-tag">{declaredTestSymbols.length} test symbols</span>
+                    <span className="analysis-tag">Coverage: {report?.tests?.coverage_available ? 'Available' : 'Not collected'}</span>
+                  </div>
+                </div>
+                {(summary.test_commands ?? []).length > 0 && <section className="panel analysis-card" style={{ marginBottom: '13px' }}>
+                  <div className="panel-head">
+                    <div><span className="eyebrow">Detected runners</span><h2>Test commands & regression run</h2></div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' || analysis.regressionStatus === 'not_configured' ? 'amber' : 'gray'}`}>
+                        {analysis.regressionStatus ?? 'pending'}
+                      </span>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={runningRegression || analysis.status !== 'completed' || analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'}
+                        onClick={async () => {
+                          setRunningRegression(true);
+                          setError('');
+                          try {
+                            await request(`${apiUrl}/analyses/${analysis.id}/regression`, { method: 'POST' });
+                            const poll = async () => {
+                              const refreshed = await request<AnalysisRecord>(`${apiUrl}/analyses/${analysis.id}`);
+                              setAnalysis(refreshed);
+                              if (refreshed.regressionStatus === 'queued' || refreshed.regressionStatus === 'running') {
+                                window.setTimeout(() => { void poll(); }, 1500);
+                              }
+                            };
+                            void poll();
+                          } catch (reason) {
+                            setError(reason instanceof Error ? reason.message : 'Could not start regression tests.');
+                          } finally {
+                            setRunningRegression(false);
+                          }
+                        }}
+                      >
+                        {analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running'
+                          ? 'Running tests…'
+                          : analysis.regressionResults ? 'Re-run regression tests' : 'Run regression tests'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="analysis-card-body">
+                    <div className="tag-list">{(summary.test_commands ?? []).map((cmd: string) => <code className="analysis-tag" key={cmd}>{cmd}</code>)}</div>
+                    {analysis.regressionError && <div className="inline-notice error" role="alert" style={{ marginTop: '8px' }}>{analysis.regressionError}</div>}
+                    {(analysis.regressionStatus === 'queued' || analysis.regressionStatus === 'running') && (
+                      <section className="reference-command-evidence" style={{ marginTop: '10px', padding: '10px', border: '1px solid #e5e9f0', borderRadius: '7px' }}>
+                        <h4>Live execution logs · {analysis.regressionStatus}</h4>
+                        <pre>{regressionLogs || 'Waiting for container output…'}</pre>
+                      </section>
+                    )}
+                    <TestCasesByFeatureAccordion testCases={extractedTestCases} existingFeatures={activeExistingFeatures} />
+                    {analysis.regressionResults?.repositories?.length > 0 && <details className="benchmark-evidence" style={{ margin: '10px 0 0' }} open>
+                      <summary>Regression test results · {analysis.regressionStatus}</summary>
+                      <div className="reference-execution-evidence" style={{ padding: '10px' }}>
+                        {analysis.regressionResults?.repositories?.map((repoResult: Record<string, any>) => (
+                          <details className="reference-repository-evidence" key={repoResult.repository_id} open>
+                            <summary>{repoResult.repository_id} · {repoResult.status} · {repoResult.environment?.node_version ?? ''} {repoResult.environment?.python_version ?? ''}</summary>
+                            {(['setup', 'build', 'tests'] as const).map(phase => {
+                              const commands = (repoResult[phase] ?? []) as Array<Record<string, any>>;
+                              const phaseStatus = phase === 'setup'
+                                ? repoResult.setup_status
+                                : phase === 'build'
+                                  ? repoResult.build_status
+                                  : repoResult.test_status;
+                              return <section className="reference-command-evidence" key={phase}>
+                                <h4>{phase} · {phaseStatus}</h4>
+                                {commands.length === 0 && <p style={{ color: '#667085' }}>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
+                                {commands.map((command, index) => <details key={`${phase}-${index}`}>
+                                  <summary>
+                                    <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                                    <code>{(command.command ?? []).join(' ')}</code>
+                                    <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                                  </summary>
+                                  {command.error && <p>{command.error}</p>}
+                                  {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                  {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                                </details>)}
+                              </section>;
+                            })}
+                          </details>
+                        ))}
+                      </div>
+                    </details>}
+                  </div>
+                </section>}
+                {testFiles.length ? <div className="file-explorer-layout">
+                  <section className="panel file-tree-panel">
+                    <div className="panel-head"><div><span className="eyebrow">Detected test files</span><h2>Test files</h2></div><span>{visibleTestFiles.length} shown</span></div>
+                    <div className="file-tree-search"><input type="search" aria-label="Filter test files" placeholder="Filter test files" value={testQuery} onChange={event => setTestQuery(event.target.value)} /></div>
+                    <div className="file-tree-list" role="listbox" aria-label="Detected test files">
+                      {visibleTestFiles.length
+                        ? visibleTestFiles.map((file: string) => {
+                          const symbolCount = declaredTestSymbols.filter((symbol: any) => symbol.file_path === file).length;
+                          const fileName = file.split('/').pop() ?? file;
+                          return <button
+                            type="button"
+                            key={file}
+                            role="option"
+                            aria-selected={selectedTestFilePath === file}
+                            className={`tree-node ${selectedTestFilePath === file ? 'selected' : ''}`}
+                            onClick={() => setSelectedTestFilePath(file)}
+                            title={file}
+                          >
+                            <span className="tree-name">{fileName}</span>
+                            <span className="tree-count">{symbolCount > 0 ? `${symbolCount} tests` : file}</span>
+                          </button>;
+                        })
+                        : <div className="empty-state compact">No test files match this filter.</div>}
+                    </div>
+                  </section>
+                  <section className="panel file-detail-panel">
+                    <div className="panel-head"><div><span className="eyebrow">Test file</span><h2>{selectedTestFilePath ? selectedTestFilePath.split('/').pop() : 'Select a test file'}</h2></div><span className="status gray">Test file</span></div>
+                    <div className="analysis-card-body">
+                      {selectedTestFilePath ? <>
+                        <FileDetailPath path={selectedTestFilePath} />
+                        {(() => {
+                          const fileTestSymbols = declaredTestSymbols.filter((symbol: any) => symbol.file_path === selectedTestFilePath);
+                          return <>
+                            <h3>Declared test symbols ({fileTestSymbols.length})</h3>
+                            {fileTestSymbols.length
+                              ? <div className="tag-list">{fileTestSymbols.slice(0, 40).map((symbol: any, index: number) => <span className="analysis-tag" key={`${symbol.name}-${symbol.start_line}-${index}`}>{symbol.kind} · {symbol.name}{symbol.start_line ? ` (L${symbol.start_line})` : ''}</span>)}</div>
+                              : <p>No individual test symbols were parsed from this file.</p>}
+                          </>;
+                        })()}
+                        <h3>File contents</h3>
+                        {renderFileContentsPreview(selectedTestFilePath)}
+                      </> : <p>Select a test file to inspect its symbols and contents.</p>}
+                    </div>
+                  </section>
+                </div> : <div className="empty-state compact">No test files were detected in this repository snapshot.</div>}
+              </section>}
 
               {analysisView === 'modules' && <section id="analysis-panel-modules" role="tabpanel" aria-labelledby="analysis-tab-modules" className="analysis-module-view">
                 <div className="analysis-view-intro">
@@ -1053,9 +1777,13 @@ function AnalysisPage() {
                     {featureAreas.length
                       ? <ModuleMapSvg areas={featureAreas} connections={moduleConnections} selectedAreaId={selectedArea?.id ?? ''} onSelect={setSelectedAreaId} />
                       : <div className="empty-state compact">No modules or README areas are available for this snapshot.</div>}
-                    {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the feature map to browse the full detected list.</p>}
+                    {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the file structure tab to browse all folders.</p>}
                     {!moduleConnections.length && <p className="analysis-hint">No cross-module calls were statically resolved for this snapshot.</p>}
-                    <div className="module-map-legend"><span><i className="containment-key" />Folder containment</span><span><i className="dependency-key" />Resolved cross-module calls</span></div>
+                    <div className="module-map-legend">
+                      <span><i style={{ borderColor: '#4f46e5' }} />Outgoing calls (from selected)</span>
+                      <span><i style={{ borderColor: '#0d9488' }} />Incoming callers (to selected)</span>
+                      <span><i />Other cross-module calls</span>
+                    </div>
                   </div>
                   <aside className="panel module-map-details">
                     {selectedArea ? <>
@@ -1064,15 +1792,72 @@ function AnalysisPage() {
                       <code>{selectedArea.path}</code>
                       <div className="module-detail-metrics"><span><b>{selectedArea.fileCount}</b> files</span><span><b>{selectedArea.testFileCount}</b> tests</span><span><b>{selectedArea.routeCount}</b> routes</span></div>
                       <h4>Resolved relationships</h4>
-                      {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => <div className="analysis-reference" key={`${edge.source}-${edge.target}`}><strong>{edge.source === selectedArea.id ? 'Calls' : 'Called by'}</strong><code>{edge.source === selectedArea.id ? edge.target : edge.source} · {edge.calls}</code></div>)}
+                      {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => {
+                        const peerId = edge.source === selectedArea.id ? edge.target : edge.source;
+                        const isOut = edge.source === selectedArea.id;
+                        return <button
+                          type="button"
+                          className="analysis-reference"
+                          key={`${edge.source}-${edge.target}`}
+                          onClick={() => setSelectedAreaId(peerId)}
+                          style={{ width: '100%', textAlign: 'left', background: 'transparent', border: 'none', cursor: 'pointer', padding: '6px 0' }}
+                        >
+                          <strong style={{ color: isOut ? '#4f46e5' : '#0d9488' }}>{isOut ? 'Calls →' : '← Called by'}</strong>
+                          <code>{peerId} · {edge.calls} calls</code>
+                        </button>;
+                      })}
                       {!moduleConnections.some(edge => edge.source === selectedArea.id || edge.target === selectedArea.id) && <p>No cross-module call edge was resolved for this area.</p>}
-                      <button type="button" className="secondary-button" onClick={() => setAnalysisView('features')}>Browse feature map</button>
                     </> : <p>Select a module node to inspect its evidence.</p>}
                   </aside>
                 </div>
               </section>}
             </>}
       </section>}
+
+      {analyzeModalOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => !starting && setAnalyzeModalOpen(false)}>
+          <div className="modal" role="dialog" aria-modal="true" aria-label="Select model for AI feature descriptions" onMouseDown={event => event.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <span className="eyebrow">Snapshot analysis</span>
+                <h2>Choose AI model</h2>
+              </div>
+              <button className="icon-button" onClick={() => setAnalyzeModalOpen(false)} disabled={starting} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="analysis-hint" style={{ marginTop: 0 }}>
+              Select the LLM model to use for generating descriptions of existing AI features during repository analysis.
+            </p>
+            <label>
+              Model
+              <select
+                value={analyzeModelId}
+                onChange={event => setAnalyzeModelId(event.target.value)}
+                disabled={starting || llmConfigs.length === 0}
+              >
+                {llmConfigs.length === 0 ? (
+                  <option value="">No LLM configured (static analysis only)</option>
+                ) : (
+                  llmConfigs.map(cfg => (
+                    <option key={cfg.id} value={cfg.id}>
+                      {cfg.name} · {cfg.model}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <div className="modal-actions">
+              <button type="button" className="secondary-button" onClick={() => setAnalyzeModalOpen(false)} disabled={starting}>
+                Cancel
+              </button>
+              <button type="button" className="primary-button" onClick={() => void startAnalysis(analyzeModelId || undefined)} disabled={starting}>
+                {starting ? 'Starting…' : 'Start analysis'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1218,7 +2003,25 @@ interface Agent {
   updatedAt: string;
 }
 
+type LlmConfig = {
+  id: string;
+  name: string;
+  provider: 'openrouter' | 'antigravity' | 'ollama';
+  model: string;
+  baseUrl: string | null;
+  isSelected: boolean;
+  hasApiKey: boolean;
+  envKeyConfigured: boolean;
+  envKeyName: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
 function SettingsPage() {
+  const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
+  const [llmLoading, setLlmLoading] = useState(false);
+  const [llmModalOpen, setLlmModalOpen] = useState(false);
+  const [editingLlm, setEditingLlm] = useState<LlmConfig | null>(null);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'offline'>('all');
@@ -1227,7 +2030,6 @@ function SettingsPage() {
   const [notice, setNotice] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
-  const [seeding, setSeeding] = useState(false);
 
   const loadAgents = async () => {
     setLoading(true);
@@ -1242,22 +2044,50 @@ function SettingsPage() {
     }
   };
 
+  const loadLlmConfigs = async () => {
+    setLlmLoading(true);
+    try {
+      const data = await request<LlmConfig[]>(`${apiUrl}/llm-configs`);
+      setLlmConfigs(data);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not load LLM configurations.');
+    } finally {
+      setLlmLoading(false);
+    }
+  };
+
   useEffect(() => {
+    loadLlmConfigs();
     loadAgents();
   }, []);
 
-  const handleSeedDefaults = async () => {
-    setSeeding(true);
+  const handleSelectLlm = async (id: string) => {
     setError('');
     setNotice('');
     try {
-      const seeded = await request<Agent[]>(`${apiUrl}/agents/seed`, { method: 'POST' });
-      setAgents(seeded);
-      setNotice('Default benchmark agents (Codex, Claude Code, Antigravity, Gemini CLI, Harbor) loaded successfully.');
+      const updated = await request<LlmConfig[]>(`${apiUrl}/llm-configs/${id}/select`, {
+        method: 'POST',
+      });
+      setLlmConfigs(updated);
+      const selected = updated.find(item => item.id === id);
+      if (selected) {
+        setNotice(`Active platform LLM set to "${selected.name}" (${selected.provider} · ${selected.model}).`);
+      }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Failed to seed default agents.');
-    } finally {
-      setSeeding(false);
+      setError(reason instanceof Error ? reason.message : 'Could not select LLM configuration.');
+    }
+  };
+
+  const handleDeleteLlm = async (llm: LlmConfig) => {
+    if (!window.confirm(`Delete LLM "${llm.name}"?`)) {
+      return;
+    }
+    try {
+      await request(`${apiUrl}/llm-configs/${llm.id}`, { method: 'DELETE' });
+      await loadLlmConfigs();
+      setNotice(`LLM "${llm.name}" deleted.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to delete LLM configuration.');
     }
   };
 
@@ -1307,8 +2137,102 @@ function SettingsPage() {
     <div className="page">
       <PageHeader
         eyebrow="Configuration & Runtime"
-        title="Settings & Agent Management"
-        action={
+        title="Settings"
+      />
+
+      {error && <div className="inline-notice error" role="alert">{error}</div>}
+      {notice && <div className="inline-notice" role="status">{notice}</div>}
+
+      <section className="llm-config-section">
+        <div className="panel-head">
+          <div>
+            <span className="eyebrow">Platform LLM</span>
+            <h2>Default LLM Selection</h2>
+            <p className="form-hint" style={{ margin: '4px 0 0' }}>
+              Select one LLM below. It will be used for all LLM steps before task generation (feature extraction, inventory, and context generation). On the Task Generation page, you can pick any configured LLM from the dropdown.
+            </p>
+          </div>
+          <button
+            className="primary-button"
+            onClick={() => {
+              setEditingLlm(null);
+              setLlmModalOpen(true);
+            }}
+          >
+            <Plus size={16} /> Add LLM
+          </button>
+        </div>
+        {llmLoading ? (
+          <div className="empty-state compact">Loading LLM configurations…</div>
+        ) : llmConfigs.length === 0 ? (
+          <div className="empty-state compact">No LLMs configured yet. Add an LLM to get started.</div>
+        ) : (() => {
+          const selectedLlm = llmConfigs.find(llm => llm.isSelected) ?? llmConfigs[0];
+          const keyStatus = selectedLlm.provider === 'ollama'
+            ? 'Local Ollama endpoint'
+            : selectedLlm.hasApiKey
+              ? 'Custom API key saved'
+              : selectedLlm.envKeyConfigured
+                ? `Using ${selectedLlm.envKeyName ?? 'backend .env'}`
+                : `Missing ${selectedLlm.envKeyName ?? 'API key'}`;
+          return (
+            <div className="llm-selector-bar">
+              <div className="llm-selector-control">
+                <select
+                  aria-label="Default platform LLM"
+                  value={selectedLlm.id}
+                  onChange={e => handleSelectLlm(e.target.value)}
+                >
+                  {llmConfigs.map(llm => (
+                    <option key={llm.id} value={llm.id}>
+                      {llm.name} — {llm.provider} ({llm.model})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="llm-selector-meta">
+                <span className="status green">Active</span>
+                <span className="tag-badge provider">{selectedLlm.provider}</span>
+                <span className="tag-badge" title={selectedLlm.model}>{selectedLlm.model}</span>
+                <span className="llm-key-status" title={selectedLlm.baseUrl || keyStatus}>
+                  {keyStatus}
+                </span>
+              </div>
+              <div className="llm-selector-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setEditingLlm(selectedLlm);
+                    setLlmModalOpen(true);
+                  }}
+                >
+                  <Edit2 size={13} /> Edit
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button danger-button"
+                  onClick={() => handleDeleteLlm(selectedLlm)}
+                  disabled={llmConfigs.length <= 1}
+                  title={llmConfigs.length <= 1 ? 'At least one LLM configuration is required' : 'Delete LLM'}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </section>
+
+      <section className="panel agents-section">
+        <div className="panel-head">
+          <div>
+            <span className="eyebrow">Runtime Harnesses</span>
+            <h2>Agents</h2>
+            <p className="form-hint" style={{ margin: '4px 0 0' }}>
+              Manage registered coding agents, models, and isolated execution harnesses.
+            </p>
+          </div>
           <button
             className="primary-button"
             onClick={() => {
@@ -1316,42 +2240,20 @@ function SettingsPage() {
               setModalOpen(true);
             }}
           >
-            <Plus size={17} /> Register agent
+            <Plus size={16} /> Register agent
           </button>
-        }
-      />
+        </div>
 
-      {error && <div className="inline-notice error" role="alert">{error}</div>}
-      {notice && <div className="inline-notice" role="status">{notice}</div>}
-
-      <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', maxWidth: '820px' }}>
-        <div className="metric-card">
-          <span>Configured Agents</span>
-          <strong>{agents.length}</strong>
-          <small>Registered AI runtimes</small>
-        </div>
-        <div className="metric-card">
-          <span>Ready for Benchmarks</span>
-          <strong style={{ color: '#247044' }}>{readyCount}</strong>
-          <small>Active & verified harnesses</small>
-        </div>
-        <div className="metric-card">
-          <span>Offline / Draft</span>
-          <strong style={{ color: '#667085' }}>{offlineCount}</strong>
-          <small>Pending configuration</small>
-        </div>
-      </div>
-
-      <div className="filter-bar">
-        <div className="search-field" style={{ background: 'white', border: '1px solid #d0d5dd', borderRadius: 8, padding: '0 10px' }}>
-          <input
-            className="filter-search"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Filter agents by name, model, provider…"
-          />
-        </div>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+        <div className="agents-toolbar">
+          <div className="agents-search-box">
+            <Search size={14} />
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Filter agents by name, model, or provider…"
+              aria-label="Filter agents"
+            />
+          </div>
           <div className="filter-pills">
             <button
               className={`pill-button ${statusFilter === 'all' ? 'active' : ''}`}
@@ -1372,124 +2274,120 @@ function SettingsPage() {
               Offline ({offlineCount})
             </button>
           </div>
-          <button
-            className="secondary-button"
-            onClick={handleSeedDefaults}
-            disabled={seeding}
-            title="Populate recommended agent baselines (Codex, Claude Code, Antigravity, Gemini CLI, Harbor)"
-          >
-            <RefreshCw size={14} />
-            {seeding ? 'Seeding…' : 'Seed Defaults'}
-          </button>
         </div>
-      </div>
 
-      {loading ? (
-        <div className="empty-state compact">Loading agents…</div>
-      ) : filteredAgents.length === 0 ? (
-        <section className="panel empty-state">
-          <h2>No coding agents found</h2>
-          <p>Register a coding agent (Harbor or Direct CLI) or seed defaults to start benchmarking.</p>
-          <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
-            <button
-              className="primary-button"
-              onClick={() => {
-                setEditingAgent(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={16} /> Register agent
-            </button>
-            <button className="secondary-button" onClick={handleSeedDefaults} disabled={seeding}>
-              Seed default agents
-            </button>
+        {loading ? (
+          <div className="empty-state compact">Loading agents…</div>
+        ) : filteredAgents.length === 0 ? (
+          <div className="empty-state">
+            <h2>No coding agents found</h2>
+            <p>Register a coding agent to start benchmarking.</p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
+              <button
+                className="primary-button"
+                onClick={() => {
+                  setEditingAgent(null);
+                  setModalOpen(true);
+                }}
+              >
+                <Plus size={16} /> Register agent
+              </button>
+            </div>
           </div>
-        </section>
-      ) : (
-        <div className="agent-grid">
-          {filteredAgents.map(agent => {
-            const initials =
-              agent.name
-                .split(' ')
-                .map(w => w[0])
-                .filter(Boolean)
-                .slice(0, 2)
-                .join('')
-                .toUpperCase() || 'AG';
-            const isReady = agent.status === 'ready';
+        ) : (
+          <div className="leaderboard-table-wrap">
+            <table className="leaderboard-table agents-table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Provider &amp; Adapter</th>
+                  <th>Model</th>
+                  <th>Execution</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredAgents.map(agent => {
+                  const words = agent.name.trim().split(/\s+/).filter(Boolean);
+                  const initials =
+                    (words.length > 1
+                      ? words.map(w => w[0]).slice(0, 2).join('')
+                      : (words[0] ?? '').slice(0, 2)
+                    ).toUpperCase() || 'AG';
+                  const isReady = agent.status === 'ready';
 
-            return (
-              <div key={agent.id} className="agent-card-item">
-                <div>
-                  <div className="agent-card-head">
-                    <div className="agent-card-identity">
-                      <div className="agent-avatar-badge">{initials}</div>
-                      <div className="agent-card-meta">
-                        <strong>{agent.name}</strong>
-                        <div className="agent-tags">
+                  return (
+                    <tr key={agent.id}>
+                      <td>
+                        <div className="agent-table-identity">
+                          <div className="agent-avatar-badge compact">{initials}</div>
+                          <div className="agent-table-name">
+                            <strong>{agent.name}</strong>
+                            <span>{agent.description || 'No description provided.'}</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="agent-tags" style={{ marginTop: 0 }}>
                           <span className="tag-badge provider">{agent.provider}</span>
                           <span className="tag-badge adapter">{agent.adapterType}</span>
                         </div>
-                      </div>
-                    </div>
-                    <span className={`status ${isReady ? 'green' : 'gray'}`}>
-                      {isReady ? 'Ready' : 'Offline'}
-                    </span>
-                  </div>
-
-                  <div className="agent-card-body" style={{ marginTop: 12 }}>
-                    <p>{agent.description || 'No description provided.'}</p>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div className="agent-card-specs">
-                    <span>Model: <strong>{agent.modelName || 'unassigned'}</strong></span>
-                    <span>Config: <strong>v{agent.configs?.length || 1}</strong></span>
-                    <span>Mode: <strong>{agent.settings?.executionMode || 'docker-sandbox'}</strong></span>
-                    {agent.settings?.timeoutMinutes && (
-                      <span>Timeout: <strong>{agent.settings.timeoutMinutes}m</strong></span>
-                    )}
-                  </div>
-
-                  <div className="agent-card-actions">
-                    <button
-                      className={`secondary-button ${isReady ? '' : 'primary-button'}`}
-                      style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                      onClick={() => handleToggleStatus(agent)}
-                    >
-                      <Power size={13} />
-                      {isReady ? 'Set Offline' : 'Set Ready'}
-                    </button>
-
-                    <div className="action-group">
-                      <button
-                        className="secondary-button"
-                        style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                        onClick={() => {
-                          setEditingAgent(agent);
-                          setModalOpen(true);
-                        }}
-                        title="Edit agent parameters"
-                      >
-                        <Edit2 size={13} /> Edit
-                      </button>
-                      <button
-                        className="secondary-button danger-button"
-                        style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                        onClick={() => handleDeleteAgent(agent)}
-                        title="Delete agent"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                      </td>
+                      <td>
+                        <code className="agent-model-code">{agent.modelName || 'unassigned'}</code>
+                      </td>
+                      <td className="agent-exec-cell">
+                        <span>{agent.settings?.executionMode || 'docker-sandbox'}</span>
+                        <small>
+                          v{agent.configs?.length || 1}
+                          {agent.settings?.timeoutMinutes ? ` · ${agent.settings.timeoutMinutes}m timeout` : ''}
+                        </small>
+                      </td>
+                      <td>
+                        <span className={`status ${isReady ? 'green' : 'gray'}`}>
+                          {isReady ? 'Ready' : 'Offline'}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="agent-table-actions">
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => handleToggleStatus(agent)}
+                          >
+                            <Power size={12} />
+                            {isReady ? 'Set Offline' : 'Set Ready'}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => {
+                              setEditingAgent(agent);
+                              setModalOpen(true);
+                            }}
+                            title="Edit agent parameters"
+                          >
+                            <Edit2 size={12} /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button danger-button"
+                            onClick={() => handleDeleteAgent(agent)}
+                            title="Delete agent"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {modalOpen && (
         <AgentModal
@@ -1502,6 +2400,164 @@ function SettingsPage() {
           }}
         />
       )}
+
+      {llmModalOpen && (
+        <LlmConfigModal
+          llm={editingLlm}
+          onClose={() => setLlmModalOpen(false)}
+          onSaved={() => {
+            setLlmModalOpen(false);
+            loadLlmConfigs();
+            setNotice(editingLlm ? `LLM "${editingLlm.name}" updated.` : 'New LLM configuration added.');
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function LlmConfigModal({
+  llm,
+  onClose,
+  onSaved,
+}: {
+  llm: LlmConfig | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const isEdit = Boolean(llm);
+  const [name, setName] = useState(llm?.name ?? '');
+  const [provider, setProvider] = useState<'openrouter' | 'antigravity' | 'ollama'>(llm?.provider ?? 'openrouter');
+  const [model, setModel] = useState(llm?.model ?? 'google/gemini-flash-1.5-8b');
+  const [baseUrl, setBaseUrl] = useState(llm?.baseUrl ?? '');
+  const [apiKey, setApiKey] = useState('');
+  const [isSelected, setIsSelected] = useState(llm?.isSelected ?? false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleProviderChange = (nextProvider: 'openrouter' | 'antigravity' | 'ollama') => {
+    setProvider(nextProvider);
+    if (!isEdit) {
+      if (nextProvider === 'openrouter') {
+        setModel('google/gemini-flash-1.5-8b');
+        setBaseUrl('https://openrouter.ai/api/v1');
+      } else if (nextProvider === 'antigravity') {
+        setModel('gemini-flash-lite-latest');
+        setBaseUrl('https://generativelanguage.googleapis.com/v1beta/openai');
+      } else {
+        setModel('qwen2.5:7b');
+        setBaseUrl('http://host.docker.internal:11434/v1');
+      }
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !model.trim()) {
+      setError('Name and model are required.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const payload: Record<string, unknown> = {
+        name: name.trim(),
+        provider,
+        model: model.trim(),
+        baseUrl: baseUrl.trim() || null,
+        isSelected,
+      };
+      if (apiKey.trim()) {
+        payload.apiKey = apiKey.trim();
+      }
+      await request(`${apiUrl}/llm-configs${isEdit ? `/${llm!.id}` : ''}`, {
+        method: isEdit ? 'PATCH' : 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      onSaved();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Failed to save LLM configuration.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
+        <div className="modal-head">
+          <h2>{isEdit ? `Edit ${llm!.name}` : 'Add LLM Configuration'}</h2>
+          <button className="icon-button" onClick={onClose}><X size={18} /></button>
+        </div>
+        <form onSubmit={handleSubmit} className="modal-form">
+          {error && <div className="inline-notice error" role="alert">{error}</div>}
+          <label>
+            Display Name *
+            <input
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder="e.g. OpenRouter · Claude 3.5 Sonnet"
+              required
+            />
+          </label>
+          <div className="field-grid">
+            <label>
+              Provider *
+              <select
+                value={provider}
+                onChange={e => handleProviderChange(e.target.value as 'openrouter' | 'antigravity' | 'ollama')}
+              >
+                <option value="openrouter">OpenRouter</option>
+                <option value="antigravity">Antigravity (Gemini)</option>
+                <option value="ollama">Ollama (Local)</option>
+              </select>
+            </label>
+            <label>
+              Model *
+              <input
+                value={model}
+                onChange={e => setModel(e.target.value)}
+                placeholder="e.g. google/gemini-flash-1.5-8b"
+                required
+              />
+            </label>
+          </div>
+          <label>
+            Base URL (optional)
+            <input
+              value={baseUrl}
+              onChange={e => setBaseUrl(e.target.value)}
+              placeholder="Leave blank to use provider default"
+            />
+          </label>
+          {provider !== 'ollama' && (
+            <label>
+              API Key (optional — falls back to {provider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'ANTIGRAVITY_API_KEY or GEMINI_API_KEY'} in backend .env)
+              <input
+                type="password"
+                value={apiKey}
+                onChange={e => setApiKey(e.target.value)}
+                placeholder={isEdit && llm?.hasApiKey ? '•••••••• (leave blank to keep existing)' : 'sk-... (optional)'}
+              />
+            </label>
+          )}
+          <label className="modal-checkbox">
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={e => setIsSelected(e.target.checked)}
+            />
+            <span>Set as active default LLM in Settings</span>
+          </label>
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
+            <button type="submit" className="primary-button" disabled={saving}>
+              {saving ? 'Saving…' : isEdit ? 'Save changes' : 'Add LLM'}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }
@@ -1517,23 +2573,25 @@ function AgentModal({
 }) {
   const isEdit = Boolean(agent);
   const [name, setName] = useState(agent?.name ?? '');
-  const [provider, setProvider] = useState(agent?.provider ?? 'Anthropic');
-  const [adapterType, setAdapterType] = useState(agent?.adapterType ?? 'direct-cli');
+  const [provider, setProvider] = useState(agent?.provider ?? 'Custom');
+  const [adapterType, setAdapterType] = useState(agent?.adapterType ?? 'harbor');
   const [modelName, setModelName] = useState(agent?.modelName ?? 'claude-3-7-sonnet');
   const [harborAgent, setHarborAgent] = useState(agent?.settings?.harborAgent ?? 'gemini-cli');
   const [status, setStatus] = useState(agent?.status ?? 'ready');
-  const [description, setDescription] = useState(agent?.description ?? '');
-  const [executionMode, setExecutionMode] = useState(agent?.settings?.executionMode ?? 'docker-sandbox');
-  const [timeoutMinutes, setTimeoutMinutes] = useState(agent?.settings?.timeoutMinutes ?? 25);
-  const [allowNetwork, setAllowNetwork] = useState(agent?.settings?.allowNetwork ?? false);
-  const [commandJson, setCommandJson] = useState(
-    Array.isArray(agent?.settings?.command)
-      ? JSON.stringify(agent.settings.command)
-      : '[]',
-  );
   const [credentialReference, setCredentialReference] = useState(agent?.credentialReference ?? '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const handleHarborAgentSelect = (nextSlug: string) => {
+    setHarborAgent(nextSlug);
+    const spec = HARBOR_INSTALLED_AGENTS.find(item => item.harborName === nextSlug);
+    if (!spec) return;
+    setName(spec.label);
+    setProvider(spec.defaultProvider);
+    setModelName(spec.defaultModel);
+    setAdapterType('harbor');
+    setCredentialReference(spec.defaultApiKeyEnv);
+  };
 
   const handleSubmit = async () => {
     if (!name.trim()) {
@@ -1543,38 +2601,19 @@ function AgentModal({
 
     setBusy(true);
     setError('');
-
-    let command: string[] = [];
-    if (commandJson.trim()) {
-      try {
-        const parsed = JSON.parse(commandJson);
-        if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string' || !item)) {
-          setError('Agent command must be a JSON array of strings.');
-          return;
-        }
-        command = parsed as string[];
-      } catch {
-        setError('Agent command must be valid JSON, for example ["claude","--task","/workspace/TASK.md"].');
-        return;
-      }
-    }
-
-    setBusy(true);
     const payload = {
       name: name.trim(),
       provider: provider.trim(),
       adapterType: adapterType.trim(),
       modelName: modelName.trim(),
       status: status.trim(),
-      description: description.trim(),
+      description: agent?.description ?? '',
       credentialReference: credentialReference.trim() || null,
       settings: {
         ...(agent?.settings || {}),
-        executionMode,
-        timeoutMinutes: Number(timeoutMinutes) || 25,
-        allowNetwork,
-        ...(adapterType === 'harbor' ? { harborAgent } : {}),
-        ...(command.length ? { command } : {}),
+        harborAgent: harborAgent.trim() || undefined,
+        executionMode: agent?.settings?.executionMode ?? 'harbor-bridge',
+        timeoutMinutes: agent?.settings?.timeoutMinutes ?? 25,
       },
     };
 
@@ -1621,6 +2660,21 @@ function AgentModal({
         </div>
 
         <label>
+          <span>Harbor Official Agent (<code>--agent</code>)</span>
+          <select
+            value={harborAgent}
+            onChange={e => handleHarborAgentSelect(e.target.value)}
+          >
+            {HARBOR_INSTALLED_AGENTS.map(item => (
+              <option key={item.harborName} value={item.harborName}>
+                {item.label} ({item.harborName})
+              </option>
+            ))}
+            <option value="custom">Custom / Unlisted</option>
+          </select>
+        </label>
+
+        <label>
           Agent Name *
           <input
             value={name}
@@ -1638,43 +2692,8 @@ function AgentModal({
           </span>
         )}
 
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Provider
-            <select value={provider} onChange={e => setProvider(e.target.value)}>
-              <option value="Anthropic">Anthropic</option>
-              <option value="OpenAI">OpenAI</option>
-              <option value="Google DeepMind">Google DeepMind</option>
-              <option value="Google AI Studio">Google AI Studio</option>
-              <option value="Google">Google</option>
-              <option value="Self-Hosted">Self-Hosted</option>
-              <option value="Custom">Custom</option>
-            </select>
-          </label>
-
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Adapter Type
-            <select value={adapterType} onChange={e => setAdapterType(e.target.value)}>
-              <option value="direct-cli">direct-cli (Subshell)</option>
-              <option value="harbor">Harbor Framework</option>
-            </select>
-          </label>
-        </div>
-
-        {adapterType === 'harbor' && (
+        <div className="field-grid">
           <label>
-            Harbor Agent
-            <select value={harborAgent} onChange={e => setHarborAgent(e.target.value)}>
-              <option value="gemini-cli">Gemini CLI</option>
-              <option value="antigravity-cli">Antigravity CLI</option>
-              <option value="claude-code">Claude Code</option>
-              <option value="codex">OpenAI Codex</option>
-            </select>
-          </label>
-        )}
-
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
             Model Name
             <input
               value={modelName}
@@ -1683,7 +2702,7 @@ function AgentModal({
             />
           </label>
 
-          <label style={{ margin: 0, marginTop: 12 }}>
+          <label>
             Status
             <select value={status} onChange={e => setStatus(e.target.value)}>
               <option value="ready">Ready (Active)</option>
@@ -1693,50 +2712,6 @@ function AgentModal({
         </div>
 
         <label>
-          Description
-          <textarea
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            placeholder="Brief description of the agent's specialization or harness..."
-            style={{ height: 60 }}
-          />
-        </label>
-
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Execution Sandbox Mode
-            <select value={executionMode} onChange={e => setExecutionMode(e.target.value)}>
-              <option value="docker-sandbox">Docker Sandbox (Isolated)</option>
-              <option value="cli-subshell">CLI Subshell</option>
-              <option value="container-worktree">Container Worktree</option>
-              <option value="harbor-bridge">Harbor Bridge</option>
-            </select>
-          </label>
-
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Timeout (minutes)
-            <input
-              type="number"
-              value={timeoutMinutes}
-              onChange={e => setTimeoutMinutes(Number(e.target.value))}
-              min={5}
-              max={120}
-            />
-          </label>
-        </div>
-
-        {adapterType === 'direct-cli' && (
-          <label>
-            Agent Command (JSON argument array)
-            <input
-              value={commandJson}
-              onChange={e => setCommandJson(e.target.value)}
-              placeholder='["npx","--yes","@google/gemini-cli","--prompt","Read TASK.md and implement it","--yolo"]'
-            />
-          </label>
-        )}
-
-        <label>
           Credential / Secret Reference (environment variable name only)
           <input
             value={credentialReference}
@@ -1744,17 +2719,8 @@ function AgentModal({
             placeholder="GEMINI_API_KEY (never paste the key here)"
           />
         </label>
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={allowNetwork}
-            onChange={e => setAllowNetwork(e.target.checked)}
-          />
-          Allow network access for this agent (required for hosted model APIs)
-        </label>
-        <p className="field-help">
-          The API key is resolved by the selected runner from its environment and is forwarded only to the
-          isolated agent. Set AGENT_EXECUTION_ALLOW_NETWORK=true in the root .env to enable outbound access.
+        <p className="field-help" style={{ marginLeft: 0, marginRight: 0 }}>
+          The API key is resolved by Harbor from your environment variables (e.g. <code>OPENROUTER_API_KEY</code>, <code>GEMINI_API_KEY</code>).
         </p>
 
         {error && <div className="form-error" role="alert">{error}</div>}
@@ -1788,6 +2754,9 @@ type TaskContextComponent = {
   analyzedAt: string | null;
   modules: string[];
   ready: boolean;
+  regressionStatus: string | null;
+  regressionError: string | null;
+  testsPassed: boolean;
 };
 
 type TaskGeneration = {
@@ -1801,7 +2770,7 @@ type TaskGeneration = {
   createdAt: string;
 };
 
-type TaskProvider = 'openrouter' | 'ollama';
+type TaskProvider = 'openrouter' | 'antigravity' | 'ollama';
 
 type TaskCandidate = {
   title: string;
@@ -1880,6 +2849,10 @@ type ReferenceSolution = {
     steps: string[];
   }> | null;
   patches: Array<{ repository_id: string; patch_diff: string }> | null;
+  targetFiles?: string[] | null;
+  modifications?: ReferenceModification[] | null;
+  fileChanges?: ReferenceFileChange[] | null;
+  solveScript?: string | null;
   tests: Array<{
     repository_id: string;
     file_path: string;
@@ -1924,8 +2897,7 @@ const taskCategories = [
 
 function TaskGeneratorPage() {
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [projectId, setProjectId] = useState('');
+  const { projectId, projectsError } = useProject();
   const [components, setComponents] = useState<TaskContextComponent[]>([]);
   const [selectedAnalysisIds, setSelectedAnalysisIds] = useState<string[]>([]);
   const [history, setHistory] = useState<TaskGeneration[]>([]);
@@ -1933,28 +2905,41 @@ function TaskGeneratorPage() {
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [draft, setDraft] = useState<TaskCandidate | null>(null);
   const [idea, setIdea] = useState('');
-  const [provider, setProvider] = useState<TaskProvider | ''>('');
-  const [category, setCategory] = useState('feature');
+  const [llmConfigs, setLlmConfigs] = useState<LlmConfig[]>([]);
+  const [selectedLlmId, setSelectedLlmId] = useState('');
+  const category = 'feature';
   const [difficulty, setDifficulty] = useState('medium');
   const [scopeFilter, setScopeFilter] = useState<'core_library' | 'all'>('core_library');
   const [verifyTasks, setVerifyTasks] = useState(true);
   const [constraints, setConstraints] = useState('');
-  const [count, setCount] = useState(3);
+  const [count, setCount] = useState(5);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [blockedRepoDialog, setBlockedRepoDialog] = useState<TaskContextComponent | null>(null);
 
   useEffect(() => {
-    request<ProjectOption[]>(`${apiUrl}/projects`)
+    if (projectsError) {
+      setError(projectsError);
+    }
+  }, [projectsError]);
+
+  useEffect(() => {
+    request<LlmConfig[]>(`${apiUrl}/llm-configs`)
       .then(items => {
-        setProjects(items);
-        setProjectId(current => items.some(item => item.id === current) ? current : (items[0]?.id ?? ''));
+        setLlmConfigs(items);
+        setSelectedLlmId(current => {
+          if (current && items.some(item => item.id === current)) return current;
+          return (items.find(item => item.isSelected) ?? items[0])?.id ?? '';
+        });
       })
-      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load projects.'));
+      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load LLM configurations.'));
   }, []);
 
   useEffect(() => {
+    setGeneration(null);
+    setDraft(null);
     if (!projectId) {
       setComponents([]);
       setSelectedAnalysisIds([]);
@@ -1969,7 +2954,11 @@ function TaskGeneratorPage() {
     ]).then(([context, runs]) => {
       if (!active) return;
       setComponents(context.components);
-      setSelectedAnalysisIds(context.components.filter(item => item.ready && item.analysisId).map(item => item.analysisId!));
+      setSelectedAnalysisIds(
+        context.components
+          .filter(item => item.ready && item.analysisId && item.testsPassed)
+          .map(item => item.analysisId!),
+      );
       setHistory(runs);
     }).catch(reason => {
       if (active) setError(reason instanceof Error ? reason.message : 'Could not load project task context.');
@@ -1982,7 +2971,12 @@ function TaskGeneratorPage() {
     setCandidateIndex(index);
     setDraft(generation?.candidates?.[index] ?? null);
   };
-  const toggleAnalysis = (analysisId: string) => {
+  const toggleComponent = (component: TaskContextComponent) => {
+    if (!component.ready || !component.analysisId || !component.testsPassed) {
+      setBlockedRepoDialog(component);
+      return;
+    }
+    const analysisId = component.analysisId;
     setSelectedAnalysisIds(current => current.includes(analysisId)
       ? current.filter(id => id !== analysisId)
       : [...current, analysisId]);
@@ -1996,12 +2990,25 @@ function TaskGeneratorPage() {
       setError('Create or select a project before generating tasks.');
       return;
     }
-    if (!selectedAnalysisIds.length) {
-      setError('Select at least one component with a completed analysis for its pinned commit.');
+    const blockedSelected = components.find(
+      item => item.analysisId && selectedAnalysisIds.includes(item.analysisId) && !item.testsPassed,
+    );
+    if (blockedSelected) {
+      setBlockedRepoDialog(blockedSelected);
       return;
     }
-    if (!provider) {
-      setError('Choose OpenRouter or Ollama before generating task drafts.');
+    if (!selectedAnalysisIds.length) {
+      const blockedComponent = components.find(item => !item.testsPassed);
+      if (blockedComponent) {
+        setBlockedRepoDialog(blockedComponent);
+        return;
+      }
+      setError('Select at least one component with passed existing repository tests.');
+      return;
+    }
+    const selectedLlm = llmConfigs.find(item => item.id === selectedLlmId);
+    if (!selectedLlm) {
+      setError('Choose an LLM configuration before generating task drafts.');
       return;
     }
     setBusy(true);
@@ -2010,7 +3017,8 @@ function TaskGeneratorPage() {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          provider,
+          llmConfigId: selectedLlm.id,
+          provider: selectedLlm.provider,
           analysisIds: selectedAnalysisIds,
           userIdea: idea.trim() || undefined,
           category,
@@ -2019,7 +3027,7 @@ function TaskGeneratorPage() {
           taskCategories: [category],
           verifyTasks,
           constraints: constraints.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
-          count,
+          count: Math.max(5, count),
         }),
       });
       setGeneration(result);
@@ -2082,91 +3090,148 @@ function TaskGeneratorPage() {
   };
 
   return <div className="page task-workspace">
-    <PageHeader eyebrow="Task creation" title="Task generator" action={<button className="secondary-button" onClick={() => navigate('/tasks')}><ClipboardList size={15} /> Task library</button>} />
+    <PageHeader
+      eyebrow="Task creation"
+      title="Task generator"
+      action={
+        <button className="secondary-button" onClick={() => navigate('/tasks')}>
+          <ClipboardList size={15} /> Task library
+        </button>
+      }
+    />
     <p className="task-page-intro">Create task drafts from completed analyses of this project's pinned repository snapshots. Every suggestion keeps file and commit provenance for review.</p>
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
     <div className="task-layout">
       <section className="panel task-form">
-        <div className="panel-head"><div><span className="eyebrow">Step 1 · project scope</span><h2>Task configuration</h2></div><Sparkles size={18} /></div>
-        <label>Project workspace
-          <select value={projectId} onChange={event => { setProjectId(event.target.value); setGeneration(null); setDraft(null); }}>
-            <option value="">Choose a project…</option>
-            {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
-          </select>
-        </label>
+        <div className="panel-head"><div><h2>Task configuration</h2></div><Sparkles size={18} /></div>
+        {!projectId && <p className="form-hint">Select a project from the global filter in the top bar to load its connected repositories and analyses.</p>}
         <p className="form-hint">Only the selected project's connected repositories and their current pinned commits can be used as task context.</p>
         <div className="task-context-picker">
           <div className="task-subhead"><strong>Analyzed project components</strong><span>{selectedAnalysisIds.length} selected</span></div>
-          {components.length ? components.map(component => <label className="task-context-option" key={component.repositoryId}>
-            <input type="checkbox" checked={Boolean(component.analysisId && selectedAnalysisIds.includes(component.analysisId))} disabled={!component.ready || !component.analysisId} onChange={() => component.analysisId && toggleAnalysis(component.analysisId)} />
-            <span><b>{component.repositoryName}</b><small>{component.role} · {component.branch || 'branch unavailable'} · {component.commitSha?.slice(0, 12) ?? 'No pinned commit'}</small>
-              <small>{component.ready ? `${component.modules.length} modules · analyzed ${component.analyzedAt ? new Date(component.analyzedAt).toLocaleDateString() : ''}` : 'Clone the selected snapshot and complete its repository analysis first.'}</small>
-            </span>
-            <span className={`status ${component.ready ? 'green' : 'amber'}`}>{component.ready ? 'Ready' : 'Needs analysis'}</span>
-          </label>) : <div className="empty-state compact">Connect, clone, and analyze a repository before creating a task.</div>}
+          {components.length ? components.map(component => {
+            const canSelect = Boolean(component.ready && component.analysisId && component.testsPassed);
+            const checked = Boolean(canSelect && component.analysisId && selectedAnalysisIds.includes(component.analysisId));
+            const testLabel = !component.ready
+              ? 'Needs analysis'
+              : component.testsPassed
+                ? 'Tests passed'
+                : component.regressionStatus === 'running'
+                  ? 'Tests running'
+                  : component.regressionStatus === 'failed'
+                    ? 'Tests failed'
+                    : 'Tests not passed';
+            return <label
+              className="task-context-option"
+              key={component.repositoryId}
+              onClick={event => {
+                if (!canSelect) {
+                  event.preventDefault();
+                  setBlockedRepoDialog(component);
+                }
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() => toggleComponent(component)}
+              />
+              <span><b>{component.repositoryName}</b><small>{component.role} · {component.branch || 'branch unavailable'} · {component.commitSha?.slice(0, 12) ?? 'No pinned commit'}</small>
+                <small>{component.ready ? `${component.modules.length} modules · analyzed ${component.analyzedAt ? new Date(component.analyzedAt).toLocaleDateString() : ''}` : 'Clone the selected snapshot and complete its repository analysis first.'}</small>
+              </span>
+              <span className={`status ${canSelect ? 'green' : 'amber'}`}>{testLabel}</span>
+            </label>;
+          }) : <div className="empty-state compact">Connect, clone, and analyze a repository before creating a task.</div>}
         </div>
-        <label>Task idea (optional)
-          <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
-        </label>
         <div className="field-grid">
-          <label>Category<select value={category} onChange={event => setCategory(event.target.value)}>{taskCategories.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+          <label>Task idea (optional)
+            <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
+          </label>
+          <label>Additional constraints (one per line)
+            <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
+          </label>
+        </div>
+        <div className="task-options-grid">
+          <div className="chip-field">
+            <span className="chip-field-label">Category</span>
+            <div><span className="chip-badge">New feature</span></div>
+          </div>
           <label>Difficulty<select value={difficulty} onChange={event => setDifficulty(event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label>
-        </div>
-        <div className="field-grid">
           <label>Module scope
             <select value={scopeFilter} onChange={event => setScopeFilter(event.target.value as 'core_library' | 'all')}>
               <option value="core_library">Core library only</option>
               <option value="all">All modules (incl. docs/bench)</option>
             </select>
           </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 20 }}>
-            <input type="checkbox" checked={verifyTasks} onChange={event => setVerifyTasks(event.target.checked)} style={{ width: 'auto' }} />
+          <label>Suggestions to generate
+            <input
+              type="number"
+              min={5}
+              step={1}
+              value={count}
+              onChange={event => {
+                const next = Number.parseInt(event.target.value, 10);
+                setCount(Number.isNaN(next) ? 5 : next);
+              }}
+              onBlur={() => setCount(current => Math.max(5, current))}
+            />
+          </label>
+        </div>
+        <div className="field-grid">
+          <label>AI provider / LLM
+            <select value={selectedLlmId} onChange={event => setSelectedLlmId(event.target.value)}>
+              <option value="">Choose an LLM…</option>
+              {llmConfigs.map(cfg => (
+                <option key={cfg.id} value={cfg.id}>
+                  {cfg.name} ({cfg.provider} · {cfg.model}){cfg.isSelected ? ' ★ Settings default' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="task-checkbox-field">
+            <input type="checkbox" checked={verifyTasks} onChange={event => setVerifyTasks(event.target.checked)} />
             <span>Verify against existing features</span>
           </label>
         </div>
-        <label>Additional constraints (one per line)
-          <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
-        </label>
-        <label>Suggestions to generate<select value={count} onChange={event => setCount(Number(event.target.value))}><option value={1}>1</option><option value={2}>2</option><option value={3}>3</option><option value={4}>4</option><option value={5}>5</option></select></label>
-        <label>AI provider
-          <select value={provider} onChange={event => {
-            const value = event.target.value;
-            setProvider(value === 'openrouter' || value === 'ollama' ? value : '');
-          }}>
-            <option value="">Choose a provider…</option>
-            <option value="openrouter">OpenRouter (hosted models)</option>
-            <option value="ollama">Ollama (local model)</option>
-          </select>
-        </label>
         <p className="form-hint">
-          OpenRouter needs an API key in the backend environment. Ollama needs a running local server and a pulled model. Source context goes only to the provider you select.
+          LLMs are configured on the <Link to="/settings">Settings page</Link>. Task generation uses the LLM selected in this dropdown; source context goes only to the selected provider.
         </p>
-        <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !provider}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
-        <p className="form-hint">Repository code is treated as untrusted input; ForgeBench does not execute it.</p>
+        <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedLlmId || (!selectedAnalysisIds.length && components.length === 0)}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
       </section>
-      <section className="panel task-guardrails">
-        <div className="panel-head"><div><span className="eyebrow">Review before saving</span><h2>Generation guardrails</h2></div><span className="status green">Enabled</span></div>
-        <ul className="task-guardrail-list">
-          <li><b>Commit pinned</b><span>Each draft records the selected repository snapshot and full commit SHA.</span></li>
-          <li><b>Source grounded</b><span>Context uses keyword, structure, and static graph retrieval from completed analysis reports.</span></li>
-          <li><b>Measurable criteria</b><span>Review requirements and acceptance criteria for observable behavior and edge cases.</span></li>
-          <li><b>Human editable</b><span>Generated wording is a draft. Edit it and save only after review.</span></li>
-          <li><b>No hidden claims</b><span>Source references and affected modules are validated against the retrieved snapshot context.</span></li>
-        </ul>
-        <div className="demo-notice">Choose OpenRouter for hosted models or Ollama to keep repository context on your local model endpoint. Provider credentials and model names are configured separately in the backend environment.</div>
-        <div className="task-history">
-          <div className="task-subhead"><strong><History size={15} /> Generation history</strong><span>{history.length} runs</span></div>
-          {history.length ? <select aria-label="Load previous task generation" defaultValue="" onChange={event => event.target.value && loadGeneration(event.target.value)}>
-            <option value="">Choose a previous generation…</option>
-            {history.map(run => <option key={run.id} value={run.id}>{new Date(run.createdAt).toLocaleString()} · {run.provider || 'provider unknown'} · {run.status} · {run.candidates?.length ?? 0} suggestions</option>)}
-          </select> : <p className="form-hint">Generation runs are recorded here for this project.</p>}
+      <div className="task-right-column">
+        <section className="panel task-guardrails">
+          <div className="task-history">
+            <div className="task-subhead">
+              <strong><History size={15} /> Generation history</strong>
+              <span>{history.length} {history.length === 1 ? 'run' : 'runs'}</span>
+            </div>
+            {history.length ? (
+              <select
+                aria-label="Load previous task generation"
+                value={generation?.id ?? ''}
+                onChange={event => event.target.value && loadGeneration(event.target.value)}
+              >
+                <option value="">Choose a previous generation…</option>
+                {history.map(run => (
+                  <option key={run.id} value={run.id}>
+                    {new Date(run.createdAt).toLocaleString()} · {run.provider || 'provider unknown'} · {run.status} · {run.candidates?.length ?? 0} suggestions
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="form-hint">Generation runs are recorded here for this project.</p>
+            )}
+          </div>
+        </section>
+        <section className="panel task-preview">
+      <div className="panel-head"><div><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
+      {!generation?.candidates?.length || !draft ? (
+        <div className="empty-state">
+          {history.length > 0
+            ? 'Select a previous run from Generation history above, or generate new task drafts on the left to review them here.'
+            : 'Configure a project with an analyzed snapshot, then generate task drafts to review them here.'}
         </div>
-      </section>
-    </div>
-    <section className="panel task-preview">
-      <div className="panel-head"><div><span className="eyebrow">Step 2 · review and edit</span><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
-      {!generation?.candidates?.length || !draft ? <div className="empty-state">Configure a project with an analyzed snapshot, then generate task drafts to review them here.</div> : <>
+      ) : <>
         <div className="task-candidate-tabs" role="tablist" aria-label="Task suggestions">{generation.candidates.map((candidate, index) => <button type="button" className={index === candidateIndex ? 'selected' : ''} key={`${candidate.title}-${index}`} onClick={() => selectCandidate(index)}>Draft {index + 1}<small>{candidate.title}</small></button>)}</div>
         {selectedCandidate && <div className="task-review-grid">
           <div className="task-review-fields">
@@ -2187,39 +3252,89 @@ function TaskGeneratorPage() {
               <span className="eyebrow">Proposed public API</span>
               <pre style={{ background: '#0f172a', color: '#e2e8f0', padding: '10px 12px', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}><code>{draft.proposed_public_api}</code></pre>
             </div>}
-            <div className="field-grid"><label>Category<select value={draft.category} onChange={event => changeDraft('category', event.target.value)}>{taskCategories.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label>Difficulty<select value={draft.difficulty} onChange={event => changeDraft('difficulty', event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label></div>
+            <div className="field-grid">
+              <div className="chip-field">
+                <span className="chip-field-label">Category</span>
+                <div><span className="chip-badge">{taskCategories.find(([value]) => value === draft.category)?.[1] ?? draft.category}</span></div>
+              </div>
+              <div className="chip-field">
+                <span className="chip-field-label">Difficulty</span>
+                <div><span className="chip-badge" style={{ textTransform: 'capitalize' }}>{draft.difficulty}</span></div>
+              </div>
+            </div>
             <label>Requirements (one per line)<textarea rows={5} value={draft.requirements.join('\n')} onChange={event => changeDraft('requirements', event.target.value.split(/\r?\n/))} /></label>
             <label>Acceptance criteria (one per line)<textarea rows={5} value={draft.acceptance_criteria.join('\n')} onChange={event => changeDraft('acceptance_criteria', event.target.value.split(/\r?\n/))} /></label>
             <label>Constraints (one per line)<textarea rows={3} value={draft.constraints.join('\n')} onChange={event => changeDraft('constraints', event.target.value.split(/\r?\n/))} /></label>
+            <div className="task-review-save">
+              <p className="form-hint">Saving creates task version 1. Later edits create immutable versions and retain the original commit/context manifest.</p>
+              <button className="primary-button" onClick={saveDraft} disabled={saving}>{saving ? 'Saving draft…' : 'Save reviewed draft'}</button>
+            </div>
           </div>
-          <aside className="task-evidence-panel">
-            <h3>Repository evidence</h3>
-            <div className="task-module-tags">{draft.affected_modules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div>
-            {draft.evidence.map((evidence, index) => <div className="task-evidence-item" key={`${evidence.snapshot_id}-${evidence.file_path}-${index}`}>
-              <b>{evidence.symbol || 'Source evidence'}</b><code>{evidence.file_path}:{evidence.start_line}-{evidence.end_line}</code><small>Commit {evidence.commit_sha.slice(0, 12)}</small>
-            </div>)}
-            <div className="task-form-actions"><button className="primary-button" onClick={saveDraft} disabled={saving}>{saving ? 'Saving draft…' : 'Save reviewed draft'}</button></div>
-            <p className="form-hint">Saving creates task version 1. Later edits create immutable versions and retain the original commit/context manifest.</p>
-          </aside>
         </div>}
       </>}
-    </section>
+        </section>
+      </div>
+    </div>
+    {blockedRepoDialog && (
+      <div className="modal-backdrop" role="presentation" onMouseDown={() => setBlockedRepoDialog(null)}>
+        <div
+          className="modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Repository tests required for ${blockedRepoDialog.repositoryName}`}
+          onMouseDown={event => event.stopPropagation()}
+        >
+          <span className="eyebrow">Existing repository tests required</span>
+          <h2>{blockedRepoDialog.repositoryName}</h2>
+          <p className="form-hint" style={{ marginTop: 4 }}>
+            {blockedRepoDialog.branch || 'branch unavailable'} · {blockedRepoDialog.commitSha?.slice(0, 12) ?? 'No pinned commit'}
+            {' · '}
+            Test status: <strong>{!blockedRepoDialog.ready ? 'analysis incomplete' : (blockedRepoDialog.regressionStatus ?? 'not_run')}</strong>
+          </p>
+          <p>
+            Task generation is only allowed after the existing repository regression tests pass for this repository.
+          </p>
+          {blockedRepoDialog.regressionError && (
+            <div className="inline-notice error" role="alert" style={{ marginBottom: 12 }}>
+              {blockedRepoDialog.regressionError}
+            </div>
+          )}
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={() => setBlockedRepoDialog(null)}>
+              Close
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                const target = blockedRepoDialog.analysisId ? `/analysis/${blockedRepoDialog.analysisId}` : '/analysis';
+                setBlockedRepoDialog(null);
+                navigate(target);
+              }}
+            >
+              Open Repository Analysis
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
   </div>;
 }
 
 function TaskLibraryPage() {
   const navigate = useNavigate();
   const { taskId } = useParams();
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [projectId, setProjectId] = useState('');
+  const { projects, projectId, projectsError } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [task, setTask] = useState<SavedTask | null>(null);
   const [versions, setVersions] = useState<Array<{ id: string; version: number; content: Record<string, any>; createdAt: string }>>([]);
   const [referenceSolutions, setReferenceSolutions] = useState<ReferenceSolution[]>([]);
   const [selectedReferenceId, setSelectedReferenceId] = useState('');
+  const [selectedArtifacts, setSelectedArtifacts] = useState<ReferenceArtifactsData | null>(null);
   const [referenceFeedback, setReferenceFeedback] = useState('');
   const [reviewNote, setReviewNote] = useState('');
   const [referenceBusy, setReferenceBusy] = useState(false);
+  const [referenceValidationLogs, setReferenceValidationLogs] = useState('');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [requirements, setRequirements] = useState('');
@@ -2228,16 +3343,101 @@ function TaskLibraryPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
+  const [draftQuery, setDraftQuery] = useState('');
+  const [packageQuery, setPackageQuery] = useState('');
+  const [libraryTab, setLibraryTab] = useState<'drafts' | 'packages'>('drafts');
+  const [packages, setPackages] = useState<Array<{
+    packageId: string;
+    taskId: string;
+    taskVersion: number;
+    title: string;
+    category: string;
+    difficulty: string;
+    status: string;
+    fileCount: number;
+    createdAt: string;
+  }>>([]);
+  const [selectedPackageId, setSelectedPackageId] = useState('');
+  const [selectedPackageDetail, setSelectedPackageDetail] = useState<{
+    packageId: string;
+    title: string;
+    category: string;
+    difficulty: string;
+    files: Array<{ path: string; size: number; content: string }>;
+  } | null>(null);
+  const [selectedPackageFile, setSelectedPackageFile] = useState('');
+  const [packageFileQuery, setPackageFileQuery] = useState('');
+  const [packageExpandedPaths, setPackageExpandedPaths] = useState<Set<string>>(new Set());
+  const [finalizing, setFinalizing] = useState(false);
 
   useEffect(() => {
-    request<ProjectOption[]>(`${apiUrl}/projects`).then(setProjects)
-      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load projects.'));
-  }, []);
+    if (projectsError) {
+      setError(projectsError);
+    }
+  }, [projectsError]);
   useEffect(() => {
     const url = projectId ? `${apiUrl}/projects/${projectId}/tasks` : `${apiUrl}/tasks`;
     request<SavedTask[]>(url).then(setTasks)
       .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load tasks.'));
   }, [projectId]);
+  const loadPackages = () => {
+    request<typeof packages>(`${apiUrl}/harbor-packages`)
+      .then(items => {
+        setPackages(items);
+        if (items.length && !selectedPackageId) {
+          setSelectedPackageId(items[0].packageId);
+        }
+      })
+      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load Harbor packages.'));
+  };
+  useEffect(() => {
+    loadPackages();
+  }, []);
+  useEffect(() => {
+    if (libraryTab === 'packages') {
+      loadPackages();
+    }
+  }, [libraryTab]);
+  useEffect(() => {
+    if (libraryTab !== 'packages' || !selectedPackageId) {
+      setSelectedPackageDetail(null);
+      return;
+    }
+    request<NonNullable<typeof selectedPackageDetail>>(`${apiUrl}/harbor-packages/${selectedPackageId}`)
+      .then(detail => {
+        setSelectedPackageDetail(detail);
+        const initialPath = detail.files[0]?.path ?? '';
+        setSelectedPackageFile(initialPath);
+        setPackageFileQuery('');
+        const initialExpanded = new Set<string>();
+        const parts = initialPath.split('/').filter(Boolean);
+        let prefix = '';
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+          initialExpanded.add(prefix);
+        }
+        setPackageExpandedPaths(initialExpanded);
+      })
+      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load package files.'));
+  }, [libraryTab, selectedPackageId]);
+
+  const packageFileTree = useMemo(
+    () => buildFileTree((selectedPackageDetail?.files ?? []).map(file => ({ path: file.path, type: 'file' }))),
+    [selectedPackageDetail],
+  );
+  const filteredPackageFileTree = useMemo(
+    () => filterFileTree(packageFileTree, packageFileQuery.trim().toLowerCase()),
+    [packageFileTree, packageFileQuery],
+  );
+  const selectedPackageTreeNode = findFileTreeNode(packageFileTree, selectedPackageFile);
+  const togglePackageDirectory = (path: string) => {
+    setPackageExpandedPaths(current => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
   useEffect(() => {
     if (!taskId) {
       setTask(null);
@@ -2254,7 +3454,6 @@ function TaskLibraryPage() {
       request<ReferenceSolution[]>(`${apiUrl}/tasks/${taskId}/references`),
     ]).then(([loaded, history, references]) => {
       setTask(loaded);
-      setProjectId(loaded.projectId);
       setVersions(history);
       setReferenceSolutions(references);
       setSelectedReferenceId(references[0]?.id ?? '');
@@ -2268,19 +3467,25 @@ function TaskLibraryPage() {
     }).catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load task details.'));
   }, [taskId]);
 
+  const isReferencePolling = referenceSolutions.some(item =>
+    item.status === 'queued'
+    || item.status === 'running'
+    || item.validation.execution_runs?.some(run => run.status === 'queued' || run.status === 'running'),
+  );
+
   useEffect(() => {
-    if (!taskId || !referenceSolutions.some(item =>
-      item.status === 'queued'
-      || item.status === 'running'
-      || item.validation.execution_runs?.some(run => run.status === 'queued' || run.status === 'running'),
-    )) return;
+    if (!taskId || !isReferencePolling) return;
+    let inFlight = false;
     const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
       request<ReferenceSolution[]>(`${apiUrl}/tasks/${taskId}/references`)
         .then(setReferenceSolutions)
-        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh reference generation.'));
-    }, 2500);
+        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh reference generation.'))
+        .finally(() => { inFlight = false; });
+    }, 5000);
     return () => window.clearInterval(timer);
-  }, [taskId, referenceSolutions]);
+  }, [taskId, isReferencePolling]);
 
   const selectedReference = referenceSolutions.find(item => item.id === selectedReferenceId) ?? referenceSolutions[0];
   const workspaceApplied = selectedReference?.validation.apply_status === 'applied';
@@ -2288,6 +3493,60 @@ function TaskLibraryPage() {
     run => run.status === 'queued' || run.status === 'running',
   );
   const latestValidationRun = selectedReference?.validation.execution_runs?.[0];
+
+  useEffect(() => {
+    if (!selectedReference?.id || !activeValidationRun) {
+      return;
+    }
+    let active = true;
+    let timer: number | undefined;
+    const pollLogs = async () => {
+      try {
+        const res = await request<{ logs?: string }>(`${apiUrl}/references/${selectedReference.id}/validation/logs`);
+        if (!active) return;
+        if (typeof res.logs === 'string') {
+          setReferenceValidationLogs(res.logs);
+        }
+      } catch {
+        // Ignore transient log polling errors while container starts.
+      }
+      if (active) {
+        timer = window.setTimeout(pollLogs, 1500);
+      }
+    };
+    void pollLogs();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [selectedReference?.id, activeValidationRun?.run_id, activeValidationRun?.status]);
+
+  useEffect(() => {
+    if (!selectedReference || selectedReference.status === 'queued' || selectedReference.status === 'running') {
+      setSelectedArtifacts(null);
+      return;
+    }
+    let active = true;
+    request<ReferenceArtifactsData>(`${apiUrl}/references/${selectedReference.id}/artifacts`)
+      .then((data) => {
+        if (active) setSelectedArtifacts(data);
+      })
+      .catch(() => {
+        if (active) {
+          setSelectedArtifacts({
+            id: selectedReference.id,
+            status: selectedReference.status,
+            errorMessage: selectedReference.errorMessage,
+            targetFiles: selectedReference.targetFiles,
+            modifications: selectedReference.modifications,
+            fileChanges: selectedReference.fileChanges,
+            solveScript: selectedReference.solveScript,
+            validation: selectedReference.validation,
+          });
+        }
+      });
+    return () => { active = false; };
+  }, [selectedReference?.id, selectedReference?.status]);
 
   const saveChanges = async () => {
     if (!task) return;
@@ -2393,21 +3652,238 @@ function TaskLibraryPage() {
     }
   };
 
+  const finalizeTaskPackage = async () => {
+    if (!task || !selectedReference || selectedReference.status !== 'approved') return;
+    setFinalizing(true);
+    setError('');
+    setNotice('');
+    try {
+      const pkg = await request<{ packageId: string }>(`${apiUrl}/tasks/${task.id}/finalize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ referenceId: selectedReference.id }),
+      });
+      setTasks(current => current.map(item => (item.id === task.id ? { ...item, status: 'finalized' } : item)));
+      setTask(current => (current ? { ...current, status: 'finalized' } : current));
+      setSelectedPackageId(pkg.packageId);
+      setLibraryTab('packages');
+      loadPackages();
+      setNotice(`Harbor package "${pkg.packageId}" created and stored in the Harbor volume.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not finalize Harbor package.');
+    } finally {
+      setFinalizing(false);
+    }
+  };
+
+  const draftTasks = tasks.filter(item => item.status !== 'finalized');
+
   return <div className="page task-library-page">
-    <PageHeader eyebrow="Task workbench" title={task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
+    <PageHeader eyebrow="Task workbench" title={libraryTab === 'packages' ? 'Harbor packages' : task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
-    <div className="project-picker"><label htmlFor="task-library-project">Project</label><select id="task-library-project" value={projectId} onChange={event => { setProjectId(event.target.value); if (taskId) navigate('/tasks'); }}><option value="">All projects</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div>
+    <div className="filter-bar" style={{ marginBottom: 12 }}>
+      <div className="filter-pills" role="tablist" aria-label="Task library view">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={libraryTab === 'drafts'}
+          className={`pill-button ${libraryTab === 'drafts' ? 'active' : ''}`}
+          onClick={() => setLibraryTab('drafts')}
+        >
+          Drafts ({draftTasks.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={libraryTab === 'packages'}
+          className={`pill-button ${libraryTab === 'packages' ? 'active' : ''}`}
+          onClick={() => setLibraryTab('packages')}
+        >
+          <Boxes size={14} style={{ verticalAlign: 'text-bottom', marginRight: 5 }} />
+          Packages ({packages.length})
+        </button>
+      </div>
+    </div>
+
+    {libraryTab === 'packages' ? (
+      <div className="task-library-layout packages-layout">
+        <section className="panel task-list-panel">
+          <div className="panel-head"><div><span className="eyebrow">Finalized Harbor Packages</span><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
+          <div className="task-list-search">
+            <Search size={14} />
+            <input
+              type="search"
+              aria-label="Search finalized packages"
+              placeholder="Search packages…"
+              value={packageQuery}
+              onChange={event => setPackageQuery(event.target.value)}
+            />
+          </div>
+          <div className="task-list-scroll">
+            {(() => {
+              const q = packageQuery.trim().toLowerCase();
+              const visiblePackages = q
+                ? packages.filter(pkg =>
+                    pkg.title.toLowerCase().includes(q) ||
+                    pkg.packageId.toLowerCase().includes(q) ||
+                    (pkg.category ?? '').toLowerCase().includes(q),
+                  )
+                : packages;
+              if (!packages.length) {
+                return (
+                  <div className="empty-state compact">
+                    No finalized Harbor packages yet. Approve a reference solution in Drafts and click Finalize task.
+                  </div>
+                );
+              }
+              if (!visiblePackages.length) {
+                return <div className="empty-state compact">No packages match "{packageQuery}".</div>;
+              }
+              return visiblePackages.map(pkg => (
+                <button
+                  type="button"
+                  key={pkg.packageId}
+                  className={`task-library-row ${selectedPackageId === pkg.packageId ? 'selected' : ''}`}
+                  onClick={() => setSelectedPackageId(pkg.packageId)}
+                >
+                  <span>
+                    <b>{pkg.title}</b>
+                    <small>{pkg.packageId} · {(pkg.category ?? 'feature').replaceAll('_', ' ')}</small>
+                    <small>{pkg.fileCount} Harbor files</small>
+                  </span>
+                  <span className="task-row-meta">
+                    <span className="status green">finalized</span>
+                    <small>v{pkg.taskVersion}</small>
+                  </span>
+                </button>
+              ));
+            })()}
+          </div>
+        </section>
+        <section className="panel task-detail-panel">
+          {!selectedPackageDetail ? (
+            <div className="empty-state"><Boxes size={22} /><h2>Select a package</h2><p>Click a finalized Harbor package on the left to inspect its files.</p></div>
+          ) : (
+            <>
+              <div className="panel-head">
+                <div>
+                  <span className="eyebrow">Harbor Package · {selectedPackageDetail.packageId}</span>
+                  <h2>{selectedPackageDetail.title}</h2>
+                </div>
+                <div className="panel-actions" style={{ alignItems: 'center', marginLeft: 'auto', flexShrink: 0 }}>
+                  <span className="status green">finalized</span>
+                  <a
+                    className="icon-button"
+                    href={`${apiUrl}/harbor-packages/${encodeURIComponent(selectedPackageDetail.packageId)}/download`}
+                    download={`${selectedPackageDetail.packageId}.zip`}
+                    title="Download ZIP"
+                    aria-label="Download ZIP"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <Download size={16} />
+                  </a>
+                </div>
+              </div>
+              <div className="package-files-browser">
+                {selectedPackageDetail.files.length ? (
+                  <div className="file-explorer-layout">
+                    <section className="panel file-tree-panel">
+                      <div className="panel-head">
+                        <div><span className="eyebrow">Package structure</span><h2>Package files</h2></div>
+                        <span>{selectedPackageDetail.files.length.toLocaleString()} {selectedPackageDetail.files.length === 1 ? 'file' : 'files'}</span>
+                      </div>
+                      <div className="file-tree-search">
+                        <input
+                          type="search"
+                          aria-label="Search package files"
+                          placeholder="Filter files and folders"
+                          value={packageFileQuery}
+                          onChange={event => setPackageFileQuery(event.target.value)}
+                        />
+                      </div>
+                      <div className="file-tree-list" role="tree" aria-label="Package file structure">
+                        {filteredPackageFileTree.length
+                          ? <FileTreeRows nodes={filteredPackageFileTree} depth={0} query={packageFileQuery.trim()} expandedPaths={packageExpandedPaths} selectedPath={selectedPackageFile} onToggle={togglePackageDirectory} onSelect={node => setSelectedPackageFile(node.path)} />
+                          : <div className="empty-state compact">No files match this search.</div>}
+                      </div>
+                    </section>
+                    <section className="panel file-detail-panel">
+                      <div className="panel-head">
+                        <div><span className="eyebrow">Package item</span><h2>{selectedPackageTreeNode?.name ?? 'Select a file or folder'}</h2></div>
+                        <span className="status gray">{selectedPackageTreeNode?.type === 'directory' ? 'Directory' : selectedPackageTreeNode ? 'File' : 'Overview'}</span>
+                      </div>
+                      <div className="analysis-card-body">
+                        {selectedPackageTreeNode ? <>
+                          <code className="file-detail-path">{selectedPackageTreeNode.path}</code>
+                          {selectedPackageTreeNode.type === 'directory'
+                            ? <p>{countTreeFiles(selectedPackageTreeNode)} {countTreeFiles(selectedPackageTreeNode) === 1 ? 'file is' : 'files are'} listed under this folder in this Harbor package.</p>
+                            : (() => {
+                              const activeFile = selectedPackageDetail.files.find(f => f.path === selectedPackageTreeNode.path);
+                              if (!activeFile) return <p>File contents unavailable.</p>;
+                              return <>
+                                <p>{activeFile.size.toLocaleString()} bytes</p>
+                                <h3>File contents</h3>
+                                <pre className="file-content-code"><code>{activeFile.content.replace(/\r\n/g, '\n')}</code></pre>
+                              </>;
+                            })()}
+                        </> : <p>Select a folder or file to inspect its contents.</p>}
+                      </div>
+                    </section>
+                  </div>
+                ) : (
+                  <div className="empty-state compact">No files in package.</div>
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    ) : (
+    <>
     <div className="task-library-layout">
       <section className="panel task-list-panel">
-        <div className="panel-head"><div><span className="eyebrow">Saved task specifications</span><h2>{tasks.length} task{tasks.length === 1 ? '' : 's'}</h2></div></div>
-        {tasks.length ? tasks.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
-          <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {item.category.replaceAll('_', ' ')}</small><small>{item.baselineManifest.map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
-          <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
-        </button>) : <div className="empty-state compact">No saved tasks yet. Generate and review a task draft to populate the library.</div>}
+        <div className="panel-head"><div><span className="eyebrow">Saved task drafts</span><h2>{draftTasks.length} draft{draftTasks.length === 1 ? '' : 's'}</h2></div></div>
+        <div className="task-list-search">
+          <Search size={14} />
+          <input
+            type="search"
+            aria-label="Search saved task drafts"
+            placeholder="Search drafts…"
+            value={draftQuery}
+            onChange={event => setDraftQuery(event.target.value)}
+          />
+        </div>
+        <div className="task-list-scroll">
+          {(() => {
+            const q = draftQuery.trim().toLowerCase();
+            const visibleDrafts = q
+              ? draftTasks.filter(item => {
+                  const projectName = projects.find(project => project.id === item.projectId)?.name ?? '';
+                  const commits = (item.baselineManifest ?? []).map(base => base.commitSha).join(' ');
+                  return (
+                    item.title.toLowerCase().includes(q) ||
+                    projectName.toLowerCase().includes(q) ||
+                    (item.category ?? '').toLowerCase().includes(q) ||
+                    commits.toLowerCase().includes(q)
+                  );
+                })
+              : draftTasks;
+            if (!draftTasks.length) {
+              return <div className="empty-state compact">No draft tasks. Generate a new task or inspect finalized items in the Packages tab.</div>;
+            }
+            if (!visibleDrafts.length) {
+              return <div className="empty-state compact">No drafts match "{draftQuery}".</div>;
+            }
+            return visibleDrafts.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
+              <span><b>{item.title}</b><small>{(item as any).projectName ?? projects.find(project => project.id === item.projectId)?.name ?? 'Project'}{(item as any).repositoryNames?.length ? ` · ${(item as any).repositoryNames.join(', ')}` : ''} · {(item.category ?? 'feature').replaceAll('_', ' ')}</small><small>{(item.baselineManifest ?? []).map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
+              <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
+            </button>);
+          })()}
+        </div>
       </section>
       <section className="panel task-detail-panel">
-        {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications, source evidence, pinned baselines, and version history appear here.</p></div> : <>
+        {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications and pinned baselines appear here.</p></div> : <>
           <div className="panel-head"><div><span className="eyebrow">Draft · v{task.currentVersion}</span><h2>{task.title}</h2></div><span className="status amber">{task.status}</span></div>
           <div className="task-detail-editor">
             <label>Title<input value={title} onChange={event => setTitle(event.target.value)} maxLength={160} /></label>
@@ -2416,8 +3892,6 @@ function TaskLibraryPage() {
             <label>Constraints<textarea value={constraints} onChange={event => setConstraints(event.target.value)} rows={3} /></label>
             <div className="task-detail-section"><h3>Affected modules</h3><div className="task-module-tags">{task.affectedModules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div></div>
             <div className="task-detail-section"><h3>Commit-pinned baseline</h3><div className="task-baseline-list">{task.baselineManifest.map(base => <div key={base.snapshotId}><code>{base.commitSha}</code><small>Snapshot {base.snapshotId} · analysis {base.analysisId}</small></div>)}</div></div>
-            <div className="task-detail-section"><h3>Source evidence</h3>{task.evidence.map((item, index) => <div className="task-evidence-item" key={`${item.file_path}-${index}`}><b>{item.symbol || 'Source reference'}</b><code>{item.file_path}:{item.start_line}-{item.end_line}</code><small>Commit {item.commit_sha}</small></div>)}</div>
-            <div className="task-detail-section"><h3><History size={15} /> Version history</h3><div className="task-version-list">{versions.map(version => <div key={version.id}><b>Version {version.version}</b><small>{new Date(version.createdAt).toLocaleString()}</small><span>{version.content.title}</span></div>)}</div></div>
             <div className="task-form-actions"><button className="primary-button" disabled={saving} onClick={saveChanges}>{saving ? 'Saving…' : `Save as version ${(task.currentVersion ?? 1) + 1}`}</button></div>
           </div>
         </>}
@@ -2430,7 +3904,7 @@ function TaskLibraryPage() {
         </button>
       </div>
       <p className="reference-disclaimer">
-        Uses the same OpenRouter or Ollama provider as the task generation and the task’s pinned snapshot.
+        Uses the same OpenRouter, Antigravity, or Ollama provider as the task generation and the task’s pinned snapshot.
         Patches are applied to a separate copy of the pinned snapshot. Build and test commands run only after you start them, inside a constrained container.
       </p>
       <label className="reference-feedback">Generation feedback (optional)
@@ -2449,7 +3923,7 @@ function TaskLibraryPage() {
       {!selectedReference && <div className="empty-state compact">No reference generated yet. Generate one to create a file-by-file plan, patch, and public test files.</div>}
       {selectedReference && <>
         <div className="reference-status-row">
-          <span className={`status ${selectedReference.status === 'approved' ? 'green' : selectedReference.status === 'failed' || selectedReference.status === 'rejected' ? 'amber' : 'gray'}`}>{selectedReference.status.replaceAll('_', ' ')}</span>
+          <span className={`status ${selectedReference.status === 'approved' ? 'green' : selectedReference.status === 'failed' || selectedReference.status === 'rejected' ? 'amber' : 'gray'}`}>{(selectedReference.status ?? 'unknown').replaceAll('_', ' ')}</span>
           <span>Task v{selectedReference.taskVersion} · {selectedReference.provider}{selectedReference.model ? ` · ${selectedReference.model}` : ''} · {new Date(selectedReference.createdAt).toLocaleString()}</span>
         </div>
         {selectedReference.errorMessage && <div className="inline-notice error" role="alert">{selectedReference.errorMessage}</div>}
@@ -2464,7 +3938,20 @@ function TaskLibraryPage() {
         </p>
         {selectedReference.status === 'queued' || selectedReference.status === 'running'
           ? <p className="form-hint reference-disclaimer">Reference generation is running in the background. This panel refreshes automatically.</p>
-          : selectedReference.status !== 'failed' && <>
+          : <>
+            <ReferenceSolutionViewer
+              artifacts={selectedArtifacts ?? {
+                id: selectedReference.id,
+                status: selectedReference.status,
+                errorMessage: selectedReference.errorMessage,
+                targetFiles: selectedReference.targetFiles,
+                modifications: selectedReference.modifications,
+                fileChanges: selectedReference.fileChanges,
+                solveScript: selectedReference.solveScript,
+                validation: selectedReference.validation,
+              }}
+            />
+            {selectedReference.status !== 'failed' && <>
             <details className="reference-artifact" open>
               <summary>Implementation plan ({selectedReference.implementationPlan?.length ?? 0} files)</summary>
               {selectedReference.implementationPlan?.map((item, index) => <article className="reference-plan-item" key={`${item.repository_id}-${item.file_path}-${index}`}>
@@ -2501,6 +3988,9 @@ function TaskLibraryPage() {
                 {workspaceApplied && <a className="secondary-button" href={`${apiUrl}/references/${selectedReference.id}/workspace/archive`}>
                   Download workspace (.tar.gz)
                 </a>}
+                {workspaceApplied && <a className="secondary-button" href={`/ide/reference/${selectedReference.id}`} target="_blank" rel="noopener noreferrer">
+                  <Code2 size={14} /> Open IDE
+                </a>}
               </div>
               {selectedReference.validation.apply_error && <div className="inline-notice error" role="alert">{selectedReference.validation.apply_error}</div>}
               {workspaceApplied && selectedReference.validation.workspace?.repositories?.map(repository => <div className="reference-command-list" key={repository.repository_id}>
@@ -2525,6 +4015,12 @@ function TaskLibraryPage() {
                   {activeValidationRun ? 'Validation running…' : latestValidationRun ? 'Run build and tests again' : 'Run build and tests'}
                 </button>
               </div>
+              {activeValidationRun && (
+                <section className="reference-command-evidence" style={{ marginTop: '10px', padding: '10px', border: '1px solid #e5e9f0', borderRadius: '7px' }}>
+                  <h4>Live execution logs · {activeValidationRun.status}</h4>
+                  <pre>{referenceValidationLogs || 'Waiting for container output…'}</pre>
+                </section>
+              )}
               {latestValidationRun && <div className="reference-execution-evidence">
                 <div className="reference-execution-heading">
                   <b>Run {latestValidationRun.status}</b>
@@ -2553,6 +4049,10 @@ function TaskLibraryPage() {
                     </section>;
                   })}
                 </details>)}
+                <RemoteTestCasesByFeature
+                  endpoint={`${apiUrl}/references/${selectedReference.id}/test-cases`}
+                  refreshKey={`${selectedReference.id}:${selectedReference.validation.tests ?? ''}:${latestValidationRun.status ?? ''}`}
+                />
               </div>}
             </section>
             <section className="reference-review">
@@ -2562,12 +4062,27 @@ function TaskLibraryPage() {
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review'} onClick={() => reviewReference('request_changes')}>Request changes</button>
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review'} onClick={() => reviewReference('reject')}>Reject</button>
                 <button className="primary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review' || !workspaceApplied || selectedReference.validation.execution_mode !== 'automatic_container' || selectedReference.validation.build !== 'passed' || selectedReference.validation.tests !== 'passed'} onClick={() => reviewReference('approve')}>Approve reference</button>
+                {selectedReference.status === 'approved' && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={finalizing}
+                    onClick={finalizeTaskPackage}
+                  >
+                    <CheckCircle2 size={15} />
+                    {finalizing ? 'Finalizing…' : 'Finalize task'}
+                  </button>
+                )}
               </div>
+              <p className="form-hint">After requesting changes, click Generate reference again to create a revised reference.</p>
               {selectedReference.reviewNote && <p className="form-hint">Latest review note: {selectedReference.reviewNote}</p>}
             </section>
           </>}
+          </>}
       </>}
     </section>}
+    </>
+    )}
   </div>;
 }
 
@@ -2584,6 +4099,9 @@ function BenchmarksPage() {
     id: string;
     title: string;
     status: string;
+    projectId?: string;
+    projectName?: string | null;
+    repositoryNames?: string[];
   };
   type BenchmarkAssignment = {
     id: string;
@@ -2597,6 +4115,7 @@ function BenchmarksPage() {
       startedAt: string | null;
       completedAt: string | null;
       errorMessage: string | null;
+      executionLog?: string | null;
       metadata: Record<string, any>;
       submissions: Array<{
         id: string;
@@ -2620,31 +4139,63 @@ function BenchmarksPage() {
     assignments: BenchmarkAssignment[];
   };
 
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = searchParams.get('tab') === 'harbor' ? 'harbor' : 'benchmark';
+  const setActiveTab = (tab: 'benchmark' | 'harbor') => {
+    setSearchParams(tab === 'harbor' ? { tab: 'harbor' } : {});
+  };
+  const { projects, projectId } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [taskId, setTaskId] = useState('');
-  const [agentA, setAgentA] = useState('');
-  const [agentB, setAgentB] = useState('');
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
   const [benchmark, setBenchmark] = useState<Benchmark | null>(null);
+  const [harborPackages, setHarborPackages] = useState<HarborPackageItem[]>([]);
+  const [harborRuns, setHarborRuns] = useState<HarborRunEntry[]>([]);
+  const [selectedHarborAgentIds, setSelectedHarborAgentIds] = useState<string[]>([]);
+  const [selectedHarborPackageIds, setSelectedHarborPackageIds] = useState<string[]>([]);
+  const [harborBusy, setHarborBusy] = useState(false);
+  const [liveExecutionLogs, setLiveExecutionLogs] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    const tasksUrl = projectId ? `${apiUrl}/projects/${projectId}/tasks` : `${apiUrl}/tasks`;
     Promise.all([
-      request<SavedTask[]>(`${apiUrl}/tasks`).catch(() => []),
+      request<SavedTask[]>(tasksUrl).catch(() => []),
       request<Agent[]>(`${apiUrl}/agents`).catch(() => []),
-    ]).then(([taskItems, agentItems]) => {
+      request<HarborPackageItem[]>(`${apiUrl}/harbor-packages`).catch(() => []),
+      request<HarborRunEntry[]>(`${apiUrl}/harbor/runs`).catch(() => []),
+    ]).then(([taskItems, agentItems, pkgItems, runItems]) => {
       setTasks(taskItems);
+      setTaskId(current => (current && taskItems.some(item => item.id === current) ? current : ''));
       setAgents(agentItems);
+      setHarborPackages(pkgItems);
+      setHarborRuns(runItems);
+      setSelectedHarborAgentIds(prev => (prev.length ? prev : agentItems.filter(a => a.status === 'ready').map(a => a.id)));
+      setSelectedHarborPackageIds(prev => (prev.length ? prev : pkgItems.map(p => p.packageId)));
     });
-  }, []);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!harborRuns.some(r => r.status === 'running' || r.status === 'queued')) return;
+    const timer = window.setInterval(() => {
+      request<HarborRunEntry[]>(`${apiUrl}/harbor/runs`)
+        .then(setHarborRuns)
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [harborRuns]);
 
   useEffect(() => {
     if (!taskId) {
       setBenchmark(null);
+      setLiveExecutionLogs({});
       return;
     }
+    setLiveExecutionLogs({});
     request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
       .then(setBenchmark)
       .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load benchmark.'));
@@ -2653,8 +4204,13 @@ function BenchmarksPage() {
   useEffect(() => {
     if (!taskId) return;
     if (!benchmark?.assignments?.some(assignment =>
-      assignment.executions?.some(execution =>
-        execution.status === 'queued' || execution.status === 'running'))) return;
+      assignment.executions?.some(execution => {
+        const evaluation = execution.submissions?.[0]?.evaluations?.[0];
+        return execution.status === 'queued'
+          || execution.status === 'running'
+          || evaluation?.status === 'queued'
+          || evaluation?.status === 'running';
+      }))) return;
     const timer = window.setInterval(() => {
       request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
         .then(setBenchmark)
@@ -2663,9 +4219,46 @@ function BenchmarksPage() {
     return () => window.clearInterval(timer);
   }, [taskId, benchmark]);
 
+  useEffect(() => {
+    const activeIds = (benchmark?.assignments ?? [])
+      .map(assignment => assignment.executions?.[0])
+      .filter((execution): execution is NonNullable<typeof execution> =>
+        Boolean(execution && (execution.status === 'queued' || execution.status === 'running')),
+      )
+      .map(execution => execution.id);
+    if (activeIds.length === 0) return;
+    let cancelled = false;
+    const pollLogs = () => {
+      Promise.all(
+        activeIds.map(id =>
+          request<{ executionId: string; logs: string }>(`${apiUrl}/executions/${id}/logs`)
+            .then(payload => ({ id, logs: payload.logs || '' }))
+            .catch(() => null),
+        ),
+      ).then(results => {
+        if (cancelled) return;
+        setLiveExecutionLogs(previous => {
+          const next = { ...previous };
+          for (const item of results) {
+            if (item && item.logs) {
+              next[item.id] = item.logs;
+            }
+          }
+          return next;
+        });
+      });
+    };
+    pollLogs();
+    const timer = window.setInterval(pollLogs, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [benchmark]);
+
   const executeAgents = async () => {
-    if (!taskId || !agentA || !agentB || agentA === agentB) {
-      setError('Select exactly two different agents.');
+    if (!taskId || selectedAgentIds.length === 0) {
+      setError('Select a task and at least one agent.');
       return;
     }
     setBusy(true);
@@ -2675,11 +4268,15 @@ function BenchmarksPage() {
       await request(`${apiUrl}/tasks/${taskId}/agents/execute`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ agentIds: [agentA, agentB] }),
+        body: JSON.stringify({ agentIds: selectedAgentIds }),
       });
       const updated = await request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`);
       setBenchmark(updated);
-      setNotice('Two isolated agent executions were queued.');
+      setNotice(
+        selectedAgentIds.length === 1
+          ? '1 isolated agent execution was queued.'
+          : `${selectedAgentIds.length} isolated agent executions were queued.`,
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not start agent benchmark.');
     } finally {
@@ -2687,64 +4284,265 @@ function BenchmarksPage() {
     }
   };
 
+  const executeHarbor = async () => {
+    if (selectedHarborAgentIds.length === 0 || selectedHarborPackageIds.length === 0) {
+      setError('Select at least one agent and one Harbor package.');
+      return;
+    }
+    setHarborBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const started = await request<HarborRunEntry[]>(`${apiUrl}/harbor/run`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agentIds: selectedHarborAgentIds,
+          packageIds: selectedHarborPackageIds,
+        }),
+      });
+      setHarborRuns(prev => [...(Array.isArray(started) ? started : []), ...prev]);
+      setNotice(
+        started.length === 1
+          ? `Started Harbor evaluation for "${started[0]?.agentName ?? 'selected agent'}".`
+          : `Started Harbor evaluation across ${started.length} agent(s).`,
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not start Harbor evaluation.');
+    } finally {
+      setHarborBusy(false);
+    }
+  };
+
   const readyAgents = agents.filter(agent => agent.status === 'ready');
+  const agentOptions = readyAgents.map(agent => ({
+    value: agent.id,
+    label: agent.name,
+    sublabel: agent.modelName,
+  }));
+  const harborPackageOptions = harborPackages.map(pkg => ({
+    value: pkg.packageId,
+    label: pkg.title,
+    sublabel: pkg.packageId,
+  }));
 
   return <div className="page">
     <PageHeader
       eyebrow="Agent benchmarking"
       title="Execute and compare coding agents"
-      action={<Trophy size={20} />}
     />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
+
+    <div className="filter-bar" style={{ marginBottom: 12 }}>
+      <div className="filter-pills" role="tablist" aria-label="Benchmark execution mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'benchmark'}
+          className={`pill-button ${activeTab === 'benchmark' ? 'active' : ''}`}
+          onClick={() => setActiveTab('benchmark')}
+        >
+          Task Benchmark (Validation Runner)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'harbor'}
+          className={`pill-button ${activeTab === 'harbor' ? 'active' : ''}`}
+          onClick={() => setActiveTab('harbor')}
+        >
+          <Boxes size={14} style={{ verticalAlign: 'text-bottom', marginRight: 5 }} />
+          Harbor Evaluation ({harborRuns.length})
+        </button>
+      </div>
+    </div>
+
+    {activeTab === 'harbor' ? (
+      <>
+        <section className="panel benchmark-controls">
+          <div className="field-grid">
+            <MultiSelectDropdown
+              label="Harbor packages"
+              options={harborPackageOptions}
+              selectedValues={selectedHarborPackageIds}
+              onChange={setSelectedHarborPackageIds}
+              allOptionLabel={`All Finalized Packages (${harborPackages.length})`}
+              placeholder="Select packages"
+              pluralNoun="packages"
+            />
+            <MultiSelectDropdown
+              label="Agents"
+              options={agentOptions}
+              selectedValues={selectedHarborAgentIds}
+              onChange={setSelectedHarborAgentIds}
+              allOptionLabel={`All Ready Agents (${readyAgents.length})`}
+              placeholder="Select agents"
+              pluralNoun="agents"
+            />
+          </div>
+          <div className="task-form-actions">
+            <button
+              className="primary-button"
+              disabled={selectedHarborAgentIds.length === 0 || selectedHarborPackageIds.length === 0 || harborBusy}
+              onClick={executeHarbor}
+            >
+              {harborBusy ? 'Starting…' : 'Run Harbor evaluation'}
+            </button>
+          </div>
+        </section>
+
+        {!harborRuns.length && (
+          <div className="empty-state compact">
+            Select agents and finalized Harbor packages to execute and compare Harbor runs.
+          </div>
+        )}
+
+        {harborRuns.map(run => {
+          const canOpenIde = run.status !== 'queued' && run.status !== 'running';
+          const statusClass = run.status === 'passed'
+            ? 'green'
+            : run.status === 'failed'
+              ? 'red'
+              : run.status === 'running' || run.status === 'queued'
+                ? 'amber'
+                : 'gray';
+          return (
+            <section
+              className="panel benchmark-agent-card"
+              key={run.id}
+              onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
+              style={{ cursor: 'pointer' }}
+            >
+              <div className="panel-head">
+                <div>
+                  <span className="eyebrow">{run.provider} · {run.harborAgent}</span>
+                  <h2>{run.agentName}</h2>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {canOpenIde ? (
+                    <a
+                      className="secondary-button"
+                      href={`/ide/harbor/${encodeURIComponent(run.jobId)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={event => event.stopPropagation()}
+                    >
+                      <Code2 size={14} /> Open in IDE
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled
+                      title="Available once Harbor run completes"
+                      onClick={event => event.stopPropagation()}
+                    >
+                      <Code2 size={14} /> Open in IDE
+                    </button>
+                  )}
+                  <span className={`status ${statusClass}`}>{run.status}</span>
+                </div>
+              </div>
+              <div className="benchmark-score-grid">
+                <div><span>Score</span><strong>{run.score}</strong><small>%</small></div>
+                <div><span>Tasks passed</span><strong>{run.passedTasks}</strong><small>/ {run.totalTasks}</small></div>
+                <div><span>Duration</span><strong>{run.durationSeconds ? `${Math.round(run.durationSeconds)}s` : '—'}</strong><small>runtime</small></div>
+                <div><span>Model</span><strong style={{ fontSize: 13 }}>{run.modelName || '—'}</strong><small>agent model</small></div>
+                <div><span>Package</span><strong style={{ fontSize: 13 }}>{run.taskTitle || run.packageId || '—'}</strong><small>{new Date(run.startedAt).toLocaleString()}</small></div>
+              </div>
+              {run.error && <div className="inline-notice error" role="alert">{run.error}</div>}
+            </section>
+          );
+        })}
+      </>
+    ) : (
+      <>
 
     <section className="panel benchmark-controls">
       <div className="field-grid">
         <label>Approved task
           <select value={taskId} onChange={event => setTaskId(event.target.value)}>
             <option value="">Select task</option>
-            {tasks.map(task => <option value={task.id} key={task.id}>{task.title}</option>)}
+            {tasks.map(task => {
+              const projName = task.projectName || projects.find(p => p.id === task.projectId)?.name || '';
+              const repoLabel = task.repositoryNames?.length ? task.repositoryNames.join(', ') : '';
+              const prefix = [projName, repoLabel].filter(Boolean).join(' · ');
+              return (
+                <option value={task.id} key={task.id}>
+                  {prefix ? `[${prefix}] ${task.title}` : task.title}
+                </option>
+              );
+            })}
           </select>
         </label>
-        <label>Agent A
-          <select value={agentA} onChange={event => setAgentA(event.target.value)}>
-            <option value="">Select agent</option>
-            {readyAgents.map(agent => <option value={agent.id} key={agent.id}>{agent.name} · {agent.modelName}</option>)}
-          </select>
-        </label>
-        <label>Agent B
-          <select value={agentB} onChange={event => setAgentB(event.target.value)}>
-            <option value="">Select agent</option>
-            {readyAgents.map(agent => <option value={agent.id} key={agent.id}>{agent.name} · {agent.modelName}</option>)}
-          </select>
-        </label>
+        <MultiSelectDropdown
+          label="Agents"
+          options={agentOptions}
+          selectedValues={selectedAgentIds}
+          onChange={setSelectedAgentIds}
+          allOptionLabel={`All Ready Agents (${readyAgents.length})`}
+          placeholder="Select agents"
+          pluralNoun="agents"
+        />
       </div>
       <div className="task-form-actions">
         <button
           className="primary-button"
-          disabled={!taskId || !agentA || !agentB || agentA === agentB || busy}
+          disabled={!taskId || selectedAgentIds.length === 0 || busy}
           onClick={executeAgents}
         >
-          {busy ? 'Queueing…' : 'Execute two agents'}
+          {busy ? 'Queueing…' : 'Execute agents'}
         </button>
       </div>
     </section>
 
-    {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute two configured agents to compare submissions.</div>}
+    {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute configured agents to compare submissions.</div>}
 
     {benchmark?.assignments?.map(assignment => {
       const execution = assignment.executions?.[0];
       const submission = execution?.submissions?.[0];
       const evaluation = submission?.evaluations?.[0];
-      return <section className="panel benchmark-agent-card" key={assignment.id}>
+      const canOpenIde = Boolean(execution && execution.status !== 'queued' && execution.status !== 'running');
+      return <section
+        className="panel benchmark-agent-card"
+        key={assignment.id}
+        onClick={() => execution && navigate(`/benchmarks/executions/${execution.id}`)}
+        style={execution ? { cursor: 'pointer' } : undefined}
+      >
         <div className="panel-head">
           <div>
             <span className="eyebrow">{assignment.agent.provider} · {assignment.agent.adapterType}</span>
             <h2>{assignment.agent.name}</h2>
           </div>
-          <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'amber' : 'gray'}`}>
-            {execution?.status ?? assignment.status}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {execution && (
+              canOpenIde ? (
+                <a
+                  className="secondary-button"
+                  href={`/ide/execution/${execution.id}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={event => event.stopPropagation()}
+                >
+                  <Code2 size={14} /> Open in IDE
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled
+                  title="Available once agent execution completes"
+                  onClick={event => event.stopPropagation()}
+                >
+                  <Code2 size={14} /> Open in IDE
+                </button>
+              )
+            )}
+            <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'red' : execution?.status === 'running' || execution?.status === 'queued' || evaluation?.status === 'running' || evaluation?.status === 'queued' ? 'amber' : 'gray'}`}>
+              {execution?.status ?? assignment.status}
+            </span>
+          </div>
         </div>
         <div className="benchmark-score-grid">
           <div><span>Total score</span><strong>{evaluation?.totalScore ?? '—'}</strong><small>/ 100</small></div>
@@ -2753,28 +4551,91 @@ function BenchmarksPage() {
           <div><span>Public tests</span><strong>{evaluation?.metrics?.publicRegressionTests ?? '—'}</strong><small>/ 20</small></div>
           <div><span>Hidden tests</span><strong>{evaluation?.metrics?.hiddenTestCorrectness ?? '—'}</strong><small>/ 60</small></div>
         </div>
-        {submission && <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>}
+        {submission && execution?.status !== 'running' && execution?.status !== 'queued' && (
+          <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>
+        )}
         {execution?.errorMessage && <div className="inline-notice error" role="alert">{execution.errorMessage}</div>}
         {evaluation?.errorMessage && <div className="inline-notice error" role="alert">{evaluation.errorMessage}</div>}
-        {evaluation?.testResults?.length > 0 && <details className="benchmark-evidence">
-          <summary>Evaluation evidence</summary>
-          {evaluation.testResults.map((repository, index) => <div className="benchmark-repository" key={`${repository.repository_id}-${index}`}>
-            <h3>{String(repository.repository_id)} · {String(repository.status)}</h3>
-            {(['setup', 'build', 'tests'] as const).map(phase => <div key={phase}>
-              <h4>{phase}</h4>
-              {(repository[phase] as Array<Record<string, any>> ?? []).map((command, commandIndex) => <div className="benchmark-command" key={`${phase}-${commandIndex}`}>
-                <code>{(command.command ?? []).join(' ')}</code>
-                <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
-                <small>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms</small>
-              </div>)}
-            </div>)}
-          </div>)}
+        {execution && <details className="benchmark-evidence" onClick={event => event.stopPropagation()}>
+          <summary>
+            Execution progress & results · {execution.status}
+            {evaluation ? ` · evaluation ${evaluation.status}` : ''}
+          </summary>
+          <div className="reference-execution-evidence" style={{ padding: '10px' }}>
+            <details className="reference-repository-evidence" open={execution.status === 'failed' || execution.status === 'running'}>
+              <summary>
+                Agent execution · {execution.status} · {assignment.agent.modelName}
+              </summary>
+              <section className="reference-command-evidence">
+                <p style={{ color: '#667085', margin: 0 }}>
+                  {execution.status === 'queued' && 'Queued for isolated Harbor execution…'}
+                  {execution.status === 'running' && 'Running agent inside isolated Harbor container…'}
+                  {execution.status === 'submitted' && 'Agent completed and produced a patch.'}
+                  {execution.status === 'failed' && 'Agent execution failed before producing a valid submission.'}
+                </p>
+                {(execution.executionLog || liveExecutionLogs[execution.id]) && (
+                  <pre>{execution.executionLog || liveExecutionLogs[execution.id]}</pre>
+                )}
+                {!execution.executionLog && !liveExecutionLogs[execution.id] && execution.status === 'running' && (
+                  <pre>Waiting for container output…</pre>
+                )}
+              </section>
+            </details>
+            {evaluation && (evaluation.status === 'queued' || evaluation.status === 'running') && (!evaluation.testResults || evaluation.testResults.length === 0) && (
+              <p className="form-hint" style={{ margin: 0 }}>
+                Evaluation is {evaluation.status} — running setup, build, and tests in isolated container…
+              </p>
+            )}
+            {evaluation?.testResults?.map((repository, index) => <details className="reference-repository-evidence" key={`${repository.repository_id}-${index}`} open>
+              <summary>{String(repository.repository_id)} · {String(repository.status)} · {repository.environment?.node_version ?? ''} {repository.environment?.python_version ?? ''}</summary>
+              {(['setup', 'build', 'tests'] as const).map(phase => {
+                const commands = (repository[phase] ?? []) as Array<Record<string, any>>;
+                const phaseStatus = phase === 'setup'
+                  ? repository.setup_status
+                  : phase === 'build'
+                    ? repository.build_status
+                    : repository.test_status;
+                return <section className="reference-command-evidence" key={phase}>
+                  <h4>{phase}{phaseStatus ? ` · ${phaseStatus}` : ''}</h4>
+                  {commands.length === 0 && <p>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
+                  {commands.map((command, commandIndex) => <details key={`${phase}-${commandIndex}`}>
+                    <summary>
+                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'red' : 'gray'}`}>{command.status}</span>
+                      <code>{(command.command ?? []).join(' ')}</code>
+                      <span>exit {command.exit_code ?? '—'} · {formatDurationMs(command.duration_ms ?? 0)}{command.timed_out ? ' · timed out' : ''}</span>
+                    </summary>
+                    {command.error && <p>{command.error}</p>}
+                    {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                    {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                  </details>)}
+                </section>;
+              })}
+            </details>)}
+            {evaluation && (evaluation.status === 'completed' || evaluation.status === 'failed') && (
+              <RemoteTestCasesByFeature
+                endpoint={`${apiUrl}/evaluations/${evaluation.id}/test-cases`}
+                refreshKey={`${evaluation.id}:${evaluation.status}`}
+              />
+            )}
+          </div>
         </details>}
       </section>;
     })}
+      </>
+    )}
   </div>;
 }
 
 export default function App() {
-  return <Shell />;
+  return (
+    <ProjectProvider apiUrl={apiUrl}>
+      <Routes>
+        <Route path="/ide/analysis/:analysisId" element={<IdePage apiUrl={apiUrl} mode="analysis" />} />
+        <Route path="/ide/reference/:referenceId" element={<IdePage apiUrl={apiUrl} mode="reference" />} />
+        <Route path="/ide/execution/:executionId" element={<IdePage apiUrl={apiUrl} mode="execution" />} />
+        <Route path="/ide/harbor/:jobId" element={<IdePage apiUrl={apiUrl} mode="harbor" />} />
+        <Route path="*" element={<Shell />} />
+      </Routes>
+    </ProjectProvider>
+  );
 }
