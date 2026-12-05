@@ -2360,7 +2360,7 @@ function AgentModal({
         </div>
 
         <label>
-          Harbor Official Agent (<code>--agent</code>)
+          <span>Harbor Official Agent (<code>--agent</code>)</span>
           <select
             value={harborAgent}
             onChange={e => handleHarborAgentSelect(e.target.value)}
@@ -2414,18 +2414,6 @@ function AgentModal({
             </select>
           </label>
         </div>
-
-        {adapterType === 'harbor' && (
-          <label>
-            Harbor Agent
-            <select value={harborAgent} onChange={e => setHarborAgent(e.target.value)}>
-              <option value="gemini-cli">Gemini CLI</option>
-              <option value="antigravity-cli">Antigravity CLI</option>
-              <option value="claude-code">Claude Code</option>
-              <option value="codex">OpenAI Codex</option>
-            </select>
-          </label>
-        )}
 
         <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
           <label style={{ margin: 0, marginTop: 12 }}>
