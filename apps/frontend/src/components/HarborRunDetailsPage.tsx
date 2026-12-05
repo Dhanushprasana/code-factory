@@ -178,7 +178,6 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
     <div className="page">
       <div className="page-header">
         <div>
-          <span className="eyebrow">{jobId}</span>
           <h1>{run ? `${run.agentName} · ${run.modelName}` : 'Harbor Run Details'}</h1>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>

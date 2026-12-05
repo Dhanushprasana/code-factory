@@ -5,6 +5,7 @@ export interface MultiSelectOption {
   value: string;
   label: string;
   sublabel?: string;
+  group?: string;
 }
 
 interface MultiSelectDropdownProps {
@@ -107,6 +108,63 @@ export function MultiSelectDropdown({
     }
   };
 
+  const hasGroups = useMemo(() => options.some(o => Boolean(o.group)), [options]);
+
+  const groupedOptions = useMemo(() => {
+    if (!hasGroups) return [];
+    const groups = new Map<string, MultiSelectOption[]>();
+    for (const option of options) {
+      const groupName = option.group?.trim() || 'Unassigned';
+      const existing = groups.get(groupName);
+      if (existing) {
+        existing.push(option);
+      } else {
+        groups.set(groupName, [option]);
+      }
+    }
+    return Array.from(groups.entries())
+      .sort(([a], [b]) => {
+        if (a === 'Unassigned') return 1;
+        if (b === 'Unassigned') return -1;
+        return a.localeCompare(b);
+      })
+      .map(([group, groupItems]) => ({ group, options: groupItems }));
+  }, [hasGroups, options]);
+
+  const toggleGroup = (groupItems: MultiSelectOption[]) => {
+    const groupValues = new Set(groupItems.map(o => o.value));
+    const allGroupSelected = groupItems.length > 0 && groupItems.every(o => selectedSet.has(o.value));
+    if (allGroupSelected) {
+      onChange(selectedValues.filter(v => !groupValues.has(v)));
+    } else {
+      const next = new Set(selectedValues);
+      for (const value of groupValues) {
+        next.add(value);
+      }
+      onChange(options.map(o => o.value).filter(v => next.has(v)));
+    }
+  };
+
+  const renderOption = (option: MultiSelectOption, grouped = false) => {
+    const checked = selectedSet.has(option.value);
+    return (
+      <label
+        key={option.value}
+        className={`multi-select-option${checked ? ' checked' : ''}${grouped ? ' grouped' : ''}`}
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => toggleOption(option.value)}
+        />
+        <span className="multi-select-option-text">
+          <span>{option.label}</span>
+          {option.sublabel && <small>{option.sublabel}</small>}
+        </span>
+      </label>
+    );
+  };
+
   return (
     <div className="multi-select-field" ref={containerRef}>
       <span className="multi-select-label" id={labelId}>
@@ -145,22 +203,33 @@ export function MultiSelectDropdown({
               </label>
               <div className="multi-select-divider" />
               <div className="multi-select-options">
-                {options.map(option => {
-                  const checked = selectedSet.has(option.value);
-                  return (
-                    <label key={option.value} className={`multi-select-option${checked ? ' checked' : ''}`}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleOption(option.value)}
-                      />
-                      <span className="multi-select-option-text">
-                        <span>{option.label}</span>
-                        {option.sublabel && <small>{option.sublabel}</small>}
-                      </span>
-                    </label>
-                  );
-                })}
+                {hasGroups
+                  ? groupedOptions.map(({ group, options: groupItems }) => {
+                      const isGroupAllSelected =
+                        groupItems.length > 0 && groupItems.every(o => selectedSet.has(o.value));
+                      const isGroupPartiallySelected =
+                        !isGroupAllSelected && groupItems.some(o => selectedSet.has(o.value));
+                      return (
+                        <div key={group} className="multi-select-group" role="group" aria-label={group}>
+                          <label className="multi-select-option multi-select-group-header">
+                            <input
+                              ref={el => {
+                                if (el) {
+                                  el.indeterminate = isGroupPartiallySelected;
+                                }
+                              }}
+                              type="checkbox"
+                              checked={isGroupAllSelected}
+                              onChange={() => toggleGroup(groupItems)}
+                            />
+                            <span className="multi-select-group-title">{group}</span>
+                            <span className="multi-select-group-count">({groupItems.length})</span>
+                          </label>
+                          {groupItems.map(option => renderOption(option, true))}
+                        </div>
+                      );
+                    })
+                  : options.map(option => renderOption(option))}
               </div>
             </>
           )}

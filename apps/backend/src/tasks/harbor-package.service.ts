@@ -22,6 +22,8 @@ export interface HarborPackageSummary {
   packageId: string;
   taskId: string;
   taskVersion: number;
+  projectId: string | null;
+  projectName: string | null;
   title: string;
   category: string;
   difficulty: string;
@@ -206,6 +208,7 @@ export class HarborPackageService {
     const entries = await fs.promises.readdir(root, { withFileTypes: true });
     const finalizedTasks = await this.tasks.find({
       where: { status: 'finalized' },
+      relations: ['project'],
       order: { updatedAt: 'DESC' },
     });
     const taskById = new Map(finalizedTasks.map((t) => [t.id, t]));
@@ -229,6 +232,8 @@ export class HarborPackageService {
         packageId: entry.name,
         taskId,
         taskVersion,
+        projectId: task?.projectId ?? null,
+        projectName: task?.project?.name ?? null,
         title: task?.title ?? entry.name,
         category: task?.category ?? 'feature',
         difficulty: task?.difficulty ?? 'medium',
