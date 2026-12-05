@@ -146,6 +146,11 @@ export class TasksController {
     return this.referenceSolutions.executeValidation(referenceId);
   }
 
+  @Get('references/:id/validation/logs')
+  getReferenceValidationLogs(@Param('id') referenceId: string) {
+    return this.referenceSolutions.getValidationLogs(referenceId);
+  }
+
   @Get('references/:id/test-cases')
   getReferenceTestCases(@Param('id') referenceId: string) {
     return this.referenceSolutions.getReferenceTestCases(referenceId);

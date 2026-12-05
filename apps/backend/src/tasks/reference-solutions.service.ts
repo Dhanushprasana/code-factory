@@ -16,7 +16,7 @@ import * as path from 'path';
 import { request as undiciRequest } from 'undici';
 import { promisify } from 'util';
 import { Repository } from 'typeorm';
-import { findProjectManifests, suggestBuildAndTestCommands } from '../common/build-test-commands';
+import { dedupeCommandArgs, findProjectManifests, suggestBuildAndTestCommands } from '../common/build-test-commands';
 import {
   extractExistingFeaturesFromAnalysis,
   extractWorkspaceTestCases,
@@ -714,7 +714,7 @@ export class ReferenceSolutionsService {
           return {
             repository_id: repository.repository_id,
             setup_commands: (repository.setup_commands ?? []).map((args) => ({ args })),
-            build_commands: (repository.build_command_args ?? []).map((args) => ({ args })),
+            build_commands: dedupeCommandArgs(repository.build_command_args ?? []).map((args) => ({ args })),
             test_commands: (repository.test_command_args ?? []).map((args) => ({ args })),
           };
         });
@@ -1367,6 +1367,38 @@ export class ReferenceSolutionsService {
       throw new NotFoundException('Task was not found.');
     }
     return task;
+  }
+
+  async getValidationLogs(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    const runs = Array.isArray(reference.validation?.execution_runs)
+      ? (reference.validation.execution_runs as Array<{ status?: string }>)
+      : [];
+    const status = runs[0]?.status ?? 'not_run';
+    const runnerUrl = this.config.get<string>('VALIDATION_RUNNER_URL');
+    const runnerToken = this.config.get<string>('VALIDATION_RUNNER_TOKEN');
+    if (!runnerUrl || !runnerToken) {
+      return { referenceId, status, logs: '' };
+    }
+    try {
+      const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute/${referenceId}/logs`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${runnerToken}` },
+        headersTimeout: 10_000,
+        bodyTimeout: 10_000,
+      });
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        const body = await response.body.json() as { logs?: string };
+        return {
+          referenceId,
+          status,
+          logs: typeof body.logs === 'string' ? body.logs : '',
+        };
+      }
+    } catch {
+      // Runner may be restarting or log not yet initialized.
+    }
+    return { referenceId, status, logs: '' };
   }
 
   async getReferenceTestCases(referenceId: string) {

@@ -9,6 +9,16 @@ export interface DetectedBuildAndTestCommands {
   testArgs: string[][];
 }
 
+export function dedupeCommandArgs(commands: string[][]): string[][] {
+  const seen = new Set<string>();
+  return commands.filter((args) => {
+    const key = JSON.stringify(args);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function findProjectManifests(repositoryPath: string): string[] {
   const manifests = new Set([
     'package.json',
@@ -134,10 +144,6 @@ export function suggestBuildAndTestCommands(repositoryPath: string): DetectedBui
             : [packageManager, ...(packageManager === 'pnpm'
               ? ['--dir', prefix || '.', 'run', 'build']
               : ['--cwd', prefix || '.', 'run', 'build'])]);
-        if (packageManager === 'nub' && typeof scripts.postbuild === 'string') {
-          build.push('nub run build');
-          buildArgs.push(['nub', 'run', 'build']);
-        }
       }
       if (typeof scripts.test === 'string') {
         const isJest = /\bjest\b/i.test(scripts.test);

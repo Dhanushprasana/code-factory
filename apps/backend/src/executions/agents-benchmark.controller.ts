@@ -20,6 +20,11 @@ export class AgentsBenchmarkController {
     return this.benchmarkService.getExecution(executionId);
   }
 
+  @Get('executions/:id/logs')
+  executionLogs(@Param('id') executionId: string) {
+    return this.benchmarkService.getExecutionLogs(executionId);
+  }
+
   @Post('references/:id/hidden-tests')
   configureHiddenTests(@Param('id') referenceId: string, @Body() body: Record<string, unknown>) {
     return this.benchmarkService.configureHiddenTests(referenceId, body);

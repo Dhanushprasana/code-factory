@@ -16,6 +16,7 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { request as undiciRequest } from 'undici';
 import { Repository } from 'typeorm';
+import { dedupeCommandArgs } from '../common/build-test-commands';
 import {
   extractExistingFeaturesFromAnalysis,
   extractWorkspaceTestCases,
@@ -490,7 +491,7 @@ export class AgentBenchmarkService {
         repositoryPlans.push({
           repository_id: repositoryId,
           setup_commands: (repositoryWorkspace?.setup_commands ?? []).map((args) => ({ args })),
-          build_commands: (repositoryWorkspace?.build_command_args ?? []).map((args) => ({ args })),
+          build_commands: dedupeCommandArgs(repositoryWorkspace?.build_command_args ?? []).map((args) => ({ args })),
           public_test_commands: (repositoryWorkspace?.test_command_args ?? []).map((args) => ({ args })),
           hidden_test_commands: hiddenSuite
             .filter((hidden) => hidden.repositoryId === repositoryId)
@@ -750,6 +751,47 @@ export class AgentBenchmarkService {
       return `… earlier log output omitted …\n${content.slice(-maxChars)}`;
     } catch {
       return null;
+    }
+  }
+
+  async getExecutionLogs(executionId: string): Promise<{ executionId: string; status: string; logs: string }> {
+    const execution = await this.executions.findOne({
+      where: { id: executionId },
+      relations: ['assignment', 'assignment.agent'],
+    });
+    if (!execution) throw new NotFoundException('Agent execution was not found.');
+    if (execution.status === 'submitted' || execution.status === 'failed') {
+      const saved = await this.readExecutionLogTail(execution.logArtifact);
+      if (saved) {
+        return { executionId, status: execution.status, logs: saved };
+      }
+    }
+    const isHarbor = execution.assignment?.agent?.adapterType === 'harbor';
+    const runnerUrl = this.config.get<string>(
+      isHarbor ? 'AGENT_BENCHMARK_HARBOR_RUNNER_URL' : 'VALIDATION_RUNNER_URL',
+    );
+    const runnerToken = this.config.get<string>('VALIDATION_RUNNER_TOKEN');
+    if (!runnerUrl || !runnerToken) {
+      return { executionId, status: execution.status, logs: '' };
+    }
+    try {
+      const response = await undiciRequest(`${runnerUrl.replace(/\/+$/, '')}/execute-agent/${executionId}/logs`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${runnerToken}` },
+        headersTimeout: 5000,
+        bodyTimeout: 5000,
+      });
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return { executionId, status: execution.status, logs: '' };
+      }
+      const payload = await response.body.json() as { logs?: unknown };
+      return {
+        executionId,
+        status: execution.status,
+        logs: typeof payload.logs === 'string' ? payload.logs : '',
+      };
+    } catch {
+      return { executionId, status: execution.status, logs: '' };
     }
   }
 

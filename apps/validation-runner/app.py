@@ -1,5 +1,6 @@
 import hmac
 import io
+import json
 import logging
 import os
 import re
@@ -431,7 +432,140 @@ def _create_harbor_task(
     (task_root / "task.toml").write_text(task_config, encoding="utf-8")
 
 
-def _run_harbor_process(command: list[str], cwd: Path, environment: dict[str, str], timeout: int):
+def _format_harbor_agent_log_line(filename: str, line: str) -> str:
+    if not filename.endswith(".jsonl"):
+        return line
+    stripped = line.strip()
+    if not stripped:
+        return ""
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return line
+    step = payload.get("step_update") if isinstance(payload, dict) else None
+    if not isinstance(step, dict):
+        return line
+    idx = step.get("step_index", "?")
+    state = step.get("state", "")
+    step_type = step.get("step_type", "")
+    if step_type == "tool":
+        tool_name = step.get("tool_name", "tool")
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        target = params.get("Path") or params.get("CommandLine") or ""
+        if isinstance(target, str) and len(target) > 120:
+            target = target[:117] + "..."
+        dur = f" ({step['duration_seconds']:.2f}s)" if isinstance(step.get("duration_seconds"), (int, float)) else ""
+        detail = f" {target}" if target else ""
+        return f"[step {idx}] {tool_name}{detail} [{state}]{dur}"
+    if step_type == "agent_response":
+        dur = f" ({step['duration_seconds']:.1f}s)" if isinstance(step.get("duration_seconds"), (int, float)) else ""
+        return f"[step {idx}] agent_response [{state}]{dur}"
+    return f"[step {idx}] {step_type} [{state}]"
+
+
+def _stream_harbor_trial_logs(
+    execution_id: str,
+    jobs_root: Path,
+    stop_event: threading.Event,
+    secrets: list[str],
+) -> None:
+    offsets: dict[str, int] = {}
+    client = None
+    try:
+        client = _client()
+    except Exception:
+        return
+    try:
+        while not stop_event.wait(2.0):
+            trial_names: list[str] = []
+            try:
+                for run_dir in jobs_root.iterdir():
+                    if not run_dir.is_dir():
+                        continue
+                    for entry in run_dir.iterdir():
+                        if entry.is_dir() and entry.name.startswith("task__"):
+                            trial_names.append(entry.name.lower())
+            except OSError:
+                continue
+            if not trial_names:
+                continue
+            try:
+                containers = client.containers.list()
+            except Exception:
+                continue
+            for container in containers:
+                cname = (container.name or "").lower()
+                if not any(cname.startswith(f"{t}__") for t in trial_names):
+                    continue
+                try:
+                    res = container.exec_run(
+                        [
+                            "sh",
+                            "-c",
+                            "for f in /logs/agent/*; do [ -f \"$f\" ] && printf 'FILE:%s:%s\\n' \"$f\" \"$(wc -c < \"$f\")\"; done",
+                        ],
+                        demux=False,
+                    )
+                    if res.exit_code != 0 or not res.output:
+                        continue
+                    for meta_line in res.output.decode("utf-8", errors="replace").splitlines():
+                        if not meta_line.startswith("FILE:"):
+                            continue
+                        parts = meta_line.split(":", 2)
+                        if len(parts) != 3:
+                            continue
+                        fpath, size_str = parts[1], parts[2].strip()
+                        if not size_str.isdigit():
+                            continue
+                        size = int(size_str)
+                        prev = offsets.get(fpath, 0)
+                        if size <= prev:
+                            continue
+                        chunk_res = container.exec_run(
+                            ["sh", "-c", f"tail -c +{prev + 1} \"$1\" | head -c 32768", "sh", fpath],
+                            demux=False,
+                        )
+                        if chunk_res.exit_code != 0 or not chunk_res.output:
+                            continue
+                        raw = chunk_res.output
+                        # Advance only up to last newline for line-oriented .jsonl files
+                        fname = os.path.basename(fpath)
+                        if fname.endswith(".jsonl"):
+                            nl = raw.rfind(b"\n")
+                            if nl == -1:
+                                continue
+                            raw = raw[: nl + 1]
+                        offsets[fpath] = prev + len(raw)
+                        text = raw.decode("utf-8", errors="replace")
+                        if fname.endswith(".jsonl"):
+                            formatted = [
+                                _format_harbor_agent_log_line(fname, line)
+                                for line in text.splitlines()
+                            ]
+                            text = "\n".join(item for item in formatted if item)
+                            if text:
+                                text += "\n"
+                        if text:
+                            _append_live_log(execution_id, _redact(text, secrets))
+                except Exception:
+                    continue
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _run_harbor_process(
+    command: list[str],
+    cwd: Path,
+    environment: dict[str, str],
+    timeout: int,
+    execution_id: str | None = None,
+    secrets: list[str] | None = None,
+):
     if not shutil.which("harbor"):
         raise HTTPException(status_code=503, detail="The Harbor runner image does not have the Harbor CLI installed.")
     try:
@@ -456,6 +590,9 @@ def _run_harbor_process(command: list[str], cwd: Path, environment: dict[str, st
             chunk = process.stdout.read(4096)
             if not chunk:
                 return
+            if execution_id:
+                text = _redact(chunk.decode("utf-8", errors="replace"), secrets or [])
+                _append_live_log(execution_id, text)
             output_truncated = _append_bounded(output, chunk) or output_truncated
 
     reader = threading.Thread(target=collect_output, daemon=True)
@@ -541,6 +678,7 @@ def _run_harbor_agent(request: AgentExecutionRequest) -> dict:
         ]
         environment = {
             "CI": "true",
+            "PYTHONUNBUFFERED": "1",
             "HOME": str(temporary_root / "home"),
             "TMPDIR": str(temporary_root),
             "PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -551,12 +689,27 @@ def _run_harbor_agent(request: AgentExecutionRequest) -> dict:
             environment["DOCKER_HOST"] = docker_host
         if secret_name and secret:
             environment[secret_name] = secret
-        exit_code, output, output_truncated, timed_out = _run_harbor_process(
-            command,
-            temporary_root,
-            environment,
-            request.timeout_seconds + 600,
+        secrets = [secret] if secret else []
+        _append_live_log(request.execution_id, f"Starting Harbor job {job_name} ({harbor_agent} · {model_name})...\n")
+        stop_watcher = threading.Event()
+        watcher = threading.Thread(
+            target=_stream_harbor_trial_logs,
+            args=(request.execution_id, jobs_root, stop_watcher, secrets),
+            daemon=True,
         )
+        watcher.start()
+        try:
+            exit_code, output, output_truncated, timed_out = _run_harbor_process(
+                command,
+                temporary_root,
+                environment,
+                request.timeout_seconds + 600,
+                execution_id=request.execution_id,
+                secrets=secrets,
+            )
+        finally:
+            stop_watcher.set()
+            watcher.join(timeout=3)
         combined_output = bytearray(output)
         diagnostic_paths = sorted(jobs_root.rglob("exception.txt"))
         diagnostic_paths.extend(sorted(jobs_root.rglob("agent/*.txt")))
@@ -730,6 +883,8 @@ def _exec_in_container(
     environment: dict[str, str],
     max_output_bytes: int,
     workdir: str = "/workspace",
+    execution_id: str | None = None,
+    secrets: list[str] | None = None,
 ):
     stdout = bytearray()
     stderr = bytearray()
@@ -749,8 +904,12 @@ def _exec_in_container(
     for output in container.client.api.exec_start(command_id, stream=True, demux=True):
         out_chunk, err_chunk = output
         if out_chunk:
+            if execution_id:
+                _append_live_log(execution_id, _redact(out_chunk.decode("utf-8", errors="replace"), secrets or []))
             stdout_truncated = _append_bounded(stdout, out_chunk, max_output_bytes) or stdout_truncated
         if err_chunk:
+            if execution_id:
+                _append_live_log(execution_id, _redact(err_chunk.decode("utf-8", errors="replace"), secrets or []))
             stderr_truncated = _append_bounded(stderr, err_chunk, max_output_bytes) or stderr_truncated
     if stdout_truncated or stderr_truncated:
         raise HTTPException(status_code=413, detail="The agent command output exceeded the configured limit.")
@@ -851,6 +1010,8 @@ def _run_agent(client, request: AgentExecutionRequest) -> dict:
             child_environment,
             MAX_LOG_BYTES,
             workdir=f"/workspace/repositories/{request.repository_ids[0]}",
+            execution_id=request.execution_id,
+            secrets=secrets,
         )
         log = _redact(
             (stdout + b"\n" + stderr).decode("utf-8", errors="replace"),
@@ -1146,6 +1307,17 @@ def get_execution_logs(reference_id: str, authorization: str | None = Header(def
     return {"reference_id": reference_id, "logs": logs}
 
 
+@app.get("/execute-agent/{execution_id}/logs")
+def get_agent_execution_logs(execution_id: str, authorization: str | None = Header(default=None)):
+    _authorize(authorization)
+    if not REFERENCE_ID_PATTERN.fullmatch(execution_id):
+        raise HTTPException(status_code=400, detail="The execution identifier is invalid.")
+    with _LIVE_LOG_LOCK:
+        buf = _LIVE_LOGS.get(execution_id)
+        logs = buf.decode("utf-8", errors="replace") if buf is not None else ""
+    return {"execution_id": execution_id, "logs": logs}
+
+
 @app.post("/execute")
 def execute(request: ExecutionRequest, authorization: str | None = Header(default=None)):
     _authorize(authorization)
@@ -1223,6 +1395,7 @@ def execute_agent(request: AgentExecutionRequest, authorization: str | None = He
     if request.allow_network and os.getenv("AGENT_EXECUTION_ALLOW_NETWORK", "false").lower() != "true":
         raise HTTPException(status_code=403, detail="Agent network access is disabled by runner policy.")
     client = _client()
+    _init_live_log(request.execution_id)
     try:
         client.images.get(VALIDATION_IMAGE)
         if request.adapter_type == "harbor":

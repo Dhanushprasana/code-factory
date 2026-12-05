@@ -3279,6 +3279,7 @@ function TaskLibraryPage() {
   const [referenceFeedback, setReferenceFeedback] = useState('');
   const [reviewNote, setReviewNote] = useState('');
   const [referenceBusy, setReferenceBusy] = useState(false);
+  const [referenceValidationLogs, setReferenceValidationLogs] = useState('');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [requirements, setRequirements] = useState('');
@@ -3435,6 +3436,33 @@ function TaskLibraryPage() {
     run => run.status === 'queued' || run.status === 'running',
   );
   const latestValidationRun = selectedReference?.validation.execution_runs?.[0];
+
+  useEffect(() => {
+    if (!selectedReference?.id || !activeValidationRun) {
+      return;
+    }
+    let active = true;
+    let timer: number | undefined;
+    const pollLogs = async () => {
+      try {
+        const res = await request<{ logs?: string }>(`${apiUrl}/references/${selectedReference.id}/validation/logs`);
+        if (!active) return;
+        if (typeof res.logs === 'string') {
+          setReferenceValidationLogs(res.logs);
+        }
+      } catch {
+        // Ignore transient log polling errors while container starts.
+      }
+      if (active) {
+        timer = window.setTimeout(pollLogs, 1500);
+      }
+    };
+    void pollLogs();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [selectedReference?.id, activeValidationRun?.run_id, activeValidationRun?.status]);
 
   useEffect(() => {
     if (!selectedReference || selectedReference.status === 'queued' || selectedReference.status === 'running') {
@@ -3859,6 +3887,12 @@ function TaskLibraryPage() {
                   {activeValidationRun ? 'Validation running…' : latestValidationRun ? 'Run build and tests again' : 'Run build and tests'}
                 </button>
               </div>
+              {activeValidationRun && (
+                <section className="reference-command-evidence" style={{ marginTop: '10px', padding: '10px', border: '1px solid #e5e9f0', borderRadius: '7px' }}>
+                  <h4>Live execution logs · {activeValidationRun.status}</h4>
+                  <pre>{referenceValidationLogs || 'Waiting for container output…'}</pre>
+                </section>
+              )}
               {latestValidationRun && <div className="reference-execution-evidence">
                 <div className="reference-execution-heading">
                   <b>Run {latestValidationRun.status}</b>
@@ -3980,6 +4014,7 @@ function BenchmarksPage() {
   const [taskId, setTaskId] = useState('');
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
   const [benchmark, setBenchmark] = useState<Benchmark | null>(null);
+  const [liveExecutionLogs, setLiveExecutionLogs] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -3999,8 +4034,10 @@ function BenchmarksPage() {
   useEffect(() => {
     if (!taskId) {
       setBenchmark(null);
+      setLiveExecutionLogs({});
       return;
     }
+    setLiveExecutionLogs({});
     request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
       .then(setBenchmark)
       .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load benchmark.'));
@@ -4023,6 +4060,43 @@ function BenchmarksPage() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [taskId, benchmark]);
+
+  useEffect(() => {
+    const activeIds = (benchmark?.assignments ?? [])
+      .map(assignment => assignment.executions?.[0])
+      .filter((execution): execution is NonNullable<typeof execution> =>
+        Boolean(execution && (execution.status === 'queued' || execution.status === 'running')),
+      )
+      .map(execution => execution.id);
+    if (activeIds.length === 0) return;
+    let cancelled = false;
+    const pollLogs = () => {
+      Promise.all(
+        activeIds.map(id =>
+          request<{ executionId: string; logs: string }>(`${apiUrl}/executions/${id}/logs`)
+            .then(payload => ({ id, logs: payload.logs || '' }))
+            .catch(() => null),
+        ),
+      ).then(results => {
+        if (cancelled) return;
+        setLiveExecutionLogs(previous => {
+          const next = { ...previous };
+          for (const item of results) {
+            if (item && item.logs) {
+              next[item.id] = item.logs;
+            }
+          }
+          return next;
+        });
+      });
+    };
+    pollLogs();
+    const timer = window.setInterval(pollLogs, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [benchmark]);
 
   const executeAgents = async () => {
     if (!taskId || selectedAgentIds.length === 0) {
@@ -4140,7 +4214,12 @@ function BenchmarksPage() {
                   {execution.status === 'submitted' && 'Agent completed and produced a patch.'}
                   {execution.status === 'failed' && 'Agent execution failed before producing a valid submission.'}
                 </p>
-                {execution.executionLog && <pre>{execution.executionLog}</pre>}
+                {(execution.executionLog || liveExecutionLogs[execution.id]) && (
+                  <pre>{execution.executionLog || liveExecutionLogs[execution.id]}</pre>
+                )}
+                {!execution.executionLog && !liveExecutionLogs[execution.id] && execution.status === 'running' && (
+                  <pre>Waiting for container output…</pre>
+                )}
               </section>
             </details>
             {evaluation && (evaluation.status === 'queued' || evaluation.status === 'running') && (!evaluation.testResults || evaluation.testResults.length === 0) && (
