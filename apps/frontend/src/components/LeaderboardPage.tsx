@@ -117,7 +117,7 @@ export function LeaderboardPage({
     Promise.all(
       completedRuns.map(async run => {
         try {
-          const res = await fetch(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/details`);
+          const res = await fetch(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`);
           if (!res.ok) return null;
           const details = await res.json();
           const feat = Array.isArray(details?.newFeatureTestCases) ? details.newFeatureTestCases : [];

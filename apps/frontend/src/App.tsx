@@ -99,16 +99,6 @@ const moreToolsNav: NavItem[] = [
 
 const apiUrl = 'http://127.0.0.1:4000/api/v1';
 
-function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  const totalSeconds = Math.round(ms / 1000);
-  if (totalSeconds < 60) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-}
-
 function renderInlineMarkdown(text: string): React.ReactNode {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, idx) => {
@@ -3856,65 +3846,18 @@ function BenchmarksPage() {
     projectName?: string | null;
     repositoryNames?: string[];
   };
-  type BenchmarkAssignment = {
-    id: string;
-    status: string;
-    referenceId: string;
-    agent: Agent;
-    executions: Array<{
-      id: string;
-      status: string;
-      adapterType: string;
-      startedAt: string | null;
-      completedAt: string | null;
-      errorMessage: string | null;
-      executionLog?: string | null;
-      metadata: Record<string, any>;
-      submissions: Array<{
-        id: string;
-        status: string;
-        patchValid: boolean;
-        metadata: Record<string, any>;
-        evaluations: Array<{
-          id: string;
-          status: string;
-          totalScore: number | null;
-          metrics: Record<string, any>;
-          testResults: Array<Record<string, any>>;
-          errorMessage: string | null;
-        }>;
-      }>;
-    }>;
-  };
-  type Benchmark = {
-    taskId: string;
-    taskVersion: number;
-    assignments: BenchmarkAssignment[];
-  };
-
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = searchParams.get('tab') === 'harbor' ? 'harbor' : 'benchmark';
-  const setActiveTab = (tab: 'benchmark' | 'harbor') => {
-    setSearchParams(tab === 'harbor' ? { tab: 'harbor' } : {});
-  };
   const { projects, projectId } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [taskId, setTaskId] = useState('');
-  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
-  const [benchmark, setBenchmark] = useState<Benchmark | null>(null);
   const [harborPackages, setHarborPackages] = useState<HarborPackageItem[]>([]);
   const [harborRuns, setHarborRuns] = useState<HarborRunEntry[]>([]);
   const [selectedHarborAgentIds, setSelectedHarborAgentIds] = useState<string[]>([]);
   const [selectedHarborPackageIds, setSelectedHarborPackageIds] = useState<string[]>([]);
   const [harborBusy, setHarborBusy] = useState(false);
-  const [liveExecutionLogs, setLiveExecutionLogs] = useState<Record<string, string>>({});
   const [harborTestCounts, setHarborTestCounts] = useState<Record<string, SplitTestCounts>>({});
-  const [evalTestCounts, setEvalTestCounts] = useState<Record<string, SplitTestCounts>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     const tasksUrl = projectId ? `${apiUrl}/tasks?projectId=${encodeURIComponent(projectId)}` : `${apiUrl}/tasks`;
@@ -3947,73 +3890,6 @@ function BenchmarksPage() {
   }, [harborRuns]);
 
   useEffect(() => {
-    if (!taskId) {
-      setBenchmark(null);
-      setLiveExecutionLogs({});
-      return;
-    }
-    setLiveExecutionLogs({});
-    request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
-      .then(setBenchmark)
-      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load benchmark.'));
-  }, [taskId]);
-
-  useEffect(() => {
-    if (!taskId) return;
-    if (!benchmark?.assignments?.some(assignment =>
-      assignment.executions?.some(execution => {
-        const evaluation = execution.submissions?.[0]?.evaluations?.[0];
-        return execution.status === 'queued'
-          || execution.status === 'running'
-          || evaluation?.status === 'queued'
-          || evaluation?.status === 'running';
-      }))) return;
-    const timer = window.setInterval(() => {
-      request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
-        .then(setBenchmark)
-        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh benchmark.'));
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [taskId, benchmark]);
-
-  useEffect(() => {
-    const activeIds = (benchmark?.assignments ?? [])
-      .map(assignment => assignment.executions?.[0])
-      .filter((execution): execution is NonNullable<typeof execution> =>
-        Boolean(execution && (execution.status === 'queued' || execution.status === 'running')),
-      )
-      .map(execution => execution.id);
-    if (activeIds.length === 0) return;
-    let cancelled = false;
-    const pollLogs = () => {
-      Promise.all(
-        activeIds.map(id =>
-          request<{ executionId: string; logs: string }>(`${apiUrl}/executions/${id}/logs`)
-            .then(payload => ({ id, logs: payload.logs || '' }))
-            .catch(() => null),
-        ),
-      ).then(results => {
-        if (cancelled) return;
-        setLiveExecutionLogs(previous => {
-          const next = { ...previous };
-          for (const item of results) {
-            if (item && item.logs) {
-              next[item.id] = item.logs;
-            }
-          }
-          return next;
-        });
-      });
-    };
-    pollLogs();
-    const timer = window.setInterval(pollLogs, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [benchmark]);
-
-  useEffect(() => {
     const completedRuns = harborRuns.filter(
       run => (run.status === 'passed' || run.status === 'failed') && !harborTestCounts[run.jobId],
     );
@@ -4041,63 +3917,6 @@ function BenchmarksPage() {
     return () => { cancelled = true; };
   }, [harborRuns]);
 
-  useEffect(() => {
-    const completedEvals = (benchmark?.assignments ?? [])
-      .map(a => a.executions?.[0]?.submissions?.[0]?.evaluations?.[0])
-      .filter((ev): ev is NonNullable<typeof ev> =>
-        Boolean(ev && (ev.status === 'completed' || ev.status === 'failed') && !evalTestCounts[ev.id]),
-      );
-    if (!completedEvals.length) return;
-    let cancelled = false;
-    Promise.all(
-      completedEvals.map(ev =>
-        request<{
-          newFeatureTestCases?: Array<{ result?: string }>;
-          regressionTestCases?: Array<{ result?: string }>;
-        }>(`${apiUrl}/evaluations/${encodeURIComponent(ev.id)}/test-cases`)
-          .then(payload => ({ key: ev.id, counts: summarizeSplitTests(payload) }))
-          .catch(() => null),
-      ),
-    ).then(results => {
-      if (cancelled) return;
-      setEvalTestCounts(prev => {
-        const next = { ...prev };
-        for (const item of results) {
-          if (item) next[item.key] = item.counts;
-        }
-        return next;
-      });
-    });
-    return () => { cancelled = true; };
-  }, [benchmark]);
-
-  const executeAgents = async () => {
-    if (!taskId || selectedAgentIds.length === 0) {
-      setError('Select a task and at least one agent.');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    setNotice('');
-    try {
-      await request(`${apiUrl}/tasks/${taskId}/agents/execute`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ agentIds: selectedAgentIds }),
-      });
-      const updated = await request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`);
-      setBenchmark(updated);
-      setNotice(
-        selectedAgentIds.length === 1
-          ? '1 isolated agent execution was queued.'
-          : `${selectedAgentIds.length} isolated agent executions were queued.`,
-      );
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not start agent benchmark.');
-    } finally {
-      setBusy(false);
-    }
-  };
   const executeHarbor = async () => {
     if (selectedHarborAgentIds.length === 0 || selectedHarborPackageIds.length === 0) {
       setError('Select at least one agent and one Harbor package.');
@@ -4177,33 +3996,7 @@ function BenchmarksPage() {
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
 
-    <div className="filter-bar" style={{ marginBottom: 12 }}>
-      <div className="filter-pills" role="tablist" aria-label="Benchmark execution mode">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'benchmark'}
-          className={`pill-button ${activeTab === 'benchmark' ? 'active' : ''}`}
-          onClick={() => setActiveTab('benchmark')}
-        >
-          Task Benchmark (Validation Runner)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'harbor'}
-          className={`pill-button ${activeTab === 'harbor' ? 'active' : ''}`}
-          onClick={() => setActiveTab('harbor')}
-        >
-          <Boxes size={14} style={{ verticalAlign: 'text-bottom', marginRight: 5 }} />
-          Harbor Evaluation ({scopedHarborRuns.length})
-        </button>
-      </div>
-    </div>
-
-    {activeTab === 'harbor' ? (
-      <>
-        <section className="panel benchmark-controls">
+    <section className="panel benchmark-controls">
           <div className="field-grid">
             <MultiSelectDropdown
               label="Harbor packages"
@@ -4307,217 +4100,6 @@ function BenchmarksPage() {
             </div>
           </section>
         )}
-      </>
-    ) : (
-      <>
-
-    <section className="panel benchmark-controls">
-      <div className="field-grid">
-        <label>Approved task
-          <select value={taskId} onChange={event => setTaskId(event.target.value)}>
-            <option value="">Select task</option>
-            {tasks.map(task => {
-              const projName = task.projectName || projects.find(p => p.id === task.projectId)?.name || '';
-              const repoLabel = task.repositoryNames?.length ? task.repositoryNames.join(', ') : '';
-              const prefix = [projName, repoLabel].filter(Boolean).join(' · ');
-              return (
-                <option value={task.id} key={task.id}>
-                  {prefix ? `[${prefix}] ${task.title}` : task.title}
-                </option>
-              );
-            })}
-          </select>
-        </label>
-        <MultiSelectDropdown
-          label="Agents"
-          options={agentOptions}
-          selectedValues={selectedAgentIds}
-          onChange={setSelectedAgentIds}
-          allOptionLabel={`All Ready Agents (${readyAgents.length})`}
-          placeholder="Select agents"
-          pluralNoun="agents"
-        />
-      </div>
-      <div className="task-form-actions">
-        <button
-          className="primary-button"
-          disabled={!taskId || selectedAgentIds.length === 0 || busy}
-          onClick={executeAgents}
-        >
-          {busy ? 'Queueing…' : 'Execute agents'}
-        </button>
-      </div>
-    </section>
-
-    {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute configured agents to compare submissions.</div>}
-
-    {benchmark?.assignments?.length ? (
-      <section className="panel" style={{ marginBottom: 14 }}>
-        <div className="panel-head">
-          <div><h2>Agent results</h2></div>
-          <span className="form-hint" style={{ margin: 0 }}>{benchmark.assignments.length} {benchmark.assignments.length === 1 ? 'agent' : 'agents'}</span>
-        </div>
-        <div style={{ overflowX: 'auto' }}>
-          <table className="agent-results-table">
-            <thead>
-              <tr>
-                <th>AGENT</th>
-                <th>FEATURE TESTS</th>
-                <th>REGRESSION</th>
-                <th>TOTAL SCORE</th>
-                <th>STATUS</th>
-              </tr>
-            </thead>
-            <tbody>
-              {benchmark.assignments.map(assignment => {
-                const execution = assignment.executions?.[0];
-                const evaluation = execution?.submissions?.[0]?.evaluations?.[0];
-                const counts = evaluation ? evalTestCounts[evaluation.id] : undefined;
-                const statusText = evaluation?.status ?? execution?.status ?? assignment.status;
-                const statusClass = execution?.status === 'submitted' && evaluation?.status === 'completed'
-                  ? 'green'
-                  : execution?.status === 'failed' || evaluation?.status === 'failed'
-                    ? 'amber'
-                    : 'gray';
-                return (
-                  <tr key={`task-summary-${assignment.id}`}>
-                    <td><strong>{assignment.agent.name}</strong></td>
-                    <td>{counts && counts.featureTotal > 0 ? `${counts.featurePassed}/${counts.featureTotal}` : '—'}</td>
-                    <td>{counts && counts.regressionTotal > 0 ? `${counts.regressionPassed}/${counts.regressionTotal}` : '—'}</td>
-                    <td><strong>{evaluation?.totalScore ?? '—'}</strong></td>
-                    <td><span className={`status ${statusClass}`}>{statusText}</span></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
-    ) : null}
-
-    {benchmark?.assignments?.map(assignment => {
-      const execution = assignment.executions?.[0];
-      const submission = execution?.submissions?.[0];
-      const evaluation = submission?.evaluations?.[0];
-      const canOpenIde = Boolean(execution && execution.status !== 'queued' && execution.status !== 'running');
-      return <section
-        className="panel benchmark-agent-card"
-        key={assignment.id}
-        onClick={() => execution && navigate(`/benchmarks/executions/${execution.id}`)}
-        style={execution ? { cursor: 'pointer' } : undefined}
-      >
-        <div className="panel-head">
-          <div>
-            <h2>{assignment.agent.name}</h2>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {execution && (
-              canOpenIde ? (
-                <a
-                  className="secondary-button"
-                  href={`/ide/execution/${execution.id}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={event => event.stopPropagation()}
-                >
-                  <Code2 size={14} /> Open in IDE
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled
-                  title="Available once agent execution completes"
-                  onClick={event => event.stopPropagation()}
-                >
-                  <Code2 size={14} /> Open in IDE
-                </button>
-              )
-            )}
-            <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'red' : execution?.status === 'running' || execution?.status === 'queued' || evaluation?.status === 'running' || evaluation?.status === 'queued' ? 'amber' : 'gray'}`}>
-              {execution?.status ?? assignment.status}
-            </span>
-          </div>
-        </div>
-        <div className="benchmark-score-grid">
-          <div><span>Total score</span><strong>{evaluation?.totalScore ?? '—'}</strong><small>/ 100</small></div>
-          <div><span>Patch validity</span><strong>{evaluation?.metrics?.patchValidity ?? '—'}</strong><small>/ 10</small></div>
-          <div><span>Build</span><strong>{evaluation?.metrics?.buildTypeCheck ?? '—'}</strong><small>/ 10</small></div>
-          <div><span>Public tests</span><strong>{evaluation?.metrics?.publicRegressionTests ?? '—'}</strong><small>/ 20</small></div>
-          <div><span>Hidden tests</span><strong>{evaluation?.metrics?.hiddenTestCorrectness ?? '—'}</strong><small>/ 60</small></div>
-        </div>
-        {submission && execution?.status !== 'running' && execution?.status !== 'queued' && (
-          <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>
-        )}
-        {execution?.errorMessage && <div className="inline-notice error" role="alert">{execution.errorMessage}</div>}
-        {evaluation?.errorMessage && <div className="inline-notice error" role="alert">{evaluation.errorMessage}</div>}
-        {execution && <details className="benchmark-evidence" onClick={event => event.stopPropagation()}>
-          <summary>
-            Execution progress & results · {execution.status}
-            {evaluation ? ` · evaluation ${evaluation.status}` : ''}
-          </summary>
-          <div className="reference-execution-evidence" style={{ padding: '10px' }}>
-            <details className="reference-repository-evidence" open={execution.status === 'failed' || execution.status === 'running'}>
-              <summary>
-                Agent execution · {execution.status} · {assignment.agent.modelName}
-              </summary>
-              <section className="reference-command-evidence">
-                <p style={{ color: '#667085', margin: 0 }}>
-                  {execution.status === 'queued' && 'Queued for isolated Harbor execution…'}
-                  {execution.status === 'running' && 'Running agent inside isolated Harbor container…'}
-                  {execution.status === 'submitted' && 'Agent completed and produced a patch.'}
-                  {execution.status === 'failed' && 'Agent execution failed before producing a valid submission.'}
-                </p>
-                {(execution.executionLog || liveExecutionLogs[execution.id]) && (
-                  <pre>{execution.executionLog || liveExecutionLogs[execution.id]}</pre>
-                )}
-                {!execution.executionLog && !liveExecutionLogs[execution.id] && execution.status === 'running' && (
-                  <pre>Waiting for container output…</pre>
-                )}
-              </section>
-            </details>
-            {evaluation && (evaluation.status === 'queued' || evaluation.status === 'running') && (!evaluation.testResults || evaluation.testResults.length === 0) && (
-              <p className="form-hint" style={{ margin: 0 }}>
-                Evaluation is {evaluation.status} — running setup, build, and tests in isolated container…
-              </p>
-            )}
-            {evaluation?.testResults?.map((repository, index) => <details className="reference-repository-evidence" key={`${repository.repository_id}-${index}`} open>
-              <summary>{String(repository.repository_id)} · {String(repository.status)} · {repository.environment?.node_version ?? ''} {repository.environment?.python_version ?? ''}</summary>
-              {(['setup', 'build', 'tests'] as const).map(phase => {
-                const commands = (repository[phase] ?? []) as Array<Record<string, any>>;
-                const phaseStatus = phase === 'setup'
-                  ? repository.setup_status
-                  : phase === 'build'
-                    ? repository.build_status
-                    : repository.test_status;
-                return <section className="reference-command-evidence" key={phase}>
-                  <h4>{phase}{phaseStatus ? ` · ${phaseStatus}` : ''}</h4>
-                  {commands.length === 0 && <p>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
-                  {commands.map((command, commandIndex) => <details key={`${phase}-${commandIndex}`}>
-                    <summary>
-                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'red' : 'gray'}`}>{command.status}</span>
-                      <code>{(command.command ?? []).join(' ')}</code>
-                      <span>exit {command.exit_code ?? '—'} · {formatDurationMs(command.duration_ms ?? 0)}{command.timed_out ? ' · timed out' : ''}</span>
-                    </summary>
-                    {command.error && <p>{command.error}</p>}
-                    {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
-                    {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
-                  </details>)}
-                </section>;
-              })}
-            </details>)}
-            {evaluation && (evaluation.status === 'completed' || evaluation.status === 'failed') && (
-              <RemoteTestCasesByFeature
-                endpoint={`${apiUrl}/evaluations/${evaluation.id}/test-cases`}
-                refreshKey={`${evaluation.id}:${evaluation.status}`}
-              />
-            )}
-          </div>
-        </details>}
-      </section>;
-    })}
-      </>
-    )}
   </div>;
 }
 
