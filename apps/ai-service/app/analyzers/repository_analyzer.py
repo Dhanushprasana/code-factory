@@ -1486,8 +1486,6 @@ def analyze_repository(
         warnings.append("API route report was truncated to 500 entries.")
     if len(database_entities) > 500:
         warnings.append("Database entity report was truncated to 500 entries.")
-    if len(test_files) > 500:
-        warnings.append("Test-file list was truncated to 500 entries.")
 
     entry_points = [
         _relative(path, root)
@@ -1596,7 +1594,7 @@ def analyze_repository(
         "symbols": symbols[:MAX_GRAPH_NODES],
         "graph": {"nodes": graph_nodes, "edges": graph_edges},
         "tests": {
-            "files": sorted(test_files)[:500],
+            "files": sorted(test_files),
             "declared_test_symbols": [
                 symbol for symbol in symbols
                 if re.search(r"(^test_|^it$|^describe$|test)", symbol["name"], re.I)

@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -13,6 +14,13 @@ import { promisify } from 'util';
 import { request as undiciRequest } from 'undici';
 import { Repository } from 'typeorm';
 import { AgentEntity } from '../agents/entities/agent.entity';
+import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
+import {
+  extractExistingFeaturesFromAnalysis,
+  extractWorkspaceTestCases,
+  parseRunnerTestCases,
+} from '../common/test-case-parser';
+import { TaskEntity } from './entities/task.entity';
 import { HarborPackageService } from './harbor-package.service';
 
 const execFileAsync = promisify(execFile);
@@ -74,6 +82,12 @@ export class HarborRunnerService {
     @InjectRepository(AgentEntity)
     private readonly agents: Repository<AgentEntity>,
     private readonly harborPackages: HarborPackageService,
+    @Optional()
+    @InjectRepository(TaskEntity)
+    private readonly tasks?: Repository<TaskEntity>,
+    @Optional()
+    @InjectRepository(RepositoryAnalysisEntity)
+    private readonly analyses?: Repository<RepositoryAnalysisEntity>,
   ) {}
 
   private jobsRoot(): string {
@@ -871,6 +885,128 @@ export class HarborRunnerService {
     }
 
     return { changedFiles: Array.from(found), fallbackDiff: diffChunks.join('\n') };
+  }
+
+  private collectRelativeFiles(rootDir: string, maxFiles = 200): string[] {
+    if (!fs.existsSync(rootDir)) return [];
+    const results: string[] = [];
+    const walk = (dir: string) => {
+      if (results.length >= maxFiles) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (results.length >= maxFiles) return;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
+          walk(fullPath);
+        } else if (entry.isFile()) {
+          results.push(path.relative(rootDir, fullPath).replace(/\\/g, '/'));
+        }
+      }
+    };
+    walk(rootDir);
+    return results;
+  }
+
+  async getRunTestCases(jobId: string, requestedPackageId?: string) {
+    const artifacts = await this.getRunArtifacts(jobId);
+    const packages = artifacts.packages ?? [];
+    const pkg = requestedPackageId
+      ? packages.find((item) => item.packageId === requestedPackageId)
+      : packages[0];
+
+    if (!pkg) {
+      return {
+        jobId,
+        packageId: requestedPackageId ?? null,
+        status: 'not_run',
+        testCases: [],
+        existingFeatures: [],
+      };
+    }
+
+    const match = /^(.+)-v(\d+)$/.exec(pkg.packageId);
+    const taskId = match ? match[1] : pkg.packageId;
+    const task = taskId && this.tasks ? await this.tasks.findOneBy({ id: taskId }) : null;
+    const manifest = Array.isArray(task?.baselineManifest) ? task.baselineManifest : [];
+    const firstEntry = manifest[0] as { analysisId?: string; snapshotId?: string; repositoryId?: string } | undefined;
+    const analysis = this.analyses
+      ? (firstEntry?.analysisId
+        ? await this.analyses.findOneBy({ id: firstEntry.analysisId })
+        : firstEntry?.repositoryId
+          ? await this.analyses.findOne({
+            where: { repositoryId: firstEntry.repositoryId, status: 'completed' },
+            order: { createdAt: 'DESC' },
+          })
+          : null)
+      : null;
+
+    const existingFeatures = extractExistingFeaturesFromAnalysis(analysis);
+    const report = (analysis?.report ?? {}) as { tests?: { files?: unknown } };
+    const reportTestFiles = Array.isArray(report.tests?.files)
+      ? report.tests.files.filter((item): item is string => typeof item === 'string')
+      : [];
+
+    const packageTestsDir = path.join(this.storagePath, 'harbor-packages', pkg.packageId, 'tests', 'files');
+    const packageTestFiles = this.collectRelativeFiles(packageTestsDir);
+
+    const reviewRepoPath = path.join(this.storagePath, 'harbor-review-workspaces', jobId, pkg.packageId, 'repositories', pkg.packageId);
+    const baselineRepoPath = path.join(this.storagePath, 'harbor-packages', pkg.packageId, 'environment', 'repo');
+    const checkoutPath = fs.existsSync(reviewRepoPath)
+      ? reviewRepoPath
+      : fs.existsSync(baselineRepoPath)
+        ? baselineRepoPath
+        : '';
+
+    const verifierFiles = (pkg.files ?? []).filter(
+      (file) => file.path.includes('verifier/test-stdout.txt') || (file.path.includes('verifier/') && file.path.endsWith('.txt')),
+    );
+    const runnerCases = parseRunnerTestCases([
+      {
+        tests: verifierFiles.map((file) => ({ stdout: file.content, stderr: '' })),
+      },
+    ]);
+    const overallStatus = pkg.status === 'passed'
+      ? 'passed'
+      : pkg.status === 'failed'
+        ? 'failed'
+        : 'not_run';
+
+    const allRepoTestFiles = Array.from(new Set([...packageTestFiles, ...reportTestFiles]));
+    const repoCases = checkoutPath && allRepoTestFiles.length > 0
+      ? extractWorkspaceTestCases({
+        checkoutPath,
+        testFiles: allRepoTestFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+
+    const missingPackageFiles = checkoutPath
+      ? packageTestFiles.filter((relPath) => !fs.existsSync(path.join(checkoutPath, relPath)))
+      : packageTestFiles;
+    const packageOnlyCases = missingPackageFiles.length > 0 && fs.existsSync(packageTestsDir)
+      ? extractWorkspaceTestCases({
+        checkoutPath: packageTestsDir,
+        testFiles: missingPackageFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+
+    const seenIds = new Set<string>();
+    const testCases = [...repoCases, ...packageOnlyCases].filter((tc) => {
+      if (seenIds.has(tc.id)) return false;
+      seenIds.add(tc.id);
+      return true;
+    });
+
+    return {
+      jobId,
+      packageId: pkg.packageId,
+      status: overallStatus,
+      testCases,
+      existingFeatures,
+    };
   }
 
   async getRunWorkspaceTree(jobId: string, packageId?: string) {

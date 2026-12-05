@@ -180,7 +180,6 @@ export function AgentOverviewCharts({ stats }: { stats: AgentChartStat[] }) {
       <section className="panel" style={{ marginBottom: 14 }}>
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Agent Performance</span>
             <h2>Average Score &amp; Duration</h2>
           </div>
         </div>
@@ -196,7 +195,6 @@ export function AgentOverviewCharts({ stats }: { stats: AgentChartStat[] }) {
       <section className="panel">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Agent Performance</span>
             <h2>Average Score (%)</h2>
           </div>
         </div>
@@ -206,7 +204,6 @@ export function AgentOverviewCharts({ stats }: { stats: AgentChartStat[] }) {
       <section className="panel">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Execution Speed</span>
             <h2>Average Duration</h2>
           </div>
         </div>

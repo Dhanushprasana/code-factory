@@ -87,7 +87,7 @@ export function parseRunnerTestCases(
       }
     }
   }
-  return cases.slice(0, 2000);
+  return cases;
 }
 
 export function extractWorkspaceTestCases(options: {
@@ -131,7 +131,7 @@ export function extractWorkspaceTestCases(options: {
   const pyTestPattern = /^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(/;
   const goTestPattern = /^\s*func\s+(Test[A-Za-z0-9_]+)\s*\(/;
 
-  const uniqueFiles = Array.from(new Set(testFiles)).slice(0, 400);
+  const uniqueFiles = Array.from(new Set(testFiles));
   for (const relPath of uniqueFiles) {
     const fullPath = path.resolve(checkoutPath, relPath);
     if (!fullPath.startsWith(path.resolve(checkoutPath)) || !fs.existsSync(fullPath)) {
@@ -187,9 +187,6 @@ export function extractWorkspaceTestCases(options: {
         code: codeLines.join('\n'),
         result: resolveStatus(relPath, title),
       });
-      if (extracted.length >= 2000) {
-        return extracted;
-      }
     }
   }
   return extracted;

@@ -15,6 +15,8 @@ describe('HarborPackageService', () => {
 
     const task: Record<string, any> = {
       id: 'task-123',
+      projectId: 'proj-1',
+      project: { id: 'proj-1', name: 'Demo Project' },
       currentVersion: 1,
       title: 'Add order validation',
       description: 'Validate order payloads cleanly.',
@@ -89,6 +91,8 @@ describe('HarborPackageService', () => {
       const list = await service.listPackages();
       expect(list).toHaveLength(1);
       expect(list[0].packageId).toBe('task-123-v1');
+      expect(list[0].projectId).toBe('proj-1');
+      expect(list[0].projectName).toBe('Demo Project');
 
       const zip = await service.createPackageZip('task-123-v1');
       expect(zip.filename).toBe('task-123-v1.zip');

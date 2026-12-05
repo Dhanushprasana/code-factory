@@ -197,9 +197,6 @@ export function BenchmarkExecutionDetailsPage({ apiUrl }: { apiUrl: string }) {
           >
             <ArrowLeft size={14} /> Back to Benchmarks
           </button>
-          <span className="eyebrow">
-            {agent ? `${agent.provider} · ${agent.adapterType} · ${agent.modelName}` : 'Agent execution'}
-          </span>
           <h1>{agent?.name ?? execution?.metadata?.agentName ?? 'Execution Details'}</h1>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -294,7 +291,6 @@ export function BenchmarkExecutionDetailsPage({ apiUrl }: { apiUrl: string }) {
             <section className="panel">
               <div className="panel-head">
                 <div>
-                  <span className="eyebrow">Agent runtime output</span>
                   <h2>Live execution logs · {execution.status}</h2>
                 </div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#475467', cursor: 'pointer' }}>
@@ -329,7 +325,6 @@ export function BenchmarkExecutionDetailsPage({ apiUrl }: { apiUrl: string }) {
             <section className="panel">
               <div className="panel-head">
                 <div>
-                  <span className="eyebrow">Regression & evaluation runner</span>
                   <h2>Detailed test execution · {evaluation?.status ?? 'pending'}</h2>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>

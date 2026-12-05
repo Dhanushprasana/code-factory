@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Code2, FlaskConical, RefreshCw, Terminal } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import type { HarborRunEntry } from './LeaderboardPage';
+import { RemoteTestCasesByFeature } from './TestCasesByFeatureAccordion';
 
 interface HarborPackageRunArtifacts {
   packageId: string;
@@ -26,6 +27,23 @@ interface HarborRunArtifactsResponse {
 
 const JOB_RUNNER_TAB_ID = '__runner__';
 
+function isEssentialHarborFile(filePath: string): boolean {
+  const normalized = filePath.replace(/^runs\/[^/]+\/[^/]+\//, '');
+  if (normalized.startsWith('runs/')) return false;
+  return (
+    normalized === 'verifier/test-stdout.txt'
+    || normalized === 'live/logs/verifier/test-stdout.txt'
+    || normalized === 'verifier/reward.txt'
+    || normalized === 'agent/antigravity-stream.jsonl'
+    || normalized === 'live/logs/agent/antigravity-stream.jsonl'
+    || normalized.endsWith('.err')
+    || normalized.endsWith('exception.txt')
+    || normalized === 'agent_diff.patch'
+    || normalized === 'runner.log'
+    || normalized === 'trial.log'
+  );
+}
+
 function pickPreferredFilePath(files: Array<{ path: string }>, current?: string): string {
   if (current && files.some(f => f.path === current)) return current;
   const preferred =
@@ -49,7 +67,6 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
   const [activeTab, setActiveTab] = useState<'logs' | 'diff'>('logs');
   const [activePackageId, setActivePackageId] = useState<string>('');
   const [selectedFilePath, setSelectedFilePath] = useState<string>('');
-  const [autoScroll, setAutoScroll] = useState(true);
   const logViewerRef = useRef<HTMLDivElement | null>(null);
 
   const loadDetails = async (silent = false) => {
@@ -128,6 +145,13 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
     return activePackageSpace?.files ?? [];
   }, [hasMultiplePackages, artifacts?.files, activePackageId, jobLevelFiles, activePackageSpace]);
 
+  const essentialFiles = useMemo(() => {
+    const filtered = scopedFiles.filter(f => isEssentialHarborFile(f.path));
+    return filtered.length > 0 ? filtered : scopedFiles;
+  }, [scopedFiles]);
+
+  const visibleFiles = essentialFiles;
+
   const scopedGitDiff = hasMultiplePackages
     ? (activePackageId === JOB_RUNNER_TAB_ID ? '' : (activePackageSpace?.gitDiff ?? ''))
     : (artifacts?.gitDiff ?? '');
@@ -137,24 +161,23 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
     : (artifacts?.changedFiles ?? []);
 
   useEffect(() => {
-    setSelectedFilePath(current => pickPreferredFilePath(scopedFiles, current));
-  }, [activePackageId, scopedFiles]);
+    setSelectedFilePath(current => pickPreferredFilePath(visibleFiles, current));
+  }, [activePackageId, visibleFiles]);
 
   const activeFile = useMemo(() => {
-    return scopedFiles.find(f => f.path === selectedFilePath) ?? scopedFiles[0] ?? null;
-  }, [scopedFiles, selectedFilePath]);
+    return visibleFiles.find(f => f.path === selectedFilePath) ?? visibleFiles[0] ?? null;
+  }, [visibleFiles, selectedFilePath]);
 
   useEffect(() => {
-    if (autoScroll && activeTab === 'logs' && logViewerRef.current) {
+    if (activeTab === 'logs' && logViewerRef.current) {
       logViewerRef.current.scrollTop = logViewerRef.current.scrollHeight;
     }
-  }, [activeFile?.content, autoScroll, activeTab]);
+  }, [activeFile?.content, activeTab]);
 
   return (
     <div className="page">
       <div className="page-header">
         <div>
-          <span className="eyebrow">{jobId}</span>
           <h1>{run ? `${run.agentName} · ${run.modelName}` : 'Harbor Run Details'}</h1>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -334,7 +357,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               onClick={() => setActiveTab('logs')}
             >
               <Terminal size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
-              Live Logs ({scopedFiles.length})
+              Live Logs ({visibleFiles.length})
             </button>
             {(!hasMultiplePackages || activePackageId !== JOB_RUNNER_TAB_ID) && (
               <button
@@ -349,13 +372,6 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               </button>
             )}
           </div>
-
-          {activeTab === 'logs' && (
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.82rem', color: '#475467', cursor: 'pointer' }}>
-              <input type="checkbox" checked={autoScroll} onChange={e => setAutoScroll(e.target.checked)} />
-              Auto-scroll to latest
-            </label>
-          )}
         </div>
 
         {loading && !artifacts ? (
@@ -365,7 +381,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
         ) : activeTab === 'logs' || (hasMultiplePackages && activePackageId === JOB_RUNNER_TAB_ID) ? (
           <>
             <div className="diff-file-tabs" style={{ overflowX: 'auto', flexWrap: 'wrap' }}>
-              {scopedFiles.map(file => {
+              {visibleFiles.map(file => {
                 const label = file.path.replace(/^runs\/[^/]+\/[^/]+\//, '');
                 return (
                   <button
@@ -399,6 +415,15 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           </>
         ) : (
           <>
+            {jobId && (
+              <div style={{ marginBottom: 4 }}>
+                <RemoteTestCasesByFeature
+                  endpoint={`${apiUrl}/harbor/runs/${encodeURIComponent(jobId)}/test-cases${activePackageSpace?.packageId ? `?packageId=${encodeURIComponent(activePackageSpace.packageId)}` : ''}`}
+                  refreshKey={`${jobId}:${activePackageSpace?.packageId ?? ''}:${activePackageSpace?.status ?? run?.status ?? ''}`}
+                  defaultOpen
+                />
+              </div>
+            )}
             {(() => {
               const verifierFiles = scopedFiles.filter(
                 f => f.path.includes('verifier/') || f.path.endsWith('exception.txt'),
