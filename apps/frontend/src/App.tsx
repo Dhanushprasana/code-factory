@@ -2795,7 +2795,13 @@ function TaskGeneratorPage() {
         </section>
         <section className="panel task-preview">
       <div className="panel-head"><div><span className="eyebrow">Step 2 · review and edit</span><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
-      {!generation?.candidates?.length || !draft ? <div className="empty-state">Configure a project with an analyzed snapshot, then generate task drafts to review them here.</div> : <>
+      {!generation?.candidates?.length || !draft ? (
+        <div className="empty-state">
+          {history.length > 0
+            ? 'Select a previous run from Generation history above, or generate new task drafts on the left to review them here.'
+            : 'Configure a project with an analyzed snapshot, then generate task drafts to review them here.'}
+        </div>
+      ) : <>
         <div className="task-candidate-tabs" role="tablist" aria-label="Task suggestions">{generation.candidates.map((candidate, index) => <button type="button" className={index === candidateIndex ? 'selected' : ''} key={`${candidate.title}-${index}`} onClick={() => selectCandidate(index)}>Draft {index + 1}<small>{candidate.title}</small></button>)}</div>
         {selectedCandidate && <div className="task-review-grid">
           <div className="task-review-fields">
