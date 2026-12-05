@@ -1,21 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  BarChart3,
   Boxes,
   CheckCircle2,
   ClipboardList,
   ChevronRight,
   CircleGauge,
   Code2,
+  Download,
   Edit2,
   ExternalLink,
   FolderKanban,
   GitBranch,
   History,
-  Play,
   Plus,
   Power,
-  RefreshCw,
+  Search,
   Settings,
   Sparkles,
   Trash2,
@@ -41,20 +42,44 @@ import {
   getFilePreviewKind,
 } from './components/FileTreeHelpers';
 import { IdePage } from './components/IdePage';
+import { FileDetailPath } from './components/CopyPathButton';
 import { ProjectProvider, useProject } from './context/ProjectContext';
 
 const nav = [
   { to: '/', label: 'Overview', icon: CircleGauge },
   { to: '/projects', label: 'Projects', icon: FolderKanban },
-  { to: '/tasks/new', label: 'Task generator', icon: Sparkles },
-  { to: '/tasks', label: 'Task library', icon: ClipboardList },
-  { to: '/benchmarks', label: 'Benchmarks', icon: Trophy },
+  { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
+  { to: '/tasks/new', label: 'Task Generator', icon: Sparkles },
+  { to: '/tasks', label: 'Task Library', icon: ClipboardList },
+  { to: '/benchmarks', label: 'Benchmarks', icon: BarChart3 },
   { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
   { to: '/settings', label: 'Settings', icon: Settings },
-  { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
 ];
 
 const apiUrl = 'http://127.0.0.1:4000/api/v1';
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return part;
+  });
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -238,15 +263,60 @@ function ModuleMapSvg({
 }
 
 function Shell() {
+  const { pathname } = useLocation();
   const [modal, setModal] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('forgebench.sidebarCollapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const { projects, projectId, setProjectId, loadingProjects } = useProject();
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('forgebench.sidebarCollapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark">F</div><div><strong>ForgeBench</strong><span>Benchmark Studio</span></div></div>
+        <div className="sidebar-top">
+          <button
+            type="button"
+            className={`sidebar-hamburger ${!sidebarCollapsed ? 'open' : ''}`}
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!sidebarCollapsed}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            <span className="hamburger-icon" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+          </button>
+        </div>
         <nav aria-label="Primary navigation">
           {nav.map(({ to, label, icon: Icon }) => (
-            <NavLink key={to} to={to} end={to === '/'} className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
+            <NavLink
+              key={to}
+              to={to}
+              end={to === '/'}
+              title={sidebarCollapsed ? label : undefined}
+              className={({ isActive }) => {
+                const active = to === '/tasks' ? isActive && pathname !== '/tasks/new' : isActive;
+                return `nav-item ${active ? 'active' : ''}`;
+              }}
+            >
               <Icon size={18} /><span>{label}</span>
             </NavLink>
           ))}
@@ -254,21 +324,29 @@ function Shell() {
       </aside>
       <main>
         <header className="topbar">
-          <div className="global-project-filter">
-            <label htmlFor="global-project-select">Project</label>
-            <select
-              id="global-project-select"
-              value={projectId}
-              onChange={event => setProjectId(event.target.value)}
-              disabled={loadingProjects}
-            >
-              <option value="">All projects</option>
-              {projects.map(project => (
-                <option key={project.id} value={project.id}>{project.name}</option>
-              ))}
-            </select>
+          <div className="topbar-left">
+            <div className="brand">
+              <div className="brand-mark">F</div>
+              <div className="brand-text"><strong>ForgeBench</strong><span>Benchmark Studio</span></div>
+            </div>
           </div>
-          <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+          <div className="topbar-right">
+            <div className="global-project-filter">
+              <label htmlFor="global-project-select">Project</label>
+              <select
+                id="global-project-select"
+                value={projectId}
+                onChange={event => setProjectId(event.target.value)}
+                disabled={loadingProjects}
+              >
+                <option value="">All projects</option>
+                {projects.map(project => (
+                  <option key={project.id} value={project.id}>{project.name}</option>
+                ))}
+              </select>
+            </div>
+            <button className="primary-button" onClick={() => setModal(true)}><Plus size={17} /> New project</button>
+          </div>
         </header>
         <Routes>
           <Route path="/" element={<Overview />} />
@@ -295,6 +373,8 @@ function PageHeader({ eyebrow, title, action }: { eyebrow: string; title: string
 }
 
 function Overview() {
+  const navigate = useNavigate();
+  const { setProjectId } = useProject();
   const [dashboard, setDashboard] = useState<{ totalProjects: number; repositoriesConnected: number } | null>(null);
   const [projects, setProjects] = useState<any[]>([]);
   const [agentsCount, setAgentsCount] = useState<number | null>(null);
@@ -334,19 +414,30 @@ function Overview() {
       </div>
       <section className="panel">
         <div className="panel-head"><div><span className="eyebrow">Workspace data</span><h2>Projects</h2></div></div>
-        {projects.length ? projects.slice(0, 5).map(project => <ProjectRow key={project.id} name={project.name} repos={`${project.repositoryCount} connected repositories`} status={project.status === 'active' ? 'Active' : project.status} />) : !error && <div className="empty-state compact">{dashboard ? 'No projects yet. Create a project to connect repositories.' : 'Loading projects…'}</div>}
+        {projects.length ? projects.slice(0, 5).map(project => (
+          <ProjectRow
+            key={project.id}
+            name={project.name}
+            repos={`${project.repositoryCount} connected ${project.repositoryCount === 1 ? 'repository' : 'repositories'}`}
+            status={project.status === 'active' ? 'Active' : project.status}
+            onClick={() => {
+              setProjectId(project.id);
+              navigate('/projects');
+            }}
+          />
+        )) : !error && <div className="empty-state compact">{dashboard ? 'No projects yet. Create a project to connect repositories.' : 'Loading projects…'}</div>}
       </section>
     </div>
   );
 }
 
-function ProjectRow({ name, repos, status }: { name: string; repos: string; status: string }) {
-  return <div className="project-row"><div className="project-icon"><Boxes size={18} /></div><div className="row-main"><strong>{name}</strong><span>{repos}</span></div><span className={`status ${status === 'Active' ? 'green' : 'gray'}`}>{status}</span><ChevronRight size={16} /></div>;
+function ProjectRow({ name, repos, status, onClick }: { name: string; repos: string; status: string; onClick: () => void }) {
+  return <button type="button" className="project-row" onClick={onClick}><div className="project-icon"><Boxes size={18} /></div><div className="row-main"><strong>{name}</strong><span>{repos}</span></div><span className={`status ${status === 'Active' ? 'green' : 'gray'}`}>{status}</span><ChevronRight size={16} /></button>;
 }
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
   const navigate = useNavigate();
-  const { projects, projectId, projectsError, refreshProjects } = useProject();
+  const { projects, projectId, setProjectId, projectsError, refreshProjects } = useProject();
   const [components, setComponents] = useState<any[]>([]);
   const [repoModal, setRepoModal] = useState(false);
   const [error, setError] = useState('');
@@ -402,10 +493,36 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
   };
   return (
     <div className="page">
-      <PageHeader eyebrow="Portfolio" title="Projects" action={<button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button>} />
+      <PageHeader eyebrow="Portfolio" title="Projects" />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       {notice && <div className="inline-notice" role="status">{notice}</div>}
-      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> Create project</button></section> : !selectedProject ? <section className="panel empty-state"><h2>Select a project</h2><p>Choose a project from the global filter in the top bar to manage its repositories and snapshots.</p></section> : <>
+      {projects.length === 0 ? <section className="panel empty-state"><h2>Create a project to get started</h2><p>Projects group repositories and their pinned commit baselines.</p><button className="primary-button" onClick={onNewProject}><Plus size={17} /> New project</button></section> : !selectedProject ? (
+        <div className="project-cards-grid">
+          {projects.map(project => (
+            <button
+              key={project.id}
+              type="button"
+              className="project-card"
+              onClick={() => setProjectId(project.id)}
+            >
+              <div className="project-card-head">
+                <div className="project-card-identity">
+                  <div className="project-logo">{(project.name ?? 'P').slice(0, 2).toUpperCase()}</div>
+                  <h2>{project.name}</h2>
+                </div>
+                <span className={`status ${project.status === 'active' ? 'green' : 'gray'}`}>
+                  {project.status === 'active' ? 'Active' : project.status}
+                </span>
+              </div>
+              <p>{project.description || 'Project repositories and immutable baselines.'}</p>
+              <div className="project-card-meta">
+                <span>Open project workspace</span>
+                <ChevronRight size={15} />
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : <>
         <div className="project-detail">
           <aside className="project-summary">
             <div className="project-logo">{(selectedProject?.name ?? 'P').slice(0, 2).toUpperCase()}</div><h2>{selectedProject?.name}</h2><p>{selectedProject?.description || 'Project repositories and immutable baselines.'}</p>
@@ -459,6 +576,28 @@ function AnalysisPage() {
   const [selectedFeatureLlmId, setSelectedFeatureLlmId] = useState('');
   const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
   const [analyzeModelId, setAnalyzeModelId] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(event.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setHistoryOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [historyOpen]);
   const [extractingFeatures, setExtractingFeatures] = useState(false);
   const [runningRegression, setRunningRegression] = useState(false);
   const [regressionLogs, setRegressionLogs] = useState('');
@@ -942,7 +1081,64 @@ function AnalysisPage() {
 
   return (
     <div className="page">
-      <PageHeader eyebrow="Repository intelligence" title="Repository Analysis" />
+      <PageHeader
+        eyebrow="Repository intelligence"
+        title="Repository Analysis"
+        action={
+          <div className="page-header-actions">
+            <div className="history-menu-wrap" ref={historyMenuRef}>
+              <button
+                type="button"
+                className={`icon-button history-trigger ${historyOpen ? 'active' : ''}`}
+                onClick={() => setHistoryOpen(open => !open)}
+                aria-label="Analysis history"
+                aria-expanded={historyOpen}
+                aria-haspopup="menu"
+                title="Analysis history"
+              >
+                <History size={16} />
+                {repositoryId && history.length > 0 && <span className="history-count-badge">{history.length}</span>}
+              </button>
+              {historyOpen && (
+                <div className="history-menu" role="menu" aria-label="Analysis history">
+                  <div className="history-menu-head">
+                    <strong>Analysis history</strong>
+                    <span>{repositoryId ? `${history.length} ${history.length === 1 ? 'run' : 'runs'}` : 'No repo selected'}</span>
+                  </div>
+                  {!repositoryId ? (
+                    <div className="history-menu-empty">Select a repository first to view analysis history.</div>
+                  ) : history.length ? (
+                    <div className="history-menu-list">
+                      {history.map(item => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          className={`history-menu-item ${analysisId === item.id ? 'selected' : ''}`}
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            navigate(`/analysis/${item.id}`);
+                          }}
+                        >
+                          <div className="history-menu-item-top">
+                            <strong>{new Date(item.createdAt).toLocaleString()}</strong>
+                            <span className={`status ${item.status === 'completed' ? 'green' : item.status === 'failed' ? 'red' : 'amber'}`}>
+                              {item.status}
+                            </span>
+                          </div>
+                          <small>{item.repository?.fullName ? `${item.repository.fullName} · ` : ''}Commit {item.commitSha.slice(0, 12)}</small>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="history-menu-empty">No analyses yet. Clone a repository snapshot, then start an analysis.</div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        }
+      />
       {error && <div className="inline-notice error" role="alert">{error}</div>}
       <section className="panel analysis-controls">
         <div className="panel-head"><div><span className="eyebrow">Analyze a pinned baseline</span><h2>Select a project repository</h2></div></div>
@@ -952,18 +1148,6 @@ function AnalysisPage() {
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
       </section>
-
-      {repositoryId && <section className="panel analysis-history">
-        <div className="panel-head"><div><span className="eyebrow">Saved reports</span><h2>Analysis history</h2></div><span>{history.length} runs</span></div>
-        {history.length === 0
-          ? <div className="empty-state compact">No analyses yet. Clone a repository snapshot, then start an analysis.</div>
-          : history.map(item => <button className={`analysis-history-row ${analysisId === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/analysis/${item.id}`)}>
-            <span className={`status ${item.status === 'completed' ? 'green' : item.status === 'failed' ? 'red' : 'amber'}`}>{item.status}</span>
-            <code>{item.commitSha.slice(0, 12)}</code>
-            <span>{new Date(item.createdAt).toLocaleString()}</span>
-            <ChevronRight size={16} />
-          </button>)}
-      </section>}
 
       {analysis && <section className="analysis-report">
         <div className="analysis-repository-banner">
@@ -1014,7 +1198,7 @@ function AnalysisPage() {
           : analysis.status === 'failed'
             ? <div className="inline-notice error">{analysis.errorMessage ?? 'Repository analysis failed.'}</div>
             : summary && report && <>
-              {(analysis.warnings ?? []).length > 0 && <div className="inline-notice analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
+              {(analysis.warnings ?? []).length > 0 && <div className="inline-notice warning analysis-warnings"><strong>Analyzer notes</strong><ul>{analysis.warnings?.map((warning, index) => <li key={`${warning}-${index}`}>{warning}</li>)}</ul></div>}
               {/* <div className="analysis-metrics">
                 <div className="metric-card"><span>Files discovered</span><strong>{summary.file_count ?? '—'}</strong></div>
                 <div className="metric-card"><span>Source files parsed</span><strong>{summary.analyzed_source_file_count ?? '—'}</strong></div>
@@ -1044,7 +1228,7 @@ function AnalysisPage() {
                 <section className="panel analysis-card analysis-card-wide">
                   <div className="panel-head"><div><span className="eyebrow">Repository purpose</span><h2>What this repository is about</h2></div><span className="status gray">{repositoryProfile?.repository_kind ?? 'Commit pinned'}</span></div>
                   <div className="analysis-card-body">
-                    <p className="analysis-summary-copy">{aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.'}</p>
+                    <p className="analysis-summary-copy analysis-summary-markdown">{renderInlineMarkdown(aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.')}</p>
                     <div className="tag-list">
                       {repositoryProfile?.primary_language && <span className="analysis-tag">Primary: {repositoryProfile.primary_language}</span>}
                       {repositoryProfile?.license && <span className="analysis-tag">License: {repositoryProfile.license}</span>}
@@ -1072,7 +1256,10 @@ function AnalysisPage() {
                 <section className="panel analysis-card">
                   <div className="panel-head"><div><span className="eyebrow">Technology</span><h2>Detected stack</h2></div></div>
                   <div className="analysis-card-body">
-                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => <span className="analysis-tag" key={language}>{language}{summary.language_file_counts?.[language] ? ` · ${summary.language_file_counts[language]} files` : ''}</span>)}</div>
+                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => {
+                      const count = summary.language_file_counts?.[language];
+                      return <span className="analysis-tag" key={language}>{language}{count ? ` · ${count} ${count === 1 ? 'file' : 'files'}` : ''}</span>;
+                    })}</div>
                     <h3>Frameworks and data</h3><div className="tag-list">{[...(summary.frameworks ?? []), ...(summary.database ?? []), ...(summary.orm ?? [])].map((item: string) => <span className="analysis-tag" key={item}>{item}</span>)}</div>
                     <h3>Package managers</h3><p>{(summary.package_managers ?? []).join(', ') || 'Not detected'}</p>
                     <h3>Build and test commands</h3><p><strong>Build:</strong> {(summary.build_commands ?? []).join(', ') || 'Not detected'}</p><p><strong>Test:</strong> {(summary.test_commands ?? []).join(', ') || 'Not detected'}</p>
@@ -1324,7 +1511,7 @@ function AnalysisPage() {
                   <div className="panel-head"><div><span className="eyebrow">Snapshot item</span><h2>{selectedTreeNode?.name ?? 'Select a file or folder'}</h2></div><span className="status gray">{selectedTreeNode?.type === 'directory' ? 'Directory' : selectedTreeNode ? 'File' : 'Overview'}</span></div>
                   <div className="analysis-card-body">
                     {selectedTreeNode ? <>
-                      <code className="file-detail-path">{selectedTreeNode.path}</code>
+                      <FileDetailPath path={selectedTreeNode.path} />
                       {selectedTreeNode.type === 'directory'
                         ? <p>{countTreeFiles(selectedTreeNode)} files are listed under this folder in the bounded snapshot tree.</p>
                         : <>
@@ -1583,7 +1770,7 @@ function AnalysisPage() {
                     <div className="panel-head"><div><span className="eyebrow">Test file</span><h2>{selectedTestFilePath ? selectedTestFilePath.split('/').pop() : 'Select a test file'}</h2></div><span className="status gray">Test file</span></div>
                     <div className="analysis-card-body">
                       {selectedTestFilePath ? <>
-                        <code className="file-detail-path">{selectedTestFilePath}</code>
+                        <FileDetailPath path={selectedTestFilePath} />
                         {(() => {
                           const fileTestSymbols = declaredTestSymbols.filter((symbol: any) => symbol.file_path === selectedTestFilePath);
                           return <>
@@ -1864,7 +2051,6 @@ function SettingsPage() {
   const [notice, setNotice] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
-  const [seeding, setSeeding] = useState(false);
 
   const loadAgents = async () => {
     setLoading(true);
@@ -1926,21 +2112,6 @@ function SettingsPage() {
     }
   };
 
-  const handleSeedDefaults = async () => {
-    setSeeding(true);
-    setError('');
-    setNotice('');
-    try {
-      const seeded = await request<Agent[]>(`${apiUrl}/agents/seed`, { method: 'POST' });
-      setAgents(seeded);
-      setNotice('Default benchmark agents (Codex, Claude Code, Antigravity, Gemini CLI, Harbor) loaded successfully.');
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Failed to seed default agents.');
-    } finally {
-      setSeeding(false);
-    }
-  };
-
   const handleToggleStatus = async (agent: Agent) => {
     const nextStatus = agent.status === 'ready' ? 'offline' : 'ready';
     try {
@@ -1983,54 +2154,11 @@ function SettingsPage() {
   const readyCount = agents.filter(a => a.status === 'ready').length;
   const offlineCount = agents.filter(a => a.status !== 'ready').length;
 
-  const handleRunHarbor = async (targetAgent?: Agent) => {
-    setError('');
-    setNotice('');
-    try {
-      const started = await request<Array<{ agentName: string }>>(`${apiUrl}/harbor/run`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          agentId: targetAgent ? targetAgent.id : 'all',
-          packageId: 'all',
-        }),
-      });
-      setNotice(
-        targetAgent
-          ? `Started Harbor evaluation for "${targetAgent.name}". View live status on the Leaderboard.`
-          : `Started Harbor evaluation across ${started.length} ready agent(s). View live status on the Leaderboard.`,
-      );
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Failed to start Harbor evaluation.');
-    }
-  };
-
   return (
     <div className="page">
       <PageHeader
         eyebrow="Configuration & Runtime"
-        title="Settings & Agent Management"
-        action={
-          <div style={{ display: 'flex', gap: 10 }}>
-            <button
-              className="secondary-button"
-              onClick={() => handleRunHarbor()}
-              disabled={readyCount === 0}
-              title="Run Harbor benchmark across all ready agents"
-            >
-              <Play size={15} /> Run Harbor (All Agents)
-            </button>
-            <button
-              className="primary-button"
-              onClick={() => {
-                setEditingAgent(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={17} /> Register agent
-            </button>
-          </div>
-        }
+        title="Settings"
       />
 
       {error && <div className="inline-notice error" role="alert">{error}</div>}
@@ -2041,7 +2169,7 @@ function SettingsPage() {
           <div>
             <span className="eyebrow">Platform LLM</span>
             <h2>Default LLM Selection</h2>
-            <p className="form-hint" style={{ marginTop: 4 }}>
+            <p className="form-hint" style={{ margin: '4px 0 0' }}>
               Select one LLM below. It will be used for all LLM steps before task generation (feature extraction, inventory, and context generation). On the Task Generation page, you can pick any configured LLM from the dropdown.
             </p>
           </div>
@@ -2059,117 +2187,94 @@ function SettingsPage() {
           <div className="empty-state compact">Loading LLM configurations…</div>
         ) : llmConfigs.length === 0 ? (
           <div className="empty-state compact">No LLMs configured yet. Add an LLM to get started.</div>
-        ) : (
-          <div className="llm-radio-grid" role="radiogroup" aria-label="Default platform LLM">
-            {llmConfigs.map(llm => (
-              <div
-                key={llm.id}
-                role="radio"
-                aria-checked={llm.isSelected}
-                tabIndex={0}
-                className={`llm-radio-card ${llm.isSelected ? 'selected' : ''}`}
-                onClick={() => !llm.isSelected && handleSelectLlm(llm.id)}
-                onKeyDown={event => {
-                  if ((event.key === 'Enter' || event.key === ' ') && !llm.isSelected) {
-                    event.preventDefault();
-                    handleSelectLlm(llm.id);
-                  }
-                }}
-              >
-                <div className="llm-radio-card-head">
-                  <div className="llm-radio-title">
-                    <input
-                      type="radio"
-                      name="platform-default-llm"
-                      checked={llm.isSelected}
-                      onChange={() => handleSelectLlm(llm.id)}
-                      onClick={e => e.stopPropagation()}
-                      aria-label={`Select ${llm.name}`}
-                    />
-                    <div>
-                      <strong>{llm.name}</strong>
-                      <div className="agent-tags" style={{ marginTop: 4 }}>
-                        <span className="tag-badge provider">{llm.provider}</span>
-                        <span className="tag-badge">{llm.model}</span>
-                      </div>
-                    </div>
-                  </div>
-                  {llm.isSelected && <span className="status green">Active</span>}
-                </div>
-                <div className="llm-radio-meta">
-                  <span>
-                    {llm.provider === 'ollama'
-                      ? 'Local Ollama endpoint'
-                      : llm.hasApiKey
-                        ? 'Custom API key saved'
-                        : llm.envKeyConfigured
-                          ? `Using ${llm.envKeyName ?? 'backend .env'} (.env)`
-                          : `Missing ${llm.envKeyName ?? 'API key'} (.env)`}
-                  </span>
-                  {llm.baseUrl && <span>· {llm.baseUrl}</span>}
-                </div>
-                <div className="llm-radio-actions" onClick={e => e.stopPropagation()}>
-                  <span style={{ fontSize: 12, color: llm.isSelected ? '#4055ce' : '#667085', fontWeight: 600 }}>
-                    {llm.isSelected ? 'Selected for pre-task steps' : 'Click card to select'}
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      style={{ height: 30, fontSize: 12, padding: '0 9px' }}
-                      onClick={() => {
-                        setEditingLlm(llm);
-                        setLlmModalOpen(true);
-                      }}
-                    >
-                      <Edit2 size={12} /> Edit
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary-button danger-button"
-                      style={{ height: 30, fontSize: 12, padding: '0 9px' }}
-                      onClick={() => handleDeleteLlm(llm)}
-                      disabled={llmConfigs.length <= 1}
-                      title={llmConfigs.length <= 1 ? 'At least one LLM configuration is required' : 'Delete LLM'}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
+        ) : (() => {
+          const selectedLlm = llmConfigs.find(llm => llm.isSelected) ?? llmConfigs[0];
+          const keyStatus = selectedLlm.provider === 'ollama'
+            ? 'Local Ollama endpoint'
+            : selectedLlm.hasApiKey
+              ? 'Custom API key saved'
+              : selectedLlm.envKeyConfigured
+                ? `Using ${selectedLlm.envKeyName ?? 'backend .env'}`
+                : `Missing ${selectedLlm.envKeyName ?? 'API key'}`;
+          return (
+            <div className="llm-selector-bar">
+              <div className="llm-selector-control">
+                <select
+                  aria-label="Default platform LLM"
+                  value={selectedLlm.id}
+                  onChange={e => handleSelectLlm(e.target.value)}
+                >
+                  {llmConfigs.map(llm => (
+                    <option key={llm.id} value={llm.id}>
+                      {llm.name} — {llm.provider} ({llm.model})
+                    </option>
+                  ))}
+                </select>
               </div>
-            ))}
-          </div>
-        )}
+              <div className="llm-selector-meta">
+                <span className="status green">Active</span>
+                <span className="tag-badge provider">{selectedLlm.provider}</span>
+                <span className="tag-badge" title={selectedLlm.model}>{selectedLlm.model}</span>
+                <span className="llm-key-status" title={selectedLlm.baseUrl || keyStatus}>
+                  {keyStatus}
+                </span>
+              </div>
+              <div className="llm-selector-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setEditingLlm(selectedLlm);
+                    setLlmModalOpen(true);
+                  }}
+                >
+                  <Edit2 size={13} /> Edit
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button danger-button"
+                  onClick={() => handleDeleteLlm(selectedLlm)}
+                  disabled={llmConfigs.length <= 1}
+                  title={llmConfigs.length <= 1 ? 'At least one LLM configuration is required' : 'Delete LLM'}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
-      <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', maxWidth: '820px' }}>
-        <div className="metric-card">
-          <span>Configured Agents</span>
-          <strong>{agents.length}</strong>
-          <small>Registered AI runtimes</small>
+      <section className="panel agents-section">
+        <div className="panel-head">
+          <div>
+            <span className="eyebrow">Runtime Harnesses</span>
+            <h2>Agents</h2>
+            <p className="form-hint" style={{ margin: '4px 0 0' }}>
+              Manage registered coding agents, models, and isolated execution harnesses.
+            </p>
+          </div>
+          <button
+            className="primary-button"
+            onClick={() => {
+              setEditingAgent(null);
+              setModalOpen(true);
+            }}
+          >
+            <Plus size={16} /> Register agent
+          </button>
         </div>
-        <div className="metric-card">
-          <span>Ready for Benchmarks</span>
-          <strong style={{ color: '#247044' }}>{readyCount}</strong>
-          <small>Active & verified harnesses</small>
-        </div>
-        <div className="metric-card">
-          <span>Offline / Draft</span>
-          <strong style={{ color: '#667085' }}>{offlineCount}</strong>
-          <small>Pending configuration</small>
-        </div>
-      </div>
 
-      <div className="filter-bar">
-        <div className="search-field" style={{ background: 'white', border: '1px solid #d0d5dd', borderRadius: 8, padding: '0 10px' }}>
-          <input
-            className="filter-search"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Filter agents by name, model, provider…"
-          />
-        </div>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+        <div className="agents-toolbar">
+          <div className="agents-search-box">
+            <Search size={14} />
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Filter agents by name, model, or provider…"
+              aria-label="Filter agents"
+            />
+          </div>
           <div className="filter-pills">
             <button
               className={`pill-button ${statusFilter === 'all' ? 'active' : ''}`}
@@ -2190,124 +2295,120 @@ function SettingsPage() {
               Offline ({offlineCount})
             </button>
           </div>
-          <button
-            className="secondary-button"
-            onClick={handleSeedDefaults}
-            disabled={seeding}
-            title="Populate recommended agent baselines (Codex, Claude Code, Antigravity, Gemini CLI, Harbor)"
-          >
-            <RefreshCw size={14} />
-            {seeding ? 'Seeding…' : 'Seed Defaults'}
-          </button>
         </div>
-      </div>
 
-      {loading ? (
-        <div className="empty-state compact">Loading agents…</div>
-      ) : filteredAgents.length === 0 ? (
-        <section className="panel empty-state">
-          <h2>No coding agents found</h2>
-          <p>Register a coding agent (Harbor or Direct CLI) or seed defaults to start benchmarking.</p>
-          <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
-            <button
-              className="primary-button"
-              onClick={() => {
-                setEditingAgent(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={16} /> Register agent
-            </button>
-            <button className="secondary-button" onClick={handleSeedDefaults} disabled={seeding}>
-              Seed default agents
-            </button>
+        {loading ? (
+          <div className="empty-state compact">Loading agents…</div>
+        ) : filteredAgents.length === 0 ? (
+          <div className="empty-state">
+            <h2>No coding agents found</h2>
+            <p>Register a coding agent to start benchmarking.</p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
+              <button
+                className="primary-button"
+                onClick={() => {
+                  setEditingAgent(null);
+                  setModalOpen(true);
+                }}
+              >
+                <Plus size={16} /> Register agent
+              </button>
+            </div>
           </div>
-        </section>
-      ) : (
-        <div className="agent-grid">
-          {filteredAgents.map(agent => {
-            const initials =
-              agent.name
-                .split(' ')
-                .map(w => w[0])
-                .filter(Boolean)
-                .slice(0, 2)
-                .join('')
-                .toUpperCase() || 'AG';
-            const isReady = agent.status === 'ready';
+        ) : (
+          <div className="leaderboard-table-wrap">
+            <table className="leaderboard-table agents-table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Provider &amp; Adapter</th>
+                  <th>Model</th>
+                  <th>Execution</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredAgents.map(agent => {
+                  const words = agent.name.trim().split(/\s+/).filter(Boolean);
+                  const initials =
+                    (words.length > 1
+                      ? words.map(w => w[0]).slice(0, 2).join('')
+                      : (words[0] ?? '').slice(0, 2)
+                    ).toUpperCase() || 'AG';
+                  const isReady = agent.status === 'ready';
 
-            return (
-              <div key={agent.id} className="agent-card-item">
-                <div>
-                  <div className="agent-card-head">
-                    <div className="agent-card-identity">
-                      <div className="agent-avatar-badge">{initials}</div>
-                      <div className="agent-card-meta">
-                        <strong>{agent.name}</strong>
-                        <div className="agent-tags">
+                  return (
+                    <tr key={agent.id}>
+                      <td>
+                        <div className="agent-table-identity">
+                          <div className="agent-avatar-badge compact">{initials}</div>
+                          <div className="agent-table-name">
+                            <strong>{agent.name}</strong>
+                            <span>{agent.description || 'No description provided.'}</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="agent-tags" style={{ marginTop: 0 }}>
                           <span className="tag-badge provider">{agent.provider}</span>
                           <span className="tag-badge adapter">{agent.adapterType}</span>
                         </div>
-                      </div>
-                    </div>
-                    <span className={`status ${isReady ? 'green' : 'gray'}`}>
-                      {isReady ? 'Ready' : 'Offline'}
-                    </span>
-                  </div>
-
-                  <div className="agent-card-body" style={{ marginTop: 12 }}>
-                    <p>{agent.description || 'No description provided.'}</p>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div className="agent-card-specs">
-                    <span>Model: <strong>{agent.modelName || 'unassigned'}</strong></span>
-                    <span>Config: <strong>v{agent.configs?.length || 1}</strong></span>
-                    <span>Mode: <strong>{agent.settings?.executionMode || 'docker-sandbox'}</strong></span>
-                    {agent.settings?.timeoutMinutes && (
-                      <span>Timeout: <strong>{agent.settings.timeoutMinutes}m</strong></span>
-                    )}
-                  </div>
-
-                  <div className="agent-card-actions">
-                    <button
-                      className={`secondary-button ${isReady ? '' : 'primary-button'}`}
-                      style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                      onClick={() => handleToggleStatus(agent)}
-                    >
-                      <Power size={13} />
-                      {isReady ? 'Set Offline' : 'Set Ready'}
-                    </button>
-
-                    <div className="action-group">
-                      <button
-                        className="secondary-button"
-                        style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                        onClick={() => {
-                          setEditingAgent(agent);
-                          setModalOpen(true);
-                        }}
-                        title="Edit agent parameters"
-                      >
-                        <Edit2 size={13} /> Edit
-                      </button>
-                      <button
-                        className="secondary-button danger-button"
-                        style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                        onClick={() => handleDeleteAgent(agent)}
-                        title="Delete agent"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                      </td>
+                      <td>
+                        <code className="agent-model-code">{agent.modelName || 'unassigned'}</code>
+                      </td>
+                      <td className="agent-exec-cell">
+                        <span>{agent.settings?.executionMode || 'docker-sandbox'}</span>
+                        <small>
+                          v{agent.configs?.length || 1}
+                          {agent.settings?.timeoutMinutes ? ` · ${agent.settings.timeoutMinutes}m timeout` : ''}
+                        </small>
+                      </td>
+                      <td>
+                        <span className={`status ${isReady ? 'green' : 'gray'}`}>
+                          {isReady ? 'Ready' : 'Offline'}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="agent-table-actions">
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => handleToggleStatus(agent)}
+                          >
+                            <Power size={12} />
+                            {isReady ? 'Set Offline' : 'Set Ready'}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => {
+                              setEditingAgent(agent);
+                              setModalOpen(true);
+                            }}
+                            title="Edit agent parameters"
+                          >
+                            <Edit2 size={12} /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button danger-button"
+                            onClick={() => handleDeleteAgent(agent)}
+                            title="Delete agent"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {modalOpen && (
         <AgentModal
@@ -2462,12 +2563,11 @@ function LlmConfigModal({
               />
             </label>
           )}
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <label className="modal-checkbox">
             <input
               type="checkbox"
               checked={isSelected}
               onChange={e => setIsSelected(e.target.checked)}
-              style={{ width: 'auto' }}
             />
             <span>Set as active default LLM in Settings</span>
           </label>
@@ -2494,20 +2594,11 @@ function AgentModal({
 }) {
   const isEdit = Boolean(agent);
   const [name, setName] = useState(agent?.name ?? '');
-  const [provider, setProvider] = useState(agent?.provider ?? 'Anthropic');
-  const [adapterType, setAdapterType] = useState(agent?.adapterType ?? 'direct-cli');
+  const [provider, setProvider] = useState(agent?.provider ?? 'Custom');
+  const [adapterType, setAdapterType] = useState(agent?.adapterType ?? 'harbor');
   const [modelName, setModelName] = useState(agent?.modelName ?? 'claude-3-7-sonnet');
   const [harborAgent, setHarborAgent] = useState(agent?.settings?.harborAgent ?? 'gemini-cli');
   const [status, setStatus] = useState(agent?.status ?? 'ready');
-  const [description, setDescription] = useState(agent?.description ?? '');
-  const [executionMode, setExecutionMode] = useState(agent?.settings?.executionMode ?? 'harbor-bridge');
-  const [timeoutMinutes, setTimeoutMinutes] = useState(agent?.settings?.timeoutMinutes ?? 25);
-  const [allowNetwork, setAllowNetwork] = useState(agent?.settings?.allowNetwork ?? false);
-  const [commandJson, setCommandJson] = useState(
-    Array.isArray(agent?.settings?.command)
-      ? JSON.stringify(agent.settings.command)
-      : '[]',
-  );
   const [credentialReference, setCredentialReference] = useState(agent?.credentialReference ?? '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -2520,7 +2611,6 @@ function AgentModal({
     setProvider(spec.defaultProvider);
     setModelName(spec.defaultModel);
     setAdapterType('harbor');
-    setExecutionMode('harbor-bridge');
     setCredentialReference(spec.defaultApiKeyEnv);
   };
 
@@ -2532,39 +2622,19 @@ function AgentModal({
 
     setBusy(true);
     setError('');
-
-    let command: string[] = [];
-    if (commandJson.trim()) {
-      try {
-        const parsed = JSON.parse(commandJson);
-        if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string' || !item)) {
-          setError('Agent command must be a JSON array of strings.');
-          return;
-        }
-        command = parsed as string[];
-      } catch {
-        setError('Agent command must be valid JSON, for example ["claude","--task","/workspace/TASK.md"].');
-        return;
-      }
-    }
-
-    setBusy(true);
     const payload = {
       name: name.trim(),
       provider: provider.trim(),
       adapterType: adapterType.trim(),
       modelName: modelName.trim(),
       status: status.trim(),
-      description: description.trim(),
+      description: agent?.description ?? '',
       credentialReference: credentialReference.trim() || null,
       settings: {
         ...(agent?.settings || {}),
         harborAgent: harborAgent.trim() || undefined,
-        executionMode,
-        timeoutMinutes: Number(timeoutMinutes) || 25,
-        allowNetwork,
-        ...(adapterType === 'harbor' ? { harborAgent } : {}),
-        ...(command.length ? { command } : {}),
+        executionMode: agent?.settings?.executionMode ?? 'harbor-bridge',
+        timeoutMinutes: agent?.settings?.timeoutMinutes ?? 25,
       },
     };
 
@@ -2611,7 +2681,7 @@ function AgentModal({
         </div>
 
         <label>
-          Harbor Official Agent (<code>--agent</code>)
+          <span>Harbor Official Agent (<code>--agent</code>)</span>
           <select
             value={harborAgent}
             onChange={e => handleHarborAgentSelect(e.target.value)}
@@ -2643,43 +2713,8 @@ function AgentModal({
           </span>
         )}
 
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Provider
-            <select value={provider} onChange={e => setProvider(e.target.value)}>
-              <option value="Anthropic">Anthropic</option>
-              <option value="OpenAI">OpenAI</option>
-              <option value="Google DeepMind">Google DeepMind</option>
-              <option value="Google AI Studio">Google AI Studio</option>
-              <option value="Google">Google</option>
-              <option value="Self-Hosted">Self-Hosted</option>
-              <option value="Custom">Custom</option>
-            </select>
-          </label>
-
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Adapter Type
-            <select value={adapterType} onChange={e => setAdapterType(e.target.value)}>
-              <option value="direct-cli">direct-cli (Subshell)</option>
-              <option value="harbor">Harbor Framework</option>
-            </select>
-          </label>
-        </div>
-
-        {adapterType === 'harbor' && (
+        <div className="field-grid">
           <label>
-            Harbor Agent
-            <select value={harborAgent} onChange={e => setHarborAgent(e.target.value)}>
-              <option value="gemini-cli">Gemini CLI</option>
-              <option value="antigravity-cli">Antigravity CLI</option>
-              <option value="claude-code">Claude Code</option>
-              <option value="codex">OpenAI Codex</option>
-            </select>
-          </label>
-        )}
-
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
             Model Name
             <input
               value={modelName}
@@ -2688,7 +2723,7 @@ function AgentModal({
             />
           </label>
 
-          <label style={{ margin: 0, marginTop: 12 }}>
+          <label>
             Status
             <select value={status} onChange={e => setStatus(e.target.value)}>
               <option value="ready">Ready (Active)</option>
@@ -2698,50 +2733,6 @@ function AgentModal({
         </div>
 
         <label>
-          Description
-          <textarea
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            placeholder="Brief description of the agent's specialization or harness..."
-            style={{ height: 60 }}
-          />
-        </label>
-
-        <div className="field-grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Execution Sandbox Mode
-            <select value={executionMode} onChange={e => setExecutionMode(e.target.value)}>
-              <option value="docker-sandbox">Docker Sandbox (Isolated)</option>
-              <option value="cli-subshell">CLI Subshell</option>
-              <option value="container-worktree">Container Worktree</option>
-              <option value="harbor-bridge">Harbor Bridge</option>
-            </select>
-          </label>
-
-          <label style={{ margin: 0, marginTop: 12 }}>
-            Timeout (minutes)
-            <input
-              type="number"
-              value={timeoutMinutes}
-              onChange={e => setTimeoutMinutes(Number(e.target.value))}
-              min={5}
-              max={120}
-            />
-          </label>
-        </div>
-
-        {adapterType === 'direct-cli' && (
-          <label>
-            Agent Command (JSON argument array)
-            <input
-              value={commandJson}
-              onChange={e => setCommandJson(e.target.value)}
-              placeholder='["npx","--yes","@google/gemini-cli","--prompt","Read TASK.md and implement it","--yolo"]'
-            />
-          </label>
-        )}
-
-        <label>
           Credential / Secret Reference (environment variable name only)
           <input
             value={credentialReference}
@@ -2749,17 +2740,8 @@ function AgentModal({
             placeholder="GEMINI_API_KEY (never paste the key here)"
           />
         </label>
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={allowNetwork}
-            onChange={e => setAllowNetwork(e.target.checked)}
-          />
-          Allow network access for this agent (required for hosted model APIs)
-        </label>
-        <p className="field-help">
-          The API key is resolved by the selected runner from its environment and is forwarded only to the
-          isolated agent. Set AGENT_EXECUTION_ALLOW_NETWORK=true in the root .env to enable outbound access.
+        <p className="field-help" style={{ marginLeft: 0, marginRight: 0 }}>
+          The API key is resolved by Harbor from your environment variables (e.g. <code>OPENROUTER_API_KEY</code>, <code>GEMINI_API_KEY</code>).
         </p>
 
         {error && <div className="form-error" role="alert">{error}</div>}
@@ -2948,7 +2930,7 @@ function TaskGeneratorPage() {
   const [scopeFilter, setScopeFilter] = useState<'core_library' | 'all'>('core_library');
   const [verifyTasks, setVerifyTasks] = useState(true);
   const [constraints, setConstraints] = useState('');
-  const [count, setCount] = useState(3);
+  const [count, setCount] = useState(5);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -3041,7 +3023,7 @@ function TaskGeneratorPage() {
           taskCategories: [category],
           verifyTasks,
           constraints: constraints.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
-          count,
+          count: Math.max(5, count),
         }),
       });
       setGeneration(result);
@@ -3104,13 +3086,21 @@ function TaskGeneratorPage() {
   };
 
   return <div className="page task-workspace">
-    <PageHeader eyebrow="Task creation" title="Task generator" action={<button className="secondary-button" onClick={() => navigate('/tasks')}><ClipboardList size={15} /> Task library</button>} />
+    <PageHeader
+      eyebrow="Task creation"
+      title="Task generator"
+      action={
+        <button className="secondary-button" onClick={() => navigate('/tasks')}>
+          <ClipboardList size={15} /> Task library
+        </button>
+      }
+    />
     <p className="task-page-intro">Create task drafts from completed analyses of this project's pinned repository snapshots. Every suggestion keeps file and commit provenance for review.</p>
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
     <div className="task-layout">
       <section className="panel task-form">
-        <div className="panel-head"><div><span className="eyebrow">Step 1 · project scope</span><h2>Task configuration</h2></div><Sparkles size={18} /></div>
+        <div className="panel-head"><div><h2>Task configuration</h2></div><Sparkles size={18} /></div>
         {!projectId && <p className="form-hint">Select a project from the global filter in the top bar to load its connected repositories and analyses.</p>}
         <p className="form-hint">Only the selected project's connected repositories and their current pinned commits can be used as task context.</p>
         <div className="task-context-picker">
@@ -3123,60 +3113,95 @@ function TaskGeneratorPage() {
             <span className={`status ${component.ready ? 'green' : 'amber'}`}>{component.ready ? 'Ready' : 'Needs analysis'}</span>
           </label>) : <div className="empty-state compact">Connect, clone, and analyze a repository before creating a task.</div>}
         </div>
-        <label>Task idea (optional)
-          <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
-        </label>
         <div className="field-grid">
+          <label>Task idea (optional)
+            <textarea value={idea} onChange={event => setIdea(event.target.value)} maxLength={1000} placeholder="e.g. Make order cancellation idempotent and preserve inventory invariants" />
+          </label>
+          <label>Additional constraints (one per line)
+            <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
+          </label>
+        </div>
+        <div className="task-options-grid">
           <div className="chip-field">
             <span className="chip-field-label">Category</span>
             <div><span className="chip-badge">New feature</span></div>
           </div>
           <label>Difficulty<select value={difficulty} onChange={event => setDifficulty(event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label>
-        </div>
-        <div className="field-grid">
           <label>Module scope
             <select value={scopeFilter} onChange={event => setScopeFilter(event.target.value as 'core_library' | 'all')}>
               <option value="core_library">Core library only</option>
               <option value="all">All modules (incl. docs/bench)</option>
             </select>
           </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 20 }}>
-            <input type="checkbox" checked={verifyTasks} onChange={event => setVerifyTasks(event.target.checked)} style={{ width: 'auto' }} />
+          <label>Suggestions to generate
+            <input
+              type="number"
+              min={5}
+              step={1}
+              value={count}
+              onChange={event => {
+                const next = Number.parseInt(event.target.value, 10);
+                setCount(Number.isNaN(next) ? 5 : next);
+              }}
+              onBlur={() => setCount(current => Math.max(5, current))}
+            />
+          </label>
+        </div>
+        <div className="field-grid">
+          <label>AI provider / LLM
+            <select value={selectedLlmId} onChange={event => setSelectedLlmId(event.target.value)}>
+              <option value="">Choose an LLM…</option>
+              {llmConfigs.map(cfg => (
+                <option key={cfg.id} value={cfg.id}>
+                  {cfg.name} ({cfg.provider} · {cfg.model}){cfg.isSelected ? ' ★ Settings default' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="task-checkbox-field">
+            <input type="checkbox" checked={verifyTasks} onChange={event => setVerifyTasks(event.target.checked)} />
             <span>Verify against existing features</span>
           </label>
         </div>
-        <label>Additional constraints (one per line)
-          <textarea value={constraints} onChange={event => setConstraints(event.target.value)} placeholder={'Keep current API behavior backward compatible\nInclude invalid-input and boundary cases'} />
-        </label>
-        <label>Suggestions to generate<select value={count} onChange={event => setCount(Number(event.target.value))}><option value={1}>1</option><option value={2}>2</option><option value={3}>3</option><option value={4}>4</option><option value={5}>5</option></select></label>
-        <label>AI provider / LLM
-          <select value={selectedLlmId} onChange={event => setSelectedLlmId(event.target.value)}>
-            <option value="">Choose an LLM…</option>
-            {llmConfigs.map(cfg => (
-              <option key={cfg.id} value={cfg.id}>
-                {cfg.name} ({cfg.provider} · {cfg.model}){cfg.isSelected ? ' ★ Settings default' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
         <p className="form-hint">
           LLMs are configured on the <Link to="/settings">Settings page</Link>. Task generation uses the LLM selected in this dropdown; source context goes only to the selected provider.
         </p>
         <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !selectedLlmId}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
       </section>
-      <section className="panel task-guardrails">
-        <div className="task-history" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
-          <div className="task-subhead"><strong><History size={15} /> Generation history</strong><span>{history.length} runs</span></div>
-          {history.length ? <select aria-label="Load previous task generation" defaultValue="" onChange={event => event.target.value && loadGeneration(event.target.value)}>
-            <option value="">Choose a previous generation…</option>
-            {history.map(run => <option key={run.id} value={run.id}>{new Date(run.createdAt).toLocaleString()} · {run.provider || 'provider unknown'} · {run.status} · {run.candidates?.length ?? 0} suggestions</option>)}
-          </select> : <p className="form-hint">Generation runs are recorded here for this project.</p>}
+      <div className="task-right-column">
+        <section className="panel task-guardrails">
+          <div className="task-history">
+            <div className="task-subhead">
+              <strong><History size={15} /> Generation history</strong>
+              <span>{history.length} {history.length === 1 ? 'run' : 'runs'}</span>
+            </div>
+            {history.length ? (
+              <select
+                aria-label="Load previous task generation"
+                value={generation?.id ?? ''}
+                onChange={event => event.target.value && loadGeneration(event.target.value)}
+              >
+                <option value="">Choose a previous generation…</option>
+                {history.map(run => (
+                  <option key={run.id} value={run.id}>
+                    {new Date(run.createdAt).toLocaleString()} · {run.provider || 'provider unknown'} · {run.status} · {run.candidates?.length ?? 0} suggestions
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="form-hint">Generation runs are recorded here for this project.</p>
+            )}
+          </div>
+        </section>
+        <section className="panel task-preview">
+      <div className="panel-head"><div><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
+      {!generation?.candidates?.length || !draft ? (
+        <div className="empty-state">
+          {history.length > 0
+            ? 'Select a previous run from Generation history above, or generate new task drafts on the left to review them here.'
+            : 'Configure a project with an analyzed snapshot, then generate task drafts to review them here.'}
         </div>
-      </section>
-    </div>
-    <section className="panel task-preview">
-      <div className="panel-head"><div><span className="eyebrow">Step 2 · review and edit</span><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
-      {!generation?.candidates?.length || !draft ? <div className="empty-state">Configure a project with an analyzed snapshot, then generate task drafts to review them here.</div> : <>
+      ) : <>
         <div className="task-candidate-tabs" role="tablist" aria-label="Task suggestions">{generation.candidates.map((candidate, index) => <button type="button" className={index === candidateIndex ? 'selected' : ''} key={`${candidate.title}-${index}`} onClick={() => selectCandidate(index)}>Draft {index + 1}<small>{candidate.title}</small></button>)}</div>
         {selectedCandidate && <div className="task-review-grid">
           <div className="task-review-fields">
@@ -3210,19 +3235,16 @@ function TaskGeneratorPage() {
             <label>Requirements (one per line)<textarea rows={5} value={draft.requirements.join('\n')} onChange={event => changeDraft('requirements', event.target.value.split(/\r?\n/))} /></label>
             <label>Acceptance criteria (one per line)<textarea rows={5} value={draft.acceptance_criteria.join('\n')} onChange={event => changeDraft('acceptance_criteria', event.target.value.split(/\r?\n/))} /></label>
             <label>Constraints (one per line)<textarea rows={3} value={draft.constraints.join('\n')} onChange={event => changeDraft('constraints', event.target.value.split(/\r?\n/))} /></label>
+            <div className="task-review-save">
+              <p className="form-hint">Saving creates task version 1. Later edits create immutable versions and retain the original commit/context manifest.</p>
+              <button className="primary-button" onClick={saveDraft} disabled={saving}>{saving ? 'Saving draft…' : 'Save reviewed draft'}</button>
+            </div>
           </div>
-          <aside className="task-evidence-panel">
-            <h3>Repository evidence</h3>
-            <div className="task-module-tags">{draft.affected_modules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div>
-            {draft.evidence.map((evidence, index) => <div className="task-evidence-item" key={`${evidence.snapshot_id}-${evidence.file_path}-${index}`}>
-              <b>{evidence.symbol || 'Source evidence'}</b><code>{evidence.file_path}:{evidence.start_line}-{evidence.end_line}</code><small>Commit {evidence.commit_sha.slice(0, 12)}</small>
-            </div>)}
-            <div className="task-form-actions"><button className="primary-button" onClick={saveDraft} disabled={saving}>{saving ? 'Saving draft…' : 'Save reviewed draft'}</button></div>
-            <p className="form-hint">Saving creates task version 1. Later edits create immutable versions and retain the original commit/context manifest.</p>
-          </aside>
         </div>}
       </>}
-    </section>
+        </section>
+      </div>
+    </div>
   </div>;
 }
 
@@ -3247,6 +3269,8 @@ function TaskLibraryPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
+  const [draftQuery, setDraftQuery] = useState('');
+  const [packageQuery, setPackageQuery] = useState('');
   const [libraryTab, setLibraryTab] = useState<'drafts' | 'packages'>('drafts');
   const [packages, setPackages] = useState<Array<{
     packageId: string;
@@ -3582,31 +3606,59 @@ function TaskLibraryPage() {
     </div>
 
     {libraryTab === 'packages' ? (
-      <div className="task-library-layout">
+      <div className="task-library-layout packages-layout">
         <section className="panel task-list-panel">
           <div className="panel-head"><div><span className="eyebrow">Finalized Harbor Packages</span><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
-          {packages.length ? packages.map(pkg => (
-            <button
-              type="button"
-              key={pkg.packageId}
-              className={`task-library-row ${selectedPackageId === pkg.packageId ? 'selected' : ''}`}
-              onClick={() => setSelectedPackageId(pkg.packageId)}
-            >
-              <span>
-                <b>{pkg.title}</b>
-                <small>{pkg.packageId} · {(pkg.category ?? 'feature').replaceAll('_', ' ')}</small>
-                <small>{pkg.fileCount} Harbor files</small>
-              </span>
-              <span className="task-row-meta">
-                <span className="status green">finalized</span>
-                <small>v{pkg.taskVersion}</small>
-              </span>
-            </button>
-          )) : (
-            <div className="empty-state compact">
-              No finalized Harbor packages yet. Approve a reference solution in Drafts and click Finalize task.
-            </div>
-          )}
+          <div className="task-list-search">
+            <Search size={14} />
+            <input
+              type="search"
+              aria-label="Search finalized packages"
+              placeholder="Search packages…"
+              value={packageQuery}
+              onChange={event => setPackageQuery(event.target.value)}
+            />
+          </div>
+          <div className="task-list-scroll">
+            {(() => {
+              const q = packageQuery.trim().toLowerCase();
+              const visiblePackages = q
+                ? packages.filter(pkg =>
+                    pkg.title.toLowerCase().includes(q) ||
+                    pkg.packageId.toLowerCase().includes(q) ||
+                    (pkg.category ?? '').toLowerCase().includes(q),
+                  )
+                : packages;
+              if (!packages.length) {
+                return (
+                  <div className="empty-state compact">
+                    No finalized Harbor packages yet. Approve a reference solution in Drafts and click Finalize task.
+                  </div>
+                );
+              }
+              if (!visiblePackages.length) {
+                return <div className="empty-state compact">No packages match "{packageQuery}".</div>;
+              }
+              return visiblePackages.map(pkg => (
+                <button
+                  type="button"
+                  key={pkg.packageId}
+                  className={`task-library-row ${selectedPackageId === pkg.packageId ? 'selected' : ''}`}
+                  onClick={() => setSelectedPackageId(pkg.packageId)}
+                >
+                  <span>
+                    <b>{pkg.title}</b>
+                    <small>{pkg.packageId} · {(pkg.category ?? 'feature').replaceAll('_', ' ')}</small>
+                    <small>{pkg.fileCount} Harbor files</small>
+                  </span>
+                  <span className="task-row-meta">
+                    <span className="status green">finalized</span>
+                    <small>v{pkg.taskVersion}</small>
+                  </span>
+                </button>
+              ));
+            })()}
+          </div>
         </section>
         <section className="panel task-detail-panel">
           {!selectedPackageDetail ? (
@@ -3618,7 +3670,19 @@ function TaskLibraryPage() {
                   <span className="eyebrow">Harbor Package · {selectedPackageDetail.packageId}</span>
                   <h2>{selectedPackageDetail.title}</h2>
                 </div>
-                <span className="status green">finalized</span>
+                <div className="panel-actions" style={{ alignItems: 'center', marginLeft: 'auto', flexShrink: 0 }}>
+                  <span className="status green">finalized</span>
+                  <a
+                    className="icon-button"
+                    href={`${apiUrl}/harbor-packages/${encodeURIComponent(selectedPackageDetail.packageId)}/download`}
+                    download={`${selectedPackageDetail.packageId}.zip`}
+                    title="Download ZIP"
+                    aria-label="Download ZIP"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <Download size={16} />
+                  </a>
+                </div>
               </div>
               <div className="package-files-browser">
                 {selectedPackageDetail.files.length ? (
@@ -3679,13 +3743,46 @@ function TaskLibraryPage() {
     <div className="task-library-layout">
       <section className="panel task-list-panel">
         <div className="panel-head"><div><span className="eyebrow">Saved task drafts</span><h2>{draftTasks.length} draft{draftTasks.length === 1 ? '' : 's'}</h2></div></div>
-        {draftTasks.length ? draftTasks.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
-          <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {(item.category ?? 'feature').replaceAll('_', ' ')}</small><small>{(item.baselineManifest ?? []).map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
-          <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
-        </button>) : <div className="empty-state compact">No draft tasks. Generate a new task or inspect finalized items in the Packages tab.</div>}
+        <div className="task-list-search">
+          <Search size={14} />
+          <input
+            type="search"
+            aria-label="Search saved task drafts"
+            placeholder="Search drafts…"
+            value={draftQuery}
+            onChange={event => setDraftQuery(event.target.value)}
+          />
+        </div>
+        <div className="task-list-scroll">
+          {(() => {
+            const q = draftQuery.trim().toLowerCase();
+            const visibleDrafts = q
+              ? draftTasks.filter(item => {
+                  const projectName = projects.find(project => project.id === item.projectId)?.name ?? '';
+                  const commits = (item.baselineManifest ?? []).map(base => base.commitSha).join(' ');
+                  return (
+                    item.title.toLowerCase().includes(q) ||
+                    projectName.toLowerCase().includes(q) ||
+                    (item.category ?? '').toLowerCase().includes(q) ||
+                    commits.toLowerCase().includes(q)
+                  );
+                })
+              : draftTasks;
+            if (!draftTasks.length) {
+              return <div className="empty-state compact">No draft tasks. Generate a new task or inspect finalized items in the Packages tab.</div>;
+            }
+            if (!visibleDrafts.length) {
+              return <div className="empty-state compact">No drafts match "{draftQuery}".</div>;
+            }
+            return visibleDrafts.map(item => <button type="button" className={`task-library-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => navigate(`/tasks/${item.id}`)}>
+              <span><b>{item.title}</b><small>{projects.find(project => project.id === item.projectId)?.name ?? 'Project'} · {(item.category ?? 'feature').replaceAll('_', ' ')}</small><small>{(item.baselineManifest ?? []).map(base => base.commitSha.slice(0, 10)).join(', ')}</small></span>
+              <span className="task-row-meta"><span className={`status ${item.status === 'draft' ? 'amber' : 'gray'}`}>{item.status}</span><small>v{item.currentVersion}</small></span>
+            </button>);
+          })()}
+        </div>
       </section>
       <section className="panel task-detail-panel">
-        {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications, source evidence, pinned baselines, and version history appear here.</p></div> : <>
+        {!task ? <div className="empty-state"><ClipboardList size={22} /><h2>Select a task to review</h2><p>Saved task specifications and pinned baselines appear here.</p></div> : <>
           <div className="panel-head"><div><span className="eyebrow">Draft · v{task.currentVersion}</span><h2>{task.title}</h2></div><span className="status amber">{task.status}</span></div>
           <div className="task-detail-editor">
             <label>Title<input value={title} onChange={event => setTitle(event.target.value)} maxLength={160} /></label>
@@ -3694,8 +3791,6 @@ function TaskLibraryPage() {
             <label>Constraints<textarea value={constraints} onChange={event => setConstraints(event.target.value)} rows={3} /></label>
             <div className="task-detail-section"><h3>Affected modules</h3><div className="task-module-tags">{task.affectedModules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div></div>
             <div className="task-detail-section"><h3>Commit-pinned baseline</h3><div className="task-baseline-list">{task.baselineManifest.map(base => <div key={base.snapshotId}><code>{base.commitSha}</code><small>Snapshot {base.snapshotId} · analysis {base.analysisId}</small></div>)}</div></div>
-            <div className="task-detail-section"><h3>Source evidence</h3>{task.evidence.map((item, index) => <div className="task-evidence-item" key={`${item.file_path}-${index}`}><b>{item.symbol || 'Source reference'}</b><code>{item.file_path}:{item.start_line}-{item.end_line}</code><small>Commit {item.commit_sha}</small></div>)}</div>
-            <div className="task-detail-section"><h3><History size={15} /> Version history</h3><div className="task-version-list">{versions.map(version => <div key={version.id}><b>Version {version.version}</b><small>{new Date(version.createdAt).toLocaleString()}</small><span>{version.content.title}</span></div>)}</div></div>
             <div className="task-form-actions"><button className="primary-button" disabled={saving} onClick={saveChanges}>{saving ? 'Saving…' : `Save as version ${(task.currentVersion ?? 1) + 1}`}</button></div>
           </div>
         </>}
@@ -4019,7 +4114,6 @@ function BenchmarksPage() {
     <PageHeader
       eyebrow="Agent benchmarking"
       title="Execute and compare coding agents"
-      action={<Trophy size={20} />}
     />
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
@@ -4065,7 +4159,7 @@ function BenchmarksPage() {
             <span className="eyebrow">{assignment.agent.provider} · {assignment.agent.adapterType}</span>
             <h2>{assignment.agent.name}</h2>
           </div>
-          <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'amber' : 'gray'}`}>
+          <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'red' : execution?.status === 'running' || execution?.status === 'queued' || evaluation?.status === 'running' || evaluation?.status === 'queued' ? 'amber' : 'gray'}`}>
             {execution?.status ?? assignment.status}
           </span>
         </div>
@@ -4076,7 +4170,9 @@ function BenchmarksPage() {
           <div><span>Public tests</span><strong>{evaluation?.metrics?.publicRegressionTests ?? '—'}</strong><small>/ 20</small></div>
           <div><span>Hidden tests</span><strong>{evaluation?.metrics?.hiddenTestCorrectness ?? '—'}</strong><small>/ 60</small></div>
         </div>
-        {submission && <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>}
+        {submission && execution?.status !== 'running' && execution?.status !== 'queued' && (
+          <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>
+        )}
         {execution?.errorMessage && <div className="inline-notice error" role="alert">{execution.errorMessage}</div>}
         {evaluation?.errorMessage && <div className="inline-notice error" role="alert">{evaluation.errorMessage}</div>}
         {execution && <details className="benchmark-evidence">
@@ -4118,9 +4214,9 @@ function BenchmarksPage() {
                   {commands.length === 0 && <p>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
                   {commands.map((command, commandIndex) => <details key={`${phase}-${commandIndex}`}>
                     <summary>
-                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'amber' : 'gray'}`}>{command.status}</span>
+                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'red' : 'gray'}`}>{command.status}</span>
                       <code>{(command.command ?? []).join(' ')}</code>
-                      <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
+                      <span>exit {command.exit_code ?? '—'} · {formatDurationMs(command.duration_ms ?? 0)}{command.timed_out ? ' · timed out' : ''}</span>
                     </summary>
                     {command.error && <p>{command.error}</p>}
                     {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}

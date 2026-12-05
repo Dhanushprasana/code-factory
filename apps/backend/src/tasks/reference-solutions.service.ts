@@ -482,21 +482,104 @@ export class ReferenceSolutionsService {
     };
     walk(workspaceRoot, '');
 
+    const repositories = (workspace?.repositories ?? []).map((repo) => ({
+      repositoryId: repo.repository_id ?? '',
+      repositoryName: repo.repository_name ?? repo.repository_id ?? '',
+      directory: repo.directory ?? '',
+    }));
+    const changes = await this.computeWorkspaceChanges(reference, workspaceRoot, repositories);
+
     return {
       referenceId: reference.id,
       taskId: reference.taskId,
       appliedAt: workspace?.applied_at ?? null,
-      repositories: (workspace?.repositories ?? []).map((repo) => ({
-        repositoryId: repo.repository_id ?? '',
-        repositoryName: repo.repository_name ?? repo.repository_id ?? '',
-        directory: repo.directory ?? '',
-      })),
+      repositories,
       entries,
+      changes,
     };
   }
 
   async getWorkspaceFileContent(referenceId: string, filePath?: string) {
-    const { targetPath, relativePath, stat } = await this.resolveWorkspaceFile(referenceId, filePath);
+    const { targetPath, relativePath } = await this.resolveWorkspaceFile(referenceId, filePath);
+    const preview = this.readWorkspaceFilePreview(targetPath);
+    return {
+      path: relativePath,
+      ...preview,
+    };
+  }
+
+  async getWorkspaceFileDiff(referenceId: string, filePath?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+
+    const { reference, workspaceRoot } = await this.requireAppliedWorkspace(referenceId);
+    const workspaceTargetPath = path.resolve(workspaceRoot, normalizedInput);
+    const relativeToWorkspace = path.relative(workspaceRoot, workspaceTargetPath).replace(/\\/g, '/');
+    if (!relativeToWorkspace || relativeToWorkspace.startsWith('..') || path.isAbsolute(relativeToWorkspace)) {
+      throw new BadRequestException('File path must stay within the review workspace directory.');
+    }
+
+    const match = relativeToWorkspace.match(/^repositories\/([^/]+)\/(.+)$/);
+    if (!match) {
+      throw new BadRequestException('Diff path must point to a file inside a repository folder.');
+    }
+    const [, repositoryId, repoRelativePath] = match;
+    if (!this.isSafeRelativePath(repoRelativePath)) {
+      throw new BadRequestException('File path must stay within the repository directory.');
+    }
+
+    const baselineById = await this.tryResolveBaselineMap(reference.input.baselineManifest);
+    const baselineRepoPath = baselineById.get(repositoryId)?.repository_path;
+    const baselineTargetPath = typeof baselineRepoPath === 'string'
+      ? path.resolve(baselineRepoPath, repoRelativePath)
+      : null;
+    if (baselineTargetPath && typeof baselineRepoPath === 'string') {
+      const relBaseline = path.relative(path.resolve(baselineRepoPath), baselineTargetPath);
+      if (!relBaseline || relBaseline.startsWith('..') || path.isAbsolute(relBaseline)) {
+        throw new BadRequestException('File path must stay within the baseline repository directory.');
+      }
+    }
+
+    const hasBaselineFile = Boolean(
+      baselineTargetPath && fs.existsSync(baselineTargetPath) && fs.statSync(baselineTargetPath).isFile(),
+    );
+    const hasWorkspaceFile = fs.existsSync(workspaceTargetPath) && fs.statSync(workspaceTargetPath).isFile();
+    if (!hasBaselineFile && !hasWorkspaceFile) {
+      throw new NotFoundException('File was not found in the baseline snapshot or review workspace.');
+    }
+
+    const baselinePreview = hasBaselineFile && baselineTargetPath
+      ? this.readWorkspaceFilePreview(baselineTargetPath)
+      : null;
+    const workspacePreview = hasWorkspaceFile
+      ? this.readWorkspaceFilePreview(workspaceTargetPath)
+      : null;
+
+    const status: 'added' | 'modified' | 'deleted' = !hasBaselineFile
+      ? 'added'
+      : !hasWorkspaceFile
+        ? 'deleted'
+        : 'modified';
+    const binary = Boolean(baselinePreview?.binary || workspacePreview?.binary);
+    const truncated = Boolean(baselinePreview?.truncated || workspacePreview?.truncated);
+
+    return {
+      path: relativeToWorkspace,
+      status,
+      binary,
+      truncated,
+      size: workspacePreview?.size ?? baselinePreview?.size ?? 0,
+      originalContent: binary ? null : (baselinePreview?.content ?? ''),
+      modifiedContent: binary ? null : (workspacePreview?.content ?? ''),
+    };
+  }
+
+  private readWorkspaceFilePreview(targetPath: string) {
+    const stat = fs.statSync(targetPath);
     const maxBytes = 512 * 1024;
     const bytesToRead = Math.min(stat.size, maxBytes);
     const buffer = Buffer.alloc(bytesToRead);
@@ -508,12 +591,127 @@ export class ReferenceSolutionsService {
     }
     const binary = buffer.includes(0);
     return {
-      path: relativePath,
       size: stat.size,
       truncated: stat.size > maxBytes,
       binary,
       content: binary ? null : buffer.toString('utf8'),
     };
+  }
+
+  private async tryResolveBaselineMap(baselineManifest: unknown) {
+    try {
+      const baselines = await this.resolveBaseline(baselineManifest);
+      return new Map(
+        baselines.map((baseline) => [baseline.repository_id as string, baseline]),
+      );
+    } catch {
+      return new Map<string, Record<string, unknown>>();
+    }
+  }
+
+  private extractPathsFromPatchDiff(patchDiff: string): string[] {
+    const paths = new Set<string>();
+    for (const line of patchDiff.split(/\r?\n/)) {
+      if (line.startsWith('diff --git ')) {
+        const rest = line.slice('diff --git '.length).trim();
+        const quoted = rest.match(/^"a\/(.+?)"\s+"b\/(.+?)"$/);
+        if (quoted) {
+          if (this.isSafeRelativePath(quoted[1])) paths.add(quoted[1]);
+          if (this.isSafeRelativePath(quoted[2])) paths.add(quoted[2]);
+          continue;
+        }
+        const unquoted = rest.match(/^a\/(\S+)\s+b\/(\S+)$/);
+        if (unquoted) {
+          if (this.isSafeRelativePath(unquoted[1])) paths.add(unquoted[1]);
+          if (this.isSafeRelativePath(unquoted[2])) paths.add(unquoted[2]);
+        }
+      } else if (line.startsWith('--- a/') || line.startsWith('+++ b/')) {
+        const candidate = line.slice(6).trim().replace(/^"(.*)"$/, '$1');
+        if (candidate !== '/dev/null' && this.isSafeRelativePath(candidate)) {
+          paths.add(candidate);
+        }
+      }
+    }
+    return [...paths];
+  }
+
+  private async computeWorkspaceChanges(
+    reference: ReferenceSolutionEntity,
+    workspaceRoot: string,
+    repositories: Array<{ repositoryId: string; repositoryName: string; directory: string }>,
+  ) {
+    const baselineById = await this.tryResolveBaselineMap(reference.input.baselineManifest);
+    const repoNameById = new Map(repositories.map((repo) => [repo.repositoryId, repo.repositoryName]));
+    const pathsByRepo = new Map<string, Set<string>>();
+    const addPath = (repositoryId: string, filePath: string) => {
+      const normalized = filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!this.isSafeRelativePath(normalized)) return;
+      const set = pathsByRepo.get(repositoryId) ?? new Set<string>();
+      set.add(normalized);
+      pathsByRepo.set(repositoryId, set);
+    };
+
+    for (const patch of reference.patches ?? []) {
+      if (typeof patch.repository_id !== 'string' || typeof patch.patch_diff !== 'string') continue;
+      for (const relPath of this.extractPathsFromPatchDiff(patch.patch_diff)) {
+        addPath(patch.repository_id, relPath);
+      }
+    }
+    for (const test of reference.tests ?? []) {
+      if (typeof test.repository_id !== 'string' || typeof test.file_path !== 'string') continue;
+      addPath(test.repository_id, test.file_path);
+    }
+
+    const changes: Array<{
+      path: string;
+      relativePath: string;
+      repositoryId: string;
+      repositoryName: string;
+      status: 'added' | 'modified' | 'deleted';
+    }> = [];
+
+    for (const [repositoryId, relPaths] of pathsByRepo.entries()) {
+      const baselineRepoPath = baselineById.get(repositoryId)?.repository_path;
+      const workspaceRepoPath = path.join(workspaceRoot, 'repositories', repositoryId);
+      const repositoryName = repoNameById.get(repositoryId) ?? repositoryId;
+
+      for (const relPath of relPaths) {
+        const baselineFile = typeof baselineRepoPath === 'string'
+          ? path.join(baselineRepoPath, relPath)
+          : null;
+        const workspaceFile = path.join(workspaceRepoPath, relPath);
+        const inBaseline = Boolean(baselineFile && fs.existsSync(baselineFile) && fs.statSync(baselineFile).isFile());
+        const inWorkspace = fs.existsSync(workspaceFile) && fs.statSync(workspaceFile).isFile();
+
+        let status: 'added' | 'modified' | 'deleted' | null = null;
+        if (!inBaseline && inWorkspace) {
+          status = 'added';
+        } else if (inBaseline && !inWorkspace) {
+          status = 'deleted';
+        } else if (inBaseline && inWorkspace && baselineFile) {
+          const left = fs.readFileSync(baselineFile);
+          const right = fs.readFileSync(workspaceFile);
+          if (Buffer.compare(left, right) !== 0) {
+            status = 'modified';
+          }
+        } else if (!baselineRepoPath && inWorkspace) {
+          status = 'modified';
+        }
+
+        if (status) {
+          changes.push({
+            path: path.posix.join('repositories', repositoryId, relPath),
+            relativePath: relPath,
+            repositoryId,
+            repositoryName,
+            status,
+          });
+        }
+      }
+    }
+
+    changes.sort((a, b) => a.path.localeCompare(b.path));
+    return changes;
   }
 
   async getWorkspaceRawFileStream(referenceId: string, filePath?: string) {

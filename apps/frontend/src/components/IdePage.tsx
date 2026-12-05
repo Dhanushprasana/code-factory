@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Code2 } from 'lucide-react';
 import { buildFileTree } from './FileTreeHelpers';
-import { InBrowserIdeModal } from './InBrowserIdeModal';
+import { InBrowserIdeModal, type WorkspaceChange } from './InBrowserIdeModal';
 
 type AnalysisIdePayload = {
   id: string;
@@ -27,6 +27,7 @@ type ReferenceWorkspaceTreePayload = {
     directory: string;
   }>;
   entries: Array<{ path: string; type: 'file' | 'directory' }>;
+  changes?: WorkspaceChange[];
 };
 
 export function IdePage({
@@ -36,6 +37,7 @@ export function IdePage({
   apiUrl: string;
   mode: 'analysis' | 'reference';
 }) {
+  const navigate = useNavigate();
   const { analysisId, referenceId } = useParams();
   const [searchParams] = useSearchParams();
   const initialFilePath = searchParams.get('file') ?? undefined;
@@ -164,6 +166,8 @@ export function IdePage({
         initialFilePath={initialFilePath}
         fileEndpoint={`${apiUrl}/analyses/${targetId}/file`}
         rawFileEndpoint={`${apiUrl}/analyses/${targetId}/file/raw`}
+        onBack={() => navigate(`/analysis/${targetId}`)}
+        backLabel="Back to Analysis"
       />
     );
   }
@@ -177,6 +181,10 @@ export function IdePage({
       initialFilePath={initialFilePath}
       fileEndpoint={`${apiUrl}/references/${targetId}/workspace/file`}
       rawFileEndpoint={`${apiUrl}/references/${targetId}/workspace/file/raw`}
+      changes={workspaceTree?.changes ?? []}
+      diffEndpoint={`${apiUrl}/references/${targetId}/workspace/diff`}
+      onBack={() => navigate('/tasks')}
+      backLabel="Back to Tasks"
     />
   );
 }

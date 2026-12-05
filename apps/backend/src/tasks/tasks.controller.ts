@@ -129,6 +129,14 @@ export class TasksController {
     return this.referenceSolutions.getWorkspaceFileContent(referenceId, filePath);
   }
 
+  @Get('references/:id/workspace/diff')
+  getReferenceWorkspaceDiff(
+    @Param('id') referenceId: string,
+    @Query('path') filePath?: string,
+  ) {
+    return this.referenceSolutions.getWorkspaceFileDiff(referenceId, filePath);
+  }
+
   @Get('references/:id/workspace/file/raw')
   async getReferenceWorkspaceRawFile(
     @Param('id') referenceId: string,
@@ -164,6 +172,15 @@ export class TasksController {
   @Get('harbor-packages/:packageId')
   getPackage(@Param('packageId') packageId: string) {
     return this.harborPackages.getPackageDetails(packageId);
+  }
+
+  @Get('harbor-packages/:packageId/download')
+  async downloadPackage(@Param('packageId') packageId: string) {
+    const archive = await this.harborPackages.createPackageZip(packageId);
+    return new StreamableFile(archive.buffer, {
+      type: 'application/zip',
+      disposition: `attachment; filename="${archive.filename}"`,
+    });
   }
 
   @Get('harbor/runs')

@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -88,6 +89,38 @@ describe('HarborPackageService', () => {
       const list = await service.listPackages();
       expect(list).toHaveLength(1);
       expect(list[0].packageId).toBe('task-123-v1');
+
+      const zip = await service.createPackageZip('task-123-v1');
+      expect(zip.filename).toBe('task-123-v1.zip');
+      expect(zip.buffer.readUInt32LE(0)).toBe(0x04034b50);
+
+      const zipPath = path.join(tmpRoot, zip.filename);
+      const extractDir = path.join(tmpRoot, 'extracted');
+      fs.writeFileSync(zipPath, zip.buffer);
+      if (process.platform === 'win32') {
+        execFileSync('powershell', [
+          '-NoProfile',
+          '-Command',
+          `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${extractDir}' -Force`,
+        ]);
+      } else {
+        execFileSync('python3', [
+          '-c',
+          `import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])`,
+          zipPath,
+          extractDir,
+        ]);
+      }
+
+      expect(fs.existsSync(path.join(extractDir, 'instruction.md'))).toBe(true);
+      expect(fs.existsSync(path.join(extractDir, 'task.toml'))).toBe(true);
+      expect(fs.existsSync(path.join(extractDir, 'environment', 'Dockerfile'))).toBe(true);
+      expect(fs.readFileSync(path.join(extractDir, 'environment', 'Dockerfile'), 'utf8')).toContain('COPY repo/ /workspace/');
+      expect(fs.existsSync(path.join(extractDir, 'environment', 'repo', 'package.json'))).toBe(true);
+      expect(fs.existsSync(path.join(extractDir, 'environment', 'repo', 'src', 'index.ts'))).toBe(true);
+      expect(fs.existsSync(path.join(extractDir, 'solution', 'solve.sh'))).toBe(true);
+      expect(fs.existsSync(path.join(extractDir, 'tests', 'test.sh'))).toBe(true);
+      expect(fs.existsSync(path.join(extractDir, 'tests', 'files', 'src', 'new.test.ts'))).toBe(true);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

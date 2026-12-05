@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import Editor from '@monaco-editor/react';
+import Editor, { DiffEditor } from '@monaco-editor/react';
 import {
+  ArrowLeft,
   Check,
   Code2,
+  Columns2,
   Copy,
   Download,
   ExternalLink,
+  GitCompare,
   PanelLeftClose,
   PanelLeftOpen,
   RotateCcw,
+  Rows2,
   Sun,
   Moon,
   WrapText,
@@ -20,14 +24,26 @@ import {
   getFilePreviewKind,
   type FileTreeNode,
 } from './FileTreeHelpers';
+import { CopyPathButton } from './CopyPathButton';
+
+export type WorkspaceChange = {
+  path: string;
+  relativePath: string;
+  repositoryId: string;
+  repositoryName: string;
+  status: 'added' | 'modified' | 'deleted';
+};
 
 type IdeTab = {
   path: string;
   name: string;
   loading: boolean;
   error: string;
+  baselineContent?: string | null;
   originalContent: string | null;
   content: string | null;
+  changeStatus?: 'added' | 'modified' | 'deleted';
+  viewMode: 'code' | 'diff';
   binary: boolean;
   truncated: boolean;
   size: number;
@@ -98,9 +114,13 @@ export function InBrowserIdeModal({
   initialFilePath,
   fileEndpoint,
   rawFileEndpoint,
+  diffEndpoint,
+  changes,
   subtitleBadge,
   statusbarLabel,
   onClose,
+  onBack,
+  backLabel,
 }: {
   apiUrl?: string;
   analysisId?: string;
@@ -111,17 +131,24 @@ export function InBrowserIdeModal({
   initialFilePath?: string;
   fileEndpoint?: string;
   rawFileEndpoint?: string;
+  diffEndpoint?: string;
+  changes?: WorkspaceChange[];
   subtitleBadge?: string;
   statusbarLabel?: string;
   onClose?: () => void;
+  onBack?: () => void;
+  backLabel?: string;
 }) {
+  const hasChanges = Boolean(changes && changes.length > 0 && diffEndpoint);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState<'changes' | 'explorer'>(hasChanges ? 'changes' : 'explorer');
   const [fileQuery, setFileQuery] = useState('');
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
   const [tabs, setTabs] = useState<IdeTab[]>([]);
   const [activePath, setActivePath] = useState('');
   const [theme, setTheme] = useState<'vs-dark' | 'light'>('vs-dark');
   const [wordWrap, setWordWrap] = useState<'off' | 'on'>('off');
+  const [diffSideBySide, setDiffSideBySide] = useState(true);
   const [copied, setCopied] = useState(false);
 
   const resolvedFileEndpoint = fileEndpoint ?? `${apiUrl}/analyses/${analysisId}/file`;
@@ -129,18 +156,51 @@ export function InBrowserIdeModal({
   const badgeText = subtitleBadge ?? (commitSha ? commitSha.slice(0, 12) : 'workspace');
   const footerStatusText = statusbarLabel ?? (commitSha ? `Snapshot ${commitSha.slice(0, 8)} (local scratchpad)` : 'Workspace (local scratchpad)');
 
+  const changesByPath = useMemo(
+    () => new Map((changes ?? []).map(change => [change.path, change])),
+    [changes],
+  );
+
+  const filteredChanges = useMemo(() => {
+    const query = fileQuery.trim().toLowerCase();
+    if (!query) return changes ?? [];
+    return (changes ?? []).filter(
+      change =>
+        change.relativePath.toLowerCase().includes(query)
+        || change.path.toLowerCase().includes(query)
+        || change.repositoryName.toLowerCase().includes(query),
+    );
+  }, [changes, fileQuery]);
+
   const filteredTree = useMemo(
     () => filterFileTree(fileTree, fileQuery.trim().toLowerCase()),
     [fileTree, fileQuery],
   );
 
-  const openFile = (filePath: string) => {
+  const openFile = (filePath: string, preferDiff?: boolean) => {
+    const change = changesByPath.get(filePath);
+    const shouldOpenDiff = Boolean(diffEndpoint && (preferDiff ?? Boolean(change)));
     setActivePath(filePath);
+
+    const existing = tabs.find(tab => tab.path === filePath);
+    if (existing) {
+      if (preferDiff !== undefined && existing.baselineContent !== undefined) {
+        setTabs(current =>
+          current.map(tab =>
+            tab.path === filePath
+              ? { ...tab, viewMode: preferDiff ? 'diff' : 'code' }
+              : tab,
+          ),
+        );
+      }
+      return;
+    }
+
+    const name = filePath.split('/').pop() ?? filePath;
     setTabs(current => {
       if (current.some(tab => tab.path === filePath)) {
         return current;
       }
-      const name = filePath.split('/').pop() ?? filePath;
       return [
         ...current,
         {
@@ -148,8 +208,11 @@ export function InBrowserIdeModal({
           name,
           loading: true,
           error: '',
+          baselineContent: undefined,
           originalContent: null,
           content: null,
+          changeStatus: change?.status,
+          viewMode: shouldOpenDiff ? 'diff' : 'code',
           binary: false,
           truncated: false,
           size: 0,
@@ -157,8 +220,65 @@ export function InBrowserIdeModal({
       ];
     });
 
-    const existing = tabs.find(tab => tab.path === filePath);
-    if (existing) return;
+    if (shouldOpenDiff && diffEndpoint) {
+      fetch(`${diffEndpoint}?path=${encodeURIComponent(filePath)}`)
+        .then(async response => {
+          const text = await response.text();
+          if (!response.ok) {
+            let message = `Request failed (${response.status}).`;
+            try {
+              const parsed = text ? JSON.parse(text) : null;
+              if (parsed?.message) message = parsed.message;
+            } catch {
+              // ignore
+            }
+            throw new Error(message);
+          }
+          return JSON.parse(text) as {
+            path: string;
+            status: 'added' | 'modified' | 'deleted';
+            size: number;
+            truncated: boolean;
+            binary: boolean;
+            originalContent: string | null;
+            modifiedContent: string | null;
+          };
+        })
+        .then(result => {
+          setTabs(current =>
+            current.map(tab =>
+              tab.path === filePath
+                ? {
+                  ...tab,
+                  loading: false,
+                  error: '',
+                  baselineContent: result.originalContent,
+                  originalContent: result.modifiedContent,
+                  content: result.modifiedContent,
+                  changeStatus: result.status,
+                  binary: result.binary,
+                  truncated: result.truncated,
+                  size: result.size,
+                }
+                : tab,
+            ),
+          );
+        })
+        .catch(reason => {
+          setTabs(current =>
+            current.map(tab =>
+              tab.path === filePath
+                ? {
+                  ...tab,
+                  loading: false,
+                  error: reason instanceof Error ? reason.message : 'Could not load file diff.',
+                }
+                : tab,
+            ),
+          );
+        });
+      return;
+    }
 
     fetch(`${resolvedFileEndpoint}?path=${encodeURIComponent(filePath)}`)
       .then(async response => {
@@ -217,6 +337,10 @@ export function InBrowserIdeModal({
   useEffect(() => {
     if (initialFilePath) {
       openFile(initialFilePath);
+      return;
+    }
+    if (changes && changes.length > 0 && diffEndpoint) {
+      openFile(changes[0].path, true);
       return;
     }
     const findFirstFile = (nodes: FileTreeNode[]): string | undefined => {
@@ -303,6 +427,16 @@ export function InBrowserIdeModal({
       <div className={`ide-shell ${onClose ? '' : 'ide-fullwindow'} ${theme === 'light' ? 'ide-light' : ''}`}>
         <header className="ide-topbar">
           <div className="ide-topbar-left">
+            {onBack && (
+              <button
+                type="button"
+                className="ide-icon-btn"
+                onClick={onBack}
+                title={backLabel || 'Back'}
+              >
+                <ArrowLeft size={14} /> {backLabel || 'Back'}
+              </button>
+            )}
             <button
               type="button"
               className="ide-icon-btn"
@@ -329,6 +463,38 @@ export function InBrowserIdeModal({
             )}
           </div>
           <div className="ide-topbar-right">
+            {activeTab && activeTab.baselineContent !== undefined && !activeTab.binary && activePreviewKind === null && (
+              <>
+                <button
+                  type="button"
+                  className={`ide-action-btn ${activeTab.viewMode === 'diff' ? 'active' : ''}`}
+                  onClick={() => {
+                    setTabs(current =>
+                      current.map(tab =>
+                        tab.path === activeTab.path
+                          ? { ...tab, viewMode: tab.viewMode === 'diff' ? 'code' : 'diff' }
+                          : tab,
+                      ),
+                    );
+                  }}
+                  title={activeTab.viewMode === 'diff' ? 'Switch to code editor' : 'View git diff against pinned snapshot'}
+                >
+                  {activeTab.viewMode === 'diff' ? <Code2 size={14} /> : <GitCompare size={14} />}
+                  {activeTab.viewMode === 'diff' ? 'Code view' : 'Git diff'}
+                </button>
+                {activeTab.viewMode === 'diff' && (
+                  <button
+                    type="button"
+                    className="ide-action-btn"
+                    onClick={() => setDiffSideBySide(v => !v)}
+                    title={diffSideBySide ? 'Switch to inline diff' : 'Switch to side-by-side diff'}
+                  >
+                    {diffSideBySide ? <Rows2 size={14} /> : <Columns2 size={14} />}
+                    {diffSideBySide ? 'Inline' : 'Side-by-side'}
+                  </button>
+                )}
+              </>
+            )}
             {isModified && (
               <button type="button" className="ide-action-btn" onClick={resetActiveFile} title="Reset edits to snapshot">
                 <RotateCcw size={14} /> Reset
@@ -339,7 +505,7 @@ export function InBrowserIdeModal({
                 {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? 'Copied' : 'Copy'}
               </button>
             )}
-            {activeTab && (
+            {activeTab && activeTab.changeStatus !== 'deleted' && (
               <a href={rawUrl} download={activeTab.name} className="ide-action-btn" title="Download file">
                 <Download size={14} /> Download
               </a>
@@ -371,18 +537,71 @@ export function InBrowserIdeModal({
         <div className="ide-workspace">
           {sidebarOpen && (
             <aside className="ide-sidebar">
-              <div className="ide-sidebar-head">Explorer</div>
+              {hasChanges ? (
+                <div className="ide-sidebar-tabs" role="tablist" aria-label="Sidebar views">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sidebarTab === 'changes'}
+                    className={`ide-sidebar-tab ${sidebarTab === 'changes' ? 'active' : ''}`}
+                    onClick={() => setSidebarTab('changes')}
+                  >
+                    <GitCompare size={13} /> Changes ({changes?.length ?? 0})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sidebarTab === 'explorer'}
+                    className={`ide-sidebar-tab ${sidebarTab === 'explorer' ? 'active' : ''}`}
+                    onClick={() => setSidebarTab('explorer')}
+                  >
+                    Explorer
+                  </button>
+                </div>
+              ) : (
+                <div className="ide-sidebar-head">Explorer</div>
+              )}
               <div className="ide-sidebar-search">
                 <input
                   type="search"
-                  placeholder="Filter files…"
+                  placeholder={sidebarTab === 'changes' ? 'Filter changed files…' : 'Filter files…'}
                   value={fileQuery}
                   onChange={event => setFileQuery(event.target.value)}
                   aria-label="Filter IDE files"
                 />
               </div>
               <div className="ide-sidebar-tree" role="tree" aria-label="IDE file explorer">
-                {filteredTree.length ? (
+                {sidebarTab === 'changes' && hasChanges ? (
+                  filteredChanges.length ? (
+                    <div className="ide-changes-list">
+                      {filteredChanges.map(change => {
+                        const parts = change.relativePath.split('/');
+                        const fileName = parts.pop() ?? change.relativePath;
+                        const dirPath = parts.join('/');
+                        const statusLetter = change.status === 'added' ? 'A' : change.status === 'deleted' ? 'D' : 'M';
+                        return (
+                          <button
+                            key={change.path}
+                            type="button"
+                            className={`ide-change-item ${activePath === change.path ? 'selected' : ''}`}
+                            onClick={() => openFile(change.path, true)}
+                            title={`${change.repositoryName}: ${change.relativePath} (${change.status})`}
+                          >
+                            <div className="ide-change-main">
+                              <span className="ide-change-name">{fileName}</span>
+                              {dirPath && <span className="ide-change-dir">{dirPath}</span>}
+                            </div>
+                            <span className={`ide-change-badge ${change.status}`} aria-label={change.status}>
+                              {statusLetter}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="ide-empty-tree">No changed files match this filter.</div>
+                  )
+                ) : filteredTree.length ? (
                   <FileTreeRows
                     nodes={filteredTree}
                     depth={0}
@@ -418,6 +637,11 @@ export function InBrowserIdeModal({
                     title={tab.path}
                   >
                     <span className="ide-tab-name">{tab.name}</span>
+                    {tab.changeStatus && (
+                      <span className={`ide-change-badge ${tab.changeStatus}`} title={`Git ${tab.changeStatus}`}>
+                        {tab.changeStatus === 'added' ? 'A' : tab.changeStatus === 'deleted' ? 'D' : 'M'}
+                      </span>
+                    )}
                     {dirty && <span className="ide-tab-dirty" title="Modified in browser" />}
                     <button
                       type="button"
@@ -455,6 +679,26 @@ export function InBrowserIdeModal({
                     <Download size={14} /> Download file
                   </a>
                 </div>
+              ) : activeTab.viewMode === 'diff' ? (
+                <DiffEditor
+                  key={`diff-${activeTab.path}`}
+                  height="100%"
+                  original={activeTab.baselineContent ?? ''}
+                  modified={activeTab.content ?? ''}
+                  language={activeLanguage}
+                  theme={theme}
+                  keepCurrentOriginalModel={false}
+                  keepCurrentModifiedModel={false}
+                  options={{
+                    readOnly: true,
+                    renderSideBySide: diffSideBySide,
+                    minimap: { enabled: false },
+                    fontSize: 13,
+                    wordWrap,
+                    scrollBeyondLastLine: false,
+                    automaticLayout: true,
+                  }}
+                />
               ) : (
                 <Editor
                   height="100%"
@@ -484,7 +728,10 @@ export function InBrowserIdeModal({
         </div>
 
         <footer className="ide-statusbar">
-          <span>{activeTab ? activeTab.path : 'No file selected'}</span>
+          <div className="ide-statusbar-left">
+            <span>{activeTab ? activeTab.path : 'No file selected'}</span>
+            {activeTab && <CopyPathButton value={activeTab.path} className="ide-statusbar-copy" />}
+          </div>
           <div className="ide-statusbar-right">
             {activeTab && <span>{activeTab.size.toLocaleString()} bytes</span>}
             <span>{activeLanguage}</span>
