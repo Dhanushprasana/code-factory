@@ -43,6 +43,8 @@ import {
   getFilePreviewKind,
 } from './components/FileTreeHelpers';
 import { IdePage } from './components/IdePage';
+import { RepoAnalysisOverview, type OverviewFeatureArea } from './components/RepoAnalysisOverview';
+import { RepoModuleMap } from './components/RepoModuleMap';
 import { FileDetailPath } from './components/CopyPathButton';
 import {
   type ExtractedTestCaseItem,
@@ -96,16 +98,6 @@ const moreToolsNav: NavItem[] = [
 ];
 
 const apiUrl = 'http://127.0.0.1:4000/api/v1';
-
-function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  const totalSeconds = Math.round(ms / 1000);
-  if (totalSeconds < 60) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-}
 
 function renderInlineMarkdown(text: string): React.ReactNode {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -168,138 +160,7 @@ type AnalysisRecord = {
   contextError?: string | null;
 };
 
-type FeatureArea = {
-  id: string;
-  name: string;
-  path: string;
-  fileCount: number;
-  routeCount: number;
-  entityCount: number;
-  testFileCount: number;
-  testFiles: string[];
-  documented: boolean;
-};
-
-type ModuleConnection = {
-  source: string;
-  target: string;
-  calls: number;
-};
-
-function ModuleMapSvg({
-  areas,
-  connections,
-  selectedAreaId,
-  onSelect,
-}: {
-  areas: FeatureArea[];
-  connections: ModuleConnection[];
-  selectedAreaId: string;
-  onSelect: (id: string) => void;
-}) {
-  const degreeMap = new Map<string, number>();
-  for (const edge of connections) {
-    degreeMap.set(edge.source, (degreeMap.get(edge.source) ?? 0) + edge.calls);
-    degreeMap.set(edge.target, (degreeMap.get(edge.target) ?? 0) + edge.calls);
-  }
-  const ranked = [...areas]
-    .filter(area => area.fileCount > 1 || (degreeMap.get(area.id) ?? 0) > 0 || area.routeCount > 0 || area.entityCount > 0)
-    .sort((a, b) => {
-      const degDiff = (degreeMap.get(b.id) ?? 0) - (degreeMap.get(a.id) ?? 0);
-      if (degDiff !== 0) return degDiff;
-      return b.fileCount - a.fileCount;
-    });
-  const nodes = (ranked.length > 0 ? ranked : areas).slice(0, 18);
-  const positions = new Map(nodes.map((area, index) => [area.id, {
-    x: 28 + (index % 3) * 302,
-    y: 24 + Math.floor(index / 3) * 116,
-  }]));
-  const visibleConnections = connections.filter(edge => positions.has(edge.source) && positions.has(edge.target) && edge.source !== edge.target);
-  const connectedIds = new Set<string>();
-  if (selectedAreaId) {
-    connectedIds.add(selectedAreaId);
-    for (const edge of visibleConnections) {
-      if (edge.source === selectedAreaId) connectedIds.add(edge.target);
-      if (edge.target === selectedAreaId) connectedIds.add(edge.source);
-    }
-  }
-  const height = Math.max(180, Math.ceil(nodes.length / 3) * 116 + 36);
-  const shortenPath = (fullPath: string) => {
-    if (fullPath.length <= 36) return fullPath;
-    const parts = fullPath.split('/');
-    if (parts.length <= 2) return `…${fullPath.slice(-33)}`;
-    return `${parts[0]}/…/${parts.slice(-2).join('/')}`.slice(0, 36);
-  };
-  return <svg className="module-map-svg" viewBox={`0 0 940 ${height}`} role="img" aria-label="Repository module dependency map">
-    <defs>
-      <marker id="module-map-arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#9aa4b5" /></marker>
-      <marker id="module-map-arrow-out" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#4f46e5" /></marker>
-      <marker id="module-map-arrow-in" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#0d9488" /></marker>
-    </defs>
-    {visibleConnections.map(edge => {
-      const source = positions.get(edge.source)!;
-      const target = positions.get(edge.target)!;
-      const isOutgoing = Boolean(selectedAreaId) && edge.source === selectedAreaId;
-      const isIncoming = Boolean(selectedAreaId) && edge.target === selectedAreaId;
-      const isDimmed = Boolean(selectedAreaId) && !isOutgoing && !isIncoming;
-      const startX = source.x <= target.x ? source.x + 242 : source.x;
-      const endX = source.x <= target.x ? target.x - 6 : target.x + 248;
-      const startY = source.y + 38;
-      const endY = target.y + 38;
-      const midX = (startX + endX) / 2;
-      const midY = (startY + endY) / 2;
-      const ctrlOffset = source.y === target.y && Math.abs(source.x - target.x) > 350 ? -42 : 0;
-      const stroke = isOutgoing ? '#4f46e5' : isIncoming ? '#0d9488' : '#8692a7';
-      const marker = isOutgoing ? 'url(#module-map-arrow-out)' : isIncoming ? 'url(#module-map-arrow-in)' : 'url(#module-map-arrow)';
-      return <g key={`${edge.source}-${edge.target}`} style={{ opacity: isDimmed ? 0.14 : isOutgoing || isIncoming ? 1 : 0.6 }}>
-        <path
-          className="module-map-edge"
-          style={{ stroke, strokeWidth: isOutgoing || isIncoming ? 2.4 : 1.5 }}
-          d={`M ${startX} ${startY} Q ${midX} ${midY + ctrlOffset}, ${endX} ${endY}`}
-          markerEnd={marker}
-        />
-        {(isOutgoing || isIncoming || edge.calls > 1) && <g transform={`translate(${midX}, ${midY + ctrlOffset * 0.5})`}>
-          <rect x="-18" y="-9" width="36" height="18" rx="9" fill="#fff" stroke={stroke} strokeWidth="1" />
-          <text className="module-map-edge-label" x="0" y="3.5" style={{ fill: stroke, fontWeight: 600 }}>{edge.calls}</text>
-        </g>}
-      </g>;
-    })}
-    {nodes.map(area => {
-      const position = positions.get(area.id)!;
-      const isSelected = selectedAreaId === area.id;
-      const isRelated = !selectedAreaId || connectedIds.has(area.id);
-      const linkCount = degreeMap.get(area.id) ?? 0;
-      const metricsParts = [
-        `${area.fileCount} files`,
-        area.testFileCount > 0 ? `${area.testFileCount} tests` : null,
-        area.routeCount > 0 ? `${area.routeCount} routes` : null,
-        area.entityCount > 0 ? `${area.entityCount} entities` : null,
-        linkCount > 0 ? `${linkCount} links` : null,
-      ].filter(Boolean).join(' · ');
-      return <g
-        key={area.id}
-        className={`module-map-node ${isSelected ? 'selected' : ''}`}
-        style={{ opacity: isRelated ? 1 : 0.45 }}
-        transform={`translate(${position.x},${position.y})`}
-        role="button"
-        tabIndex={0}
-        aria-label={`${area.path} module, ${area.fileCount} files`}
-        onClick={() => onSelect(area.id)}
-        onKeyDown={event => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            onSelect(area.id);
-          }
-        }}
-      >
-        <rect width="242" height="76" rx="8" />
-        <text className="module-map-title" x="13" y="23">{area.name.length > 26 ? `${area.name.slice(0, 23)}…` : area.name}</text>
-        <text className="module-map-meta" x="13" y="40" style={{ fill: '#475467' }}>{shortenPath(area.path)}</text>
-        <text className="module-map-meta" x="13" y="58">{metricsParts}</text>
-      </g>;
-    })}
-  </svg>;
-}
+type FeatureArea = OverviewFeatureArea;
 
 function Shell() {
   const { pathname } = useLocation();
@@ -461,7 +322,7 @@ function PageHeader({ title, action }: { title: string; action?: React.ReactNode
 }
 
 function Overview() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { setProjectId } = useProject();
   const [dashboard, setDashboard] = useState<{ totalProjects: number; repositoriesConnected: number } | null>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -524,7 +385,7 @@ function ProjectRow({ name, repos, status, onClick }: { name: string; repos: str
 }
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { projects, projectId, setProjectId, projectsError, refreshProjects } = useProject();
   const [components, setComponents] = useState<any[]>([]);
   const [repoModal, setRepoModal] = useState(false);
@@ -633,7 +494,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
 }
 
 function AnalysisPage() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { analysisId } = useParams();
   const [searchParams] = useSearchParams();
   const { projectId, setProjectId, projectsError } = useProject();
@@ -729,6 +590,24 @@ function AnalysisPage() {
       setProjectId(paramProjectId);
     }
   }, [searchParams, setProjectId]);
+
+  const prevProjectIdRef = useRef(projectId);
+  useEffect(() => {
+    const prev = prevProjectIdRef.current;
+    prevProjectIdRef.current = projectId;
+    if (prev && prev !== projectId && analysisId) {
+      setAnalysis(null);
+      navigate('/analysis', { replace: true });
+    }
+  }, [projectId, analysisId, navigate]);
+
+  useEffect(() => {
+    if (!projectId || !analysisId || !analysis || analysis.id !== analysisId || associations.length === 0) return;
+    if (!associations.some(item => item.repositoryId === analysis.repositoryId)) {
+      setAnalysis(null);
+      navigate('/analysis', { replace: true });
+    }
+  }, [projectId, analysisId, analysis, associations, navigate]);
 
   useEffect(() => {
     if (projectsError) setError(projectsError);
@@ -980,7 +859,6 @@ function AnalysisPage() {
       documented: true,
     }));
   }, [modules, directoryTree, apiRoutes, databaseEntities, testFiles, features]);
-  const selectedArea = featureAreas.find(area => area.id === selectedAreaId) ?? featureAreas[0];
   const selectedTreeNode = findFileTreeNode(fileTree, selectedFilePath);
   const selectedRoutes = selectedTreeNode?.type === 'file' ? apiRoutes.filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedEntities = selectedTreeNode?.type === 'file' ? databaseEntities.filter((item: any) => item.file_path === selectedFilePath) : [];
@@ -991,27 +869,26 @@ function AnalysisPage() {
     : analysisView === 'tests'
       ? selectedTestFilePath
       : '';
-  const moduleConnections = useMemo<ModuleConnection[]>(() => {
-    const nodeById = new Map((graph?.nodes ?? []).map((node: any) => [node.id, node]));
-    const moduleForFile = (filePath?: string) => {
-      if (!filePath) return undefined;
-      return modules
-        .filter((module: any) => filePath === module.path || filePath.startsWith(`${module.path}/`))
-        .sort((left: any, right: any) => right.path.length - left.path.length)[0]?.path as string | undefined;
-    };
-    const counts = new Map<string, ModuleConnection>();
-    for (const edge of graph?.edges ?? []) {
-      if (edge.type !== 'calls') continue;
-      const sourceModule = moduleForFile(nodeById.get(edge.source)?.file_path);
-      const targetModule = moduleForFile(nodeById.get(edge.target)?.file_path);
-      if (!sourceModule || !targetModule || sourceModule === targetModule) continue;
-      const key = `${sourceModule}\u0000${targetModule}`;
-      const current = counts.get(key) ?? { source: sourceModule, target: targetModule, calls: 0 };
-      current.calls += 1;
-      counts.set(key, current);
-    }
-    return [...counts.values()];
-  }, [graph, modules]);
+  const openPathInStructure = (targetPath: string) => {
+    const parts = targetPath.split('/').filter(Boolean);
+    setExpandedPaths(prev => {
+      const next = new Set(prev);
+      for (let i = 1; i < parts.length; i += 1) {
+        next.add(parts.slice(0, i).join('/'));
+      }
+      return next;
+    });
+    setSelectedFilePath(targetPath);
+    setAnalysisView('structure');
+  };
+  const openTestFile = (filePath: string) => {
+    setSelectedTestFilePath(filePath);
+    setAnalysisView('tests');
+  };
+  const openModuleInMap = (moduleId: string) => {
+    setSelectedAreaId(moduleId);
+    setAnalysisView('modules');
+  };
 
   useEffect(() => {
     if (featureAreas.length && !featureAreas.some(area => area.id === selectedAreaId)) {
@@ -1166,15 +1043,15 @@ function AnalysisPage() {
             <div className="history-menu-wrap" ref={historyMenuRef}>
               <button
                 type="button"
-                className={`icon-button history-trigger ${historyOpen ? 'active' : ''}`}
+                className={`secondary-button ${historyOpen ? 'active' : ''}`}
                 onClick={() => setHistoryOpen(open => !open)}
                 aria-label="Analysis history"
                 aria-expanded={historyOpen}
                 aria-haspopup="menu"
                 title="Analysis history"
               >
-                <History size={16} />
-                {repositoryId && history.length > 0 && <span className="history-count-badge">{history.length}</span>}
+                <History size={15} />
+                <span>Analysis history{repositoryId ? ` (${history.length})` : ''}</span>
               </button>
               {historyOpen && (
                 <div className="history-menu" role="menu" aria-label="Analysis history">
@@ -1220,11 +1097,94 @@ function AnalysisPage() {
       <section className="panel analysis-controls">
         <div className="panel-head"><div><h2>Select a project repository</h2></div></div>
         <div className="analysis-selectors">
-          <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
+          <label>Repository<select value={repositoryId} onChange={event => {
+            const nextRepoId = event.target.value;
+            setRepositoryId(nextRepoId);
+            if (analysisId && analysis && analysis.repositoryId !== nextRepoId) {
+              setAnalysis(null);
+              navigate('/analysis', { replace: true });
+            }
+          }} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
           <button className="primary-button" onClick={openAnalyzeModal} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
       </section>
+
+      {!analysis && (
+        <section className="panel" style={{ marginBottom: 14 }}>
+          <div className="panel-head">
+            <div>
+              <h2><History size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />Analysis history</h2>
+            </div>
+            <span className="form-hint" style={{ margin: 0 }}>
+              {repositoryId
+                ? `${history.length} ${history.length === 1 ? 'run' : 'runs'}`
+                : 'No repository selected'}
+            </span>
+          </div>
+          {!repositoryId ? (
+            <div className="empty-state compact">Select a repository above to view its analysis history.</div>
+          ) : history.length === 0 ? (
+            <div className="empty-state compact">
+              No analysis runs yet for this repository. Click <strong>Analyze snapshot</strong> to start one.
+            </div>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="agent-results-table">
+                <thead>
+                  <tr>
+                    <th>RUN TIME</th>
+                    <th>REPOSITORY & COMMIT</th>
+                    <th>ANALYZER</th>
+                    <th>REGRESSION</th>
+                    <th>STATUS</th>
+                    <th style={{ textAlign: 'right' }}>ACTION</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map(item => {
+                    const statusClass = item.status === 'completed'
+                      ? 'green'
+                      : item.status === 'failed'
+                        ? 'red'
+                        : 'amber';
+                    const regClass = item.regressionStatus === 'passed'
+                      ? 'green'
+                      : item.regressionStatus === 'failed'
+                        ? 'red'
+                        : item.regressionStatus
+                          ? 'amber'
+                          : 'gray';
+                    return (
+                      <tr
+                        key={item.id}
+                        onClick={() => navigate(`/analysis/${item.id}`)}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <td><strong>{new Date(item.createdAt).toLocaleString()}</strong></td>
+                        <td>
+                          <div>{item.repository?.fullName || selectedAssociation?.repository.fullName || 'Repository'}</div>
+                          <code style={{ fontSize: 11, color: '#667085' }}>{item.commitSha.slice(0, 12)}</code>
+                        </td>
+                        <td><code>{item.analyzerVersion}</code></td>
+                        <td>
+                          {item.regressionStatus ? (
+                            <span className={`status ${regClass}`}>{item.regressionStatus}</span>
+                          ) : '—'}
+                        </td>
+                        <td><span className={`status ${statusClass}`}>{item.status}</span></td>
+                        <td style={{ textAlign: 'right' }}>
+                          <span className="secondary-button">Open report</span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {analysis && <section className="analysis-report">
         <div className="analysis-repository-banner">
@@ -1301,65 +1261,26 @@ function AnalysisPage() {
                 >{label}{typeof count === 'number' && <span>{count}</span>}</button>)}
               </div>
 
-              {analysisView === 'overview' && <div id="analysis-panel-overview" role="tabpanel" aria-labelledby="analysis-tab-overview" className="analysis-view-grid">
-                <section className="panel analysis-card analysis-card-wide">
-                  <div className="panel-head"><div><h2>What this repository is about</h2></div><span className="status gray">{repositoryProfile?.repository_kind ?? 'Commit pinned'}</span></div>
-                  <div className="analysis-card-body">
-                    <p className="analysis-summary-copy analysis-summary-markdown">{renderInlineMarkdown(aiRepositoryOverview || repositoryProfile?.about || 'This report is grounded in the selected snapshot. Browse existing features, detected source areas, repository files, and statically resolved module calls in the tabs above.')}</p>
-                    <div className="tag-list">
-                      {repositoryProfile?.primary_language && <span className="analysis-tag">Primary: {repositoryProfile.primary_language}</span>}
-                      {repositoryProfile?.license && <span className="analysis-tag">License: {repositoryProfile.license}</span>}
-                      {(nicheDetails?.architecture_patterns ?? []).map((pattern: string) => <span className="analysis-tag" key={pattern}>{pattern}</span>)}
-                      {(repositoryProfile?.keywords ?? []).map((kw: string) => <span className="analysis-tag" key={kw}>{kw}</span>)}
-                    </div>
-                  </div>
-                </section>
-                <section className="panel analysis-card">
-                  <div className="panel-head"><div><h2>Architecture at a glance</h2></div><span className="status gray">Commit pinned</span></div>
-                  <div className="analysis-card-body">
-                    <p className="analysis-summary-copy">This report is grounded in the selected snapshot. Browse detected source areas, repository files, and statically resolved module calls in the tabs above.</p>
-                    <div className="analysis-overview-metrics">
-                      <div><b>{featureAreas.length}</b><span>source areas</span></div>
-                      <div><b>{testFiles.length}</b><span>test files</span></div>
-                      <div><b>{summary.database_entity_count ?? databaseEntities.length}</b><span>database entities</span></div>
-                      <div><b>{summary.api_route_count ?? apiRoutes.length}</b><span>API routes</span></div>
-                    </div>
-                    <h3>Entry points</h3>
-                    <div className="tag-list">{(summary.entry_points ?? []).map((item: string) => <code className="analysis-tag" key={item}>{item}</code>)}</div>
-                    <h3>README sections</h3>
-                    {features.length ? <div className="tag-list">{features.slice(0, 18).map((item: any, index: number) => <span className="analysis-tag" key={`${item.name ?? item}-${index}`}>{item.name ?? item}</span>)}</div> : <p>No README headings were detected.</p>}
-                  </div>
-                </section>
-                <section className="panel analysis-card">
-                  <div className="panel-head"><div><h2>Detected stack</h2></div></div>
-                  <div className="analysis-card-body">
-                    <h3>Languages</h3><div className="tag-list">{(summary.language ?? []).map((language: string) => {
-                      const count = summary.language_file_counts?.[language];
-                      return <span className="analysis-tag" key={language}>{language}{count ? ` · ${count} ${count === 1 ? 'file' : 'files'}` : ''}</span>;
-                    })}</div>
-                    <h3>Frameworks and data</h3><div className="tag-list">{[...(summary.frameworks ?? []), ...(summary.database ?? []), ...(summary.orm ?? [])].map((item: string) => <span className="analysis-tag" key={item}>{item}</span>)}</div>
-                    <h3>Package managers</h3><p>{(summary.package_managers ?? []).join(', ') || 'Not detected'}</p>
-                    <h3>Build and test commands</h3><p><strong>Build:</strong> {(summary.build_commands ?? []).join(', ') || 'Not detected'}</p><p><strong>Test:</strong> {(summary.test_commands ?? []).join(', ') || 'Not detected'}</p>
-                  </div>
-                </section>
-                <section className="panel analysis-card">
-                  <div className="panel-head"><div><h2>Dependencies</h2></div><span>{dependencies.length} shown</span></div>
-                  <div className="analysis-table">
-                    {dependencies.length ? dependencies.map((item: any) => <div className="analysis-table-row" key={`${item.ecosystem}-${item.name}`}><strong>{item.name}</strong><code>{item.version}</code><span>{item.ecosystem}</span></div>) : <div className="empty-state compact">No supported dependency manifests found.</div>}
-                  </div>
-                </section>
-                <section className="panel analysis-card">
-                  <div className="panel-head"><div><h2>Detected interfaces</h2></div><span>{apiRoutes.length + databaseEntities.length} details shown</span></div>
-                  <div className="analysis-card-body">
-                    <h3>API routes ({summary.api_route_count ?? apiRoutes.length})</h3>
-                    {apiRoutes.slice(0, 12).map((route: any, index: number) => <div className="analysis-reference" key={`${route.file_path}-${route.line}-${index}`}><strong>{route.method} {route.path}</strong><code>{route.file_path}:{route.line}</code></div>)}
-                    {!apiRoutes.length && <p>No route declarations were detected.</p>}
-                    <h3>Database entities ({summary.database_entity_count ?? databaseEntities.length})</h3>
-                    {databaseEntities.slice(0, 12).map((entity: any, index: number) => <div className="analysis-reference" key={`${entity.file_path}-${entity.line}-${index}`}><strong>{entity.name}</strong><code>{entity.file_path}:{entity.line}</code></div>)}
-                    {!databaseEntities.length && <p>No entity declarations were detected.</p>}
-                    <p className="analysis-hint">Route and entity lists are bounded; see analyzer notes for truncation details.</p>
-                  </div>
-                </section>
+              {analysisView === 'overview' && <>
+                <RepoAnalysisOverview
+                  summary={summary}
+                  report={report}
+                  repositoryProfile={repositoryProfile}
+                  nicheDetails={nicheDetails}
+                  aiRepositoryOverview={aiRepositoryOverview}
+                  featureAreas={featureAreas}
+                  activeExistingFeatures={activeExistingFeatures}
+                  features={features}
+                  dependencies={dependencies}
+                  apiRoutes={apiRoutes}
+                  databaseEntities={databaseEntities}
+                  testFiles={testFiles}
+                  renderInlineMarkdown={renderInlineMarkdown}
+                  onSwitchTab={setAnalysisView}
+                  onOpenFile={openPathInStructure}
+                  onOpenModule={openModuleInMap}
+                />
+                <div className="analysis-view-grid" style={{ marginTop: 14 }}>
                 <section className="panel analysis-card analysis-card-wide">
                   <div className="panel-head">
                     <div><h2>Test files and baseline regression</h2></div>
@@ -1435,7 +1356,8 @@ function AnalysisPage() {
                     </details>}
                   </div>
                 </section>
-              </div>}
+                </div>
+              </>}
 
               {analysisView === 'existing_features' && <section id="analysis-panel-existing_features" role="tabpanel" aria-labelledby="analysis-tab-existing_features" className="analysis-feature-view">
                 <div className="analysis-view-intro">
@@ -1743,50 +1665,19 @@ function AnalysisPage() {
                 </div> : <div className="empty-state compact">No test files were detected in this repository snapshot.</div>}
               </section>}
 
-              {analysisView === 'modules' && <section id="analysis-panel-modules" role="tabpanel" aria-labelledby="analysis-tab-modules" className="analysis-module-view">
-                <div className="analysis-view-intro">
-                  <div><h2>Module map</h2><p>Directed edges show cross-module calls that the static parser could resolve. Missing edges do not imply that modules are unrelated.</p></div>
-                  <span className="status gray">{featureAreas.length} areas · {moduleConnections.length} cross-module links</span>
-                </div>
-                <div className="module-map-layout">
-                  <div className="panel module-map-canvas">
-                    {featureAreas.length
-                      ? <ModuleMapSvg areas={featureAreas} connections={moduleConnections} selectedAreaId={selectedArea?.id ?? ''} onSelect={setSelectedAreaId} />
-                      : <div className="empty-state compact">No modules or README areas are available for this snapshot.</div>}
-                    {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the file structure tab to browse all folders.</p>}
-                    {!moduleConnections.length && <p className="analysis-hint">No cross-module calls were statically resolved for this snapshot.</p>}
-                    <div className="module-map-legend">
-                      <span><i style={{ borderColor: '#4f46e5' }} />Outgoing calls (from selected)</span>
-                      <span><i style={{ borderColor: '#0d9488' }} />Incoming callers (to selected)</span>
-                      <span><i />Other cross-module calls</span>
-                    </div>
-                  </div>
-                  <aside className="panel module-map-details">
-                    {selectedArea ? <>
-                      <span className="status gray">{selectedArea.documented ? 'README heading' : 'Source module'}</span>
-                      <h3>{selectedArea.name}</h3>
-                      <code>{selectedArea.path}</code>
-                      <div className="module-detail-metrics"><span><b>{selectedArea.fileCount}</b> files</span><span><b>{selectedArea.testFileCount}</b> tests</span><span><b>{selectedArea.routeCount}</b> routes</span></div>
-                      <h4>Resolved relationships</h4>
-                      {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => {
-                        const peerId = edge.source === selectedArea.id ? edge.target : edge.source;
-                        const isOut = edge.source === selectedArea.id;
-                        return <button
-                          type="button"
-                          className="analysis-reference"
-                          key={`${edge.source}-${edge.target}`}
-                          onClick={() => setSelectedAreaId(peerId)}
-                          style={{ width: '100%', textAlign: 'left', background: 'transparent', border: 'none', cursor: 'pointer', padding: '6px 0' }}
-                        >
-                          <strong style={{ color: isOut ? '#4f46e5' : '#0d9488' }}>{isOut ? 'Calls →' : '← Called by'}</strong>
-                          <code>{peerId} · {edge.calls} calls</code>
-                        </button>;
-                      })}
-                      {!moduleConnections.some(edge => edge.source === selectedArea.id || edge.target === selectedArea.id) && <p>No cross-module call edge was resolved for this area.</p>}
-                    </> : <p>Select a module node to inspect its evidence.</p>}
-                  </aside>
-                </div>
-              </section>}
+              {analysisView === 'modules' && (
+                <RepoModuleMap
+                  areas={featureAreas}
+                  graph={graph}
+                  directoryTree={directoryTree}
+                  apiRoutes={apiRoutes}
+                  databaseEntities={databaseEntities}
+                  selectedAreaId={selectedAreaId}
+                  onSelectArea={setSelectedAreaId}
+                  onOpenFile={openPathInStructure}
+                  onOpenTestFile={openTestFile}
+                />
+              )}
             </>}
       </section>}
 
@@ -2867,7 +2758,7 @@ const taskCategories = [
 ] as const;
 
 function TaskGeneratorPage() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { projectId, projectsError } = useProject();
   const [components, setComponents] = useState<TaskContextComponent[]>([]);
   const [selectedAnalysisIds, setSelectedAnalysisIds] = useState<string[]>([]);
@@ -3291,7 +3182,7 @@ function TaskGeneratorPage() {
 }
 
 function TaskLibraryPage() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { taskId } = useParams();
   const { projects, projectId, projectsError } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
@@ -4018,6 +3909,27 @@ function TaskLibraryPage() {
   </div>;
 }
 
+type SplitTestCounts = {
+  featurePassed: number;
+  featureTotal: number;
+  regressionPassed: number;
+  regressionTotal: number;
+};
+
+function summarizeSplitTests(payload: {
+  newFeatureTestCases?: Array<{ result?: string }>;
+  regressionTestCases?: Array<{ result?: string }>;
+}): SplitTestCounts {
+  const feat = Array.isArray(payload.newFeatureTestCases) ? payload.newFeatureTestCases : [];
+  const reg = Array.isArray(payload.regressionTestCases) ? payload.regressionTestCases : [];
+  return {
+    featurePassed: feat.filter(item => item.result === 'passed').length,
+    featureTotal: feat.length,
+    regressionPassed: reg.filter(item => item.result === 'passed').length,
+    regressionTotal: reg.length,
+  };
+}
+
 function BenchmarksPage() {
   type Agent = {
     id: string;
@@ -4035,66 +3947,21 @@ function BenchmarksPage() {
     projectName?: string | null;
     repositoryNames?: string[];
   };
-  type BenchmarkAssignment = {
-    id: string;
-    status: string;
-    referenceId: string;
-    agent: Agent;
-    executions: Array<{
-      id: string;
-      status: string;
-      adapterType: string;
-      startedAt: string | null;
-      completedAt: string | null;
-      errorMessage: string | null;
-      executionLog?: string | null;
-      metadata: Record<string, any>;
-      submissions: Array<{
-        id: string;
-        status: string;
-        patchValid: boolean;
-        metadata: Record<string, any>;
-        evaluations: Array<{
-          id: string;
-          status: string;
-          totalScore: number | null;
-          metrics: Record<string, any>;
-          testResults: Array<Record<string, any>>;
-          errorMessage: string | null;
-        }>;
-      }>;
-    }>;
-  };
-  type Benchmark = {
-    taskId: string;
-    taskVersion: number;
-    assignments: BenchmarkAssignment[];
-  };
-
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = searchParams.get('tab') === 'harbor' ? 'harbor' : 'benchmark';
-  const setActiveTab = (tab: 'benchmark' | 'harbor') => {
-    setSearchParams(tab === 'harbor' ? { tab: 'harbor' } : {});
-  };
   const { projects, projectId } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [taskId, setTaskId] = useState('');
-  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
-  const [benchmark, setBenchmark] = useState<Benchmark | null>(null);
   const [harborPackages, setHarborPackages] = useState<HarborPackageItem[]>([]);
   const [harborRuns, setHarborRuns] = useState<HarborRunEntry[]>([]);
   const [selectedHarborAgentIds, setSelectedHarborAgentIds] = useState<string[]>([]);
   const [selectedHarborPackageIds, setSelectedHarborPackageIds] = useState<string[]>([]);
   const [harborBusy, setHarborBusy] = useState(false);
-  const [liveExecutionLogs, setLiveExecutionLogs] = useState<Record<string, string>>({});
+  const [harborTestCounts, setHarborTestCounts] = useState<Record<string, SplitTestCounts>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    const tasksUrl = projectId ? `${apiUrl}/projects/${projectId}/tasks` : `${apiUrl}/tasks`;
+    const tasksUrl = projectId ? `${apiUrl}/tasks?projectId=${encodeURIComponent(projectId)}` : `${apiUrl}/tasks`;
     Promise.all([
       request<SavedTask[]>(tasksUrl).catch(() => []),
       request<Agent[]>(`${apiUrl}/agents`).catch(() => []),
@@ -4102,12 +3969,14 @@ function BenchmarksPage() {
       request<HarborRunEntry[]>(`${apiUrl}/harbor/runs`).catch(() => []),
     ]).then(([taskItems, agentItems, pkgItems, runItems]) => {
       setTasks(taskItems);
-      setTaskId(current => (current && taskItems.some(item => item.id === current) ? current : ''));
       setAgents(agentItems);
       setHarborPackages(pkgItems);
       setHarborRuns(runItems);
       setSelectedHarborAgentIds(prev => (prev.length ? prev : agentItems.filter(a => a.status === 'ready').map(a => a.id)));
-      setSelectedHarborPackageIds(prev => (prev.length ? prev : pkgItems.map(p => p.packageId)));
+      const scopedPkgs = projectId
+        ? pkgItems.filter(p => p.projectId === projectId || taskItems.some(t => t.id === p.taskId))
+        : pkgItems;
+      setSelectedHarborPackageIds(scopedPkgs.map(p => p.packageId));
     });
   }, [projectId]);
 
@@ -4122,99 +3991,32 @@ function BenchmarksPage() {
   }, [harborRuns]);
 
   useEffect(() => {
-    if (!taskId) {
-      setBenchmark(null);
-      setLiveExecutionLogs({});
-      return;
-    }
-    setLiveExecutionLogs({});
-    request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
-      .then(setBenchmark)
-      .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load benchmark.'));
-  }, [taskId]);
-
-  useEffect(() => {
-    if (!taskId) return;
-    if (!benchmark?.assignments?.some(assignment =>
-      assignment.executions?.some(execution => {
-        const evaluation = execution.submissions?.[0]?.evaluations?.[0];
-        return execution.status === 'queued'
-          || execution.status === 'running'
-          || evaluation?.status === 'queued'
-          || evaluation?.status === 'running';
-      }))) return;
-    const timer = window.setInterval(() => {
-      request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`)
-        .then(setBenchmark)
-        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh benchmark.'));
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [taskId, benchmark]);
-
-  useEffect(() => {
-    const activeIds = (benchmark?.assignments ?? [])
-      .map(assignment => assignment.executions?.[0])
-      .filter((execution): execution is NonNullable<typeof execution> =>
-        Boolean(execution && (execution.status === 'queued' || execution.status === 'running')),
-      )
-      .map(execution => execution.id);
-    if (activeIds.length === 0) return;
+    const completedRuns = harborRuns.filter(
+      run => (run.status === 'passed' || run.status === 'failed') && !harborTestCounts[run.jobId],
+    );
+    if (!completedRuns.length) return;
     let cancelled = false;
-    const pollLogs = () => {
-      Promise.all(
-        activeIds.map(id =>
-          request<{ executionId: string; logs: string }>(`${apiUrl}/executions/${id}/logs`)
-            .then(payload => ({ id, logs: payload.logs || '' }))
-            .catch(() => null),
-        ),
-      ).then(results => {
-        if (cancelled) return;
-        setLiveExecutionLogs(previous => {
-          const next = { ...previous };
-          for (const item of results) {
-            if (item && item.logs) {
-              next[item.id] = item.logs;
-            }
-          }
-          return next;
-        });
+    Promise.all(
+      completedRuns.map(run =>
+        request<{
+          newFeatureTestCases?: Array<{ result?: string }>;
+          regressionTestCases?: Array<{ result?: string }>;
+        }>(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`)
+          .then(payload => ({ key: run.jobId, counts: summarizeSplitTests(payload) }))
+          .catch(() => null),
+      ),
+    ).then(results => {
+      if (cancelled) return;
+      setHarborTestCounts(prev => {
+        const next = { ...prev };
+        for (const item of results) {
+          if (item) next[item.key] = item.counts;
+        }
+        return next;
       });
-    };
-    pollLogs();
-    const timer = window.setInterval(pollLogs, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [benchmark]);
-
-  const executeAgents = async () => {
-    if (!taskId || selectedAgentIds.length === 0) {
-      setError('Select a task and at least one agent.');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    setNotice('');
-    try {
-      await request(`${apiUrl}/tasks/${taskId}/agents/execute`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ agentIds: selectedAgentIds }),
-      });
-      const updated = await request<Benchmark>(`${apiUrl}/tasks/${taskId}/benchmark`);
-      setBenchmark(updated);
-      setNotice(
-        selectedAgentIds.length === 1
-          ? '1 isolated agent execution was queued.'
-          : `${selectedAgentIds.length} isolated agent executions were queued.`,
-      );
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not start agent benchmark.');
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
+    return () => { cancelled = true; };
+  }, [harborRuns]);
 
   const executeHarbor = async () => {
     if (selectedHarborAgentIds.length === 0 || selectedHarborPackageIds.length === 0) {
@@ -4252,7 +4054,33 @@ function BenchmarksPage() {
     label: agent.name,
     sublabel: agent.modelName,
   }));
-  const harborPackageOptions = harborPackages.map(pkg => ({
+  const projectTaskIds = useMemo(() => new Set(tasks.map(t => t.id)), [tasks]);
+  const harborPackageById = useMemo(
+    () => new Map(harborPackages.map(pkg => [pkg.packageId, pkg])),
+    [harborPackages],
+  );
+  const scopedHarborPackages = useMemo(() => {
+    if (!projectId) return harborPackages;
+    return harborPackages.filter(
+      pkg => pkg.projectId === projectId || projectTaskIds.has(pkg.taskId),
+    );
+  }, [harborPackages, projectId, projectTaskIds]);
+  const scopedHarborRuns = useMemo(() => {
+    if (!projectId) return harborRuns;
+    return harborRuns.filter(run => {
+      if (!run.packageId) return false;
+      const pkg = harborPackageById.get(run.packageId);
+      if (pkg) return pkg.projectId === projectId || projectTaskIds.has(pkg.taskId);
+      const inferredTaskId = run.packageId.replace(/-v\d+$/, '');
+      return projectTaskIds.has(inferredTaskId);
+    });
+  }, [harborRuns, projectId, harborPackageById, projectTaskIds]);
+
+  const activeProjectName = projectId
+    ? (projects.find(p => p.id === projectId)?.name ?? 'Selected project')
+    : 'All projects';
+
+  const harborPackageOptions = scopedHarborPackages.map(pkg => ({
     value: pkg.packageId,
     label: pkg.title,
     sublabel: pkg.packageId,
@@ -4269,40 +4097,14 @@ function BenchmarksPage() {
     {error && <div className="inline-notice error" role="alert">{error}</div>}
     {notice && <div className="inline-notice" role="status">{notice}</div>}
 
-    <div className="filter-bar" style={{ marginBottom: 12 }}>
-      <div className="filter-pills" role="tablist" aria-label="Benchmark execution mode">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'benchmark'}
-          className={`pill-button ${activeTab === 'benchmark' ? 'active' : ''}`}
-          onClick={() => setActiveTab('benchmark')}
-        >
-          Task Benchmark (Validation Runner)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'harbor'}
-          className={`pill-button ${activeTab === 'harbor' ? 'active' : ''}`}
-          onClick={() => setActiveTab('harbor')}
-        >
-          <Boxes size={14} style={{ verticalAlign: 'text-bottom', marginRight: 5 }} />
-          Harbor Evaluation ({harborRuns.length})
-        </button>
-      </div>
-    </div>
-
-    {activeTab === 'harbor' ? (
-      <>
-        <section className="panel benchmark-controls">
+    <section className="panel benchmark-controls">
           <div className="field-grid">
             <MultiSelectDropdown
               label="Harbor packages"
               options={harborPackageOptions}
               selectedValues={selectedHarborPackageIds}
               onChange={setSelectedHarborPackageIds}
-              allOptionLabel={`All Finalized Packages (${harborPackages.length})`}
+              allOptionLabel={`All Finalized Packages (${scopedHarborPackages.length})`}
               placeholder="Select packages"
               pluralNoun="packages"
             />
@@ -4327,235 +4129,117 @@ function BenchmarksPage() {
           </div>
         </section>
 
-        {!harborRuns.length && (
+        {!scopedHarborRuns.length ? (
           <div className="empty-state compact">
-            Select agents and finalized Harbor packages to execute and compare Harbor runs.
+            {projectId
+              ? `No Harbor runs yet for ${activeProjectName}.`
+              : 'Select agents and finalized Harbor packages to execute and compare Harbor runs.'}
           </div>
-        )}
-
-        {harborRuns.map(run => {
-          const canOpenIde = run.status !== 'queued' && run.status !== 'running';
-          const statusClass = run.status === 'passed'
-            ? 'green'
-            : run.status === 'failed'
-              ? 'red'
-              : run.status === 'running' || run.status === 'queued'
-                ? 'amber'
-                : 'gray';
-          return (
-            <section
-              className="panel benchmark-agent-card"
-              key={run.id}
-              onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
-              style={{ cursor: 'pointer' }}
-            >
-              <div className="panel-head">
-                <div>
-                  <h2>{run.agentName}</h2>
+        ) : (
+          scopedHarborRuns.map(run => {
+            const counts = harborTestCounts[run.jobId];
+            const isRunning = run.status === 'running' || run.status === 'queued';
+            const canOpenIde = !isRunning;
+            const statusClass = run.status === 'passed'
+              ? 'green'
+              : run.status === 'failed'
+                ? 'red'
+                : isRunning
+                  ? 'amber'
+                  : 'gray';
+            return (
+              <section
+                className="panel benchmark-agent-card"
+                key={run.id}
+                onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
+                style={{ cursor: 'pointer' }}
+              >
+                <div className="panel-head">
+                  <div>
+                    <h2>{run.agentName}</h2>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {canOpenIde ? (
+                      <a
+                        className="secondary-button"
+                        href={`/ide/harbor/${encodeURIComponent(run.jobId)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={event => event.stopPropagation()}
+                      >
+                        <Code2 size={14} /> Open in IDE
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled
+                        title="Available once Harbor run completes"
+                        onClick={event => event.stopPropagation()}
+                      >
+                        <Code2 size={14} /> Open in IDE
+                      </button>
+                    )}
+                    <span className={`status ${statusClass}`}>{run.status}</span>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {canOpenIde ? (
-                    <a
-                      className="secondary-button"
-                      href={`/ide/harbor/${encodeURIComponent(run.jobId)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={event => event.stopPropagation()}
-                    >
-                      <Code2 size={14} /> Open in IDE
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      disabled
-                      title="Available once Harbor run completes"
-                      onClick={event => event.stopPropagation()}
-                    >
-                      <Code2 size={14} /> Open in IDE
-                    </button>
-                  )}
-                  <span className={`status ${statusClass}`}>{run.status}</span>
+                <div className="benchmark-score-grid harbor-cards-grid">
+                  <div>
+                    <span>Score</span>
+                    <strong>{run.score}</strong>
+                    <small>%</small>
+                  </div>
+                  <div>
+                    <span>Feature tests</span>
+                    <strong>
+                      {counts && counts.featureTotal > 0
+                        ? `${counts.featurePassed} / ${counts.featureTotal}`
+                        : isRunning
+                          ? 'Running…'
+                          : '—'}
+                    </strong>
+                    <small>
+                      {counts && counts.featureTotal > 0
+                        ? `${counts.featurePassed} passed · ${counts.featureTotal - counts.featurePassed} failed`
+                        : 'new feature tests'}
+                    </small>
+                  </div>
+                  <div>
+                    <span>Regression tests</span>
+                    <strong>
+                      {counts && counts.regressionTotal > 0
+                        ? `${counts.regressionPassed} / ${counts.regressionTotal}`
+                        : isRunning
+                          ? 'Running…'
+                          : '—'}
+                    </strong>
+                    <small>
+                      {counts && counts.regressionTotal > 0
+                        ? `${counts.regressionPassed} passed · ${counts.regressionTotal - counts.regressionPassed} failed`
+                        : 'existing regression'}
+                    </small>
+                  </div>
+                  <div>
+                    <span>Duration</span>
+                    <strong>{run.durationSeconds ? `${Math.round(run.durationSeconds)}s` : '—'}</strong>
+                    <small>runtime</small>
+                  </div>
+                  <div>
+                    <span>Model</span>
+                    <strong style={{ fontSize: 13 }}>{run.modelName || '—'}</strong>
+                    <small>agent model</small>
+                  </div>
+                  <div>
+                    <span>Package</span>
+                    <strong style={{ fontSize: 13 }}>{run.taskTitle || run.packageId || 'All packages'}</strong>
+                    <small>{new Date(run.startedAt).toLocaleString()}</small>
+                  </div>
                 </div>
-              </div>
-              <div className="benchmark-score-grid">
-                <div><span>Score</span><strong>{run.score}</strong><small>%</small></div>
-                <div><span>Tasks passed</span><strong>{run.passedTasks}</strong><small>/ {run.totalTasks}</small></div>
-                <div><span>Duration</span><strong>{run.durationSeconds ? `${Math.round(run.durationSeconds)}s` : '—'}</strong><small>runtime</small></div>
-                <div><span>Model</span><strong style={{ fontSize: 13 }}>{run.modelName || '—'}</strong><small>agent model</small></div>
-                <div><span>Package</span><strong style={{ fontSize: 13 }}>{run.taskTitle || run.packageId || '—'}</strong><small>{new Date(run.startedAt).toLocaleString()}</small></div>
-              </div>
-              {run.error && <div className="inline-notice error" role="alert">{run.error}</div>}
-            </section>
-          );
-        })}
-      </>
-    ) : (
-      <>
-
-    <section className="panel benchmark-controls">
-      <div className="field-grid">
-        <label>Approved task
-          <select value={taskId} onChange={event => setTaskId(event.target.value)}>
-            <option value="">Select task</option>
-            {tasks.map(task => {
-              const projName = task.projectName || projects.find(p => p.id === task.projectId)?.name || '';
-              const repoLabel = task.repositoryNames?.length ? task.repositoryNames.join(', ') : '';
-              const prefix = [projName, repoLabel].filter(Boolean).join(' · ');
-              return (
-                <option value={task.id} key={task.id}>
-                  {prefix ? `[${prefix}] ${task.title}` : task.title}
-                </option>
-              );
-            })}
-          </select>
-        </label>
-        <MultiSelectDropdown
-          label="Agents"
-          options={agentOptions}
-          selectedValues={selectedAgentIds}
-          onChange={setSelectedAgentIds}
-          allOptionLabel={`All Ready Agents (${readyAgents.length})`}
-          placeholder="Select agents"
-          pluralNoun="agents"
-        />
-      </div>
-      <div className="task-form-actions">
-        <button
-          className="primary-button"
-          disabled={!taskId || selectedAgentIds.length === 0 || busy}
-          onClick={executeAgents}
-        >
-          {busy ? 'Queueing…' : 'Execute agents'}
-        </button>
-      </div>
-    </section>
-
-    {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute configured agents to compare submissions.</div>}
-
-    {benchmark?.assignments?.map(assignment => {
-      const execution = assignment.executions?.[0];
-      const submission = execution?.submissions?.[0];
-      const evaluation = submission?.evaluations?.[0];
-      const canOpenIde = Boolean(execution && execution.status !== 'queued' && execution.status !== 'running');
-      return <section
-        className="panel benchmark-agent-card"
-        key={assignment.id}
-        onClick={() => execution && navigate(`/benchmarks/executions/${execution.id}`)}
-        style={execution ? { cursor: 'pointer' } : undefined}
-      >
-        <div className="panel-head">
-          <div>
-            <h2>{assignment.agent.name}</h2>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {execution && (
-              canOpenIde ? (
-                <a
-                  className="secondary-button"
-                  href={`/ide/execution/${execution.id}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={event => event.stopPropagation()}
-                >
-                  <Code2 size={14} /> Open in IDE
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled
-                  title="Available once agent execution completes"
-                  onClick={event => event.stopPropagation()}
-                >
-                  <Code2 size={14} /> Open in IDE
-                </button>
-              )
-            )}
-            <span className={`status ${execution?.status === 'submitted' && evaluation?.status === 'completed' ? 'green' : execution?.status === 'failed' || evaluation?.status === 'failed' ? 'red' : execution?.status === 'running' || execution?.status === 'queued' || evaluation?.status === 'running' || evaluation?.status === 'queued' ? 'amber' : 'gray'}`}>
-              {execution?.status ?? assignment.status}
-            </span>
-          </div>
-        </div>
-        <div className="benchmark-score-grid">
-          <div><span>Total score</span><strong>{evaluation?.totalScore ?? '—'}</strong><small>/ 100</small></div>
-          <div><span>Patch validity</span><strong>{evaluation?.metrics?.patchValidity ?? '—'}</strong><small>/ 10</small></div>
-          <div><span>Build</span><strong>{evaluation?.metrics?.buildTypeCheck ?? '—'}</strong><small>/ 10</small></div>
-          <div><span>Public tests</span><strong>{evaluation?.metrics?.publicRegressionTests ?? '—'}</strong><small>/ 20</small></div>
-          <div><span>Hidden tests</span><strong>{evaluation?.metrics?.hiddenTestCorrectness ?? '—'}</strong><small>/ 60</small></div>
-        </div>
-        {submission && execution?.status !== 'running' && execution?.status !== 'queued' && (
-          <p className="form-hint">Submission: {submission.status} · patch {submission.patchValid ? 'valid' : 'invalid'}</p>
-        )}
-        {execution?.errorMessage && <div className="inline-notice error" role="alert">{execution.errorMessage}</div>}
-        {evaluation?.errorMessage && <div className="inline-notice error" role="alert">{evaluation.errorMessage}</div>}
-        {execution && <details className="benchmark-evidence" onClick={event => event.stopPropagation()}>
-          <summary>
-            Execution progress & results · {execution.status}
-            {evaluation ? ` · evaluation ${evaluation.status}` : ''}
-          </summary>
-          <div className="reference-execution-evidence" style={{ padding: '10px' }}>
-            <details className="reference-repository-evidence" open={execution.status === 'failed' || execution.status === 'running'}>
-              <summary>
-                Agent execution · {execution.status} · {assignment.agent.modelName}
-              </summary>
-              <section className="reference-command-evidence">
-                <p style={{ color: '#667085', margin: 0 }}>
-                  {execution.status === 'queued' && 'Queued for isolated Harbor execution…'}
-                  {execution.status === 'running' && 'Running agent inside isolated Harbor container…'}
-                  {execution.status === 'submitted' && 'Agent completed and produced a patch.'}
-                  {execution.status === 'failed' && 'Agent execution failed before producing a valid submission.'}
-                </p>
-                {(execution.executionLog || liveExecutionLogs[execution.id]) && (
-                  <pre>{execution.executionLog || liveExecutionLogs[execution.id]}</pre>
-                )}
-                {!execution.executionLog && !liveExecutionLogs[execution.id] && execution.status === 'running' && (
-                  <pre>Waiting for container output…</pre>
-                )}
+                {run.error && <div className="inline-notice error" role="alert">{run.error}</div>}
               </section>
-            </details>
-            {evaluation && (evaluation.status === 'queued' || evaluation.status === 'running') && (!evaluation.testResults || evaluation.testResults.length === 0) && (
-              <p className="form-hint" style={{ margin: 0 }}>
-                Evaluation is {evaluation.status} — running setup, build, and tests in isolated container…
-              </p>
-            )}
-            {evaluation?.testResults?.map((repository, index) => <details className="reference-repository-evidence" key={`${repository.repository_id}-${index}`} open>
-              <summary>{String(repository.repository_id)} · {String(repository.status)} · {repository.environment?.node_version ?? ''} {repository.environment?.python_version ?? ''}</summary>
-              {(['setup', 'build', 'tests'] as const).map(phase => {
-                const commands = (repository[phase] ?? []) as Array<Record<string, any>>;
-                const phaseStatus = phase === 'setup'
-                  ? repository.setup_status
-                  : phase === 'build'
-                    ? repository.build_status
-                    : repository.test_status;
-                return <section className="reference-command-evidence" key={phase}>
-                  <h4>{phase}{phaseStatus ? ` · ${phaseStatus}` : ''}</h4>
-                  {commands.length === 0 && <p>No {phase === 'setup' ? 'environment setup' : `${phase} command`} detected.</p>}
-                  {commands.map((command, commandIndex) => <details key={`${phase}-${commandIndex}`}>
-                    <summary>
-                      <span className={`status ${command.status === 'passed' ? 'green' : command.status === 'failed' ? 'red' : 'gray'}`}>{command.status}</span>
-                      <code>{(command.command ?? []).join(' ')}</code>
-                      <span>exit {command.exit_code ?? '—'} · {formatDurationMs(command.duration_ms ?? 0)}{command.timed_out ? ' · timed out' : ''}</span>
-                    </summary>
-                    {command.error && <p>{command.error}</p>}
-                    {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
-                    {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
-                  </details>)}
-                </section>;
-              })}
-            </details>)}
-            {evaluation && (evaluation.status === 'completed' || evaluation.status === 'failed') && (
-              <RemoteTestCasesByFeature
-                endpoint={`${apiUrl}/evaluations/${evaluation.id}/test-cases`}
-                refreshKey={`${evaluation.id}:${evaluation.status}`}
-              />
-            )}
-          </div>
-        </details>}
-      </section>;
-    })}
-      </>
-    )}
+            );
+          })
+        )}
   </div>;
 }
 

@@ -44,6 +44,106 @@ function isEssentialHarborFile(filePath: string): boolean {
   );
 }
 
+function stripAnsiCodes(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+function formatHarborJsonlLine(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed) return '';
+  try {
+    const payload = JSON.parse(trimmed) as Record<string, any>;
+    if (payload?.event === 'init' && payload.init && typeof payload.init === 'object') {
+      const model = payload.init.model ?? 'agent';
+      const cwd = payload.init.cwd ?? '/workspace';
+      return `[init] model=${model} cwd=${cwd}`;
+    }
+    const step = payload?.step_update;
+    if (step && typeof step === 'object') {
+      const idx = step.step_index ?? '?';
+      const state = step.state ?? '';
+      const stepType = step.step_type ?? '';
+      if (stepType === 'tool') {
+        const toolName = step.tool_name ?? 'tool';
+        const params = step.tool_info?.parameters ?? {};
+        const targetRaw = params.Path ?? params.CommandLine ?? '';
+        const target = typeof targetRaw === 'string' && targetRaw.length > 120
+          ? `${targetRaw.slice(0, 117)}...`
+          : targetRaw;
+        const dur = typeof step.duration_seconds === 'number' ? ` (${step.duration_seconds.toFixed(2)}s)` : '';
+        return `[step ${idx}] ${toolName}${target ? ` ${target}` : ''} [${state}]${dur}`;
+      }
+      if (stepType === 'agent_response') {
+        const dur = typeof step.duration_seconds === 'number' ? ` (${step.duration_seconds.toFixed(1)}s)` : '';
+        return `[step ${idx}] agent_response [${state}]${dur}`;
+      }
+      return `[step ${idx}] ${stepType} [${state}]`;
+    }
+    return trimmed;
+  } catch {
+    return line;
+  }
+}
+
+function formatHarborLogContent(filePath: string, content: string): string {
+  if (!content) return '';
+  if (filePath.endsWith('.jsonl')) {
+    const formatted = content
+      .split(/\r?\n/)
+      .map(formatHarborJsonlLine)
+      .filter(Boolean)
+      .join('\n');
+    return formatted || content;
+  }
+  return stripAnsiCodes(content);
+}
+
+type HarborVerifierSection = {
+  phase: 'build' | 'tests';
+  command: string;
+  output: string;
+  status: 'passed' | 'failed' | 'running';
+};
+
+function parseHarborVerifierSections(
+  stdout: string,
+  rewardText: string | null,
+  isRunning: boolean,
+): HarborVerifierSection[] {
+  const clean = stripAnsiCodes(stdout);
+  const markerRegex = /^=== \[Harbor Verifier\] (Build|Test): (.+?) ===$/gm;
+  const matches = Array.from(clean.matchAll(markerRegex));
+  if (!matches.length) return [];
+
+  const rewardPassed = rewardText?.trim() === '1';
+  const rewardFailed = rewardText?.trim() === '0';
+  const sections: HarborVerifierSection[] = [];
+
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    const phase = match[1] === 'Build' ? 'build' : 'tests';
+    const command = match[2].trim();
+    const start = (match.index ?? 0) + match[0].length;
+    const end = i + 1 < matches.length ? (matches[i + 1].index ?? clean.length) : clean.length;
+    const output = clean.slice(start, end).trim();
+    const hasNext = i + 1 < matches.length;
+
+    let status: 'passed' | 'failed' | 'running' = 'running';
+    if (isRunning && !hasNext) {
+      status = 'running';
+    } else if (rewardPassed) {
+      status = 'passed';
+    } else if (phase === 'build' && matches.some((m, idx) => idx > i && m[1] === 'Test')) {
+      status = 'passed';
+    } else if (rewardFailed || !isRunning) {
+      status = hasNext ? 'passed' : 'failed';
+    }
+    sections.push({ phase, command, output, status });
+  }
+  return sections;
+}
+
 function pickPreferredFilePath(files: Array<{ path: string }>, current?: string): string {
   if (current && files.some(f => f.path === current)) return current;
   const preferred =
@@ -214,10 +314,15 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
       {error && <div className="inline-notice error" role="alert">{error}</div>}
 
       {run && (
-        <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(5, minmax(0, 1fr))' }}>
+        <div className="harbor-metric-grid">
           <div className="metric-card">
             <span>Status</span>
-            <strong>{run.status}</strong>
+            <strong style={{
+              color: run.status === 'passed' ? '#247044' : run.status === 'failed' ? '#b42318' : '#986d12',
+              textTransform: 'capitalize',
+            }}>
+              {run.status}
+            </strong>
             <small>{isRunning ? 'Live polling every 2s' : 'Completed'}</small>
           </div>
           <div className="metric-card">
@@ -232,15 +337,15 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           </div>
           <div className="metric-card">
             <span>Harbor Agent</span>
-            <strong>{run.harborAgent}</strong>
+            <strong className="harbor-metric-text" title={run.harborAgent}>{run.harborAgent}</strong>
             <small>{run.provider}</small>
           </div>
           <div className="metric-card">
             <span>Container</span>
-            <strong style={{ fontSize: '0.85rem', wordBreak: 'break-all' }}>
+            <strong className="harbor-metric-text" title={artifacts?.containerName || 'Not active'}>
               {artifacts?.containerName || 'Not active'}
             </strong>
-            <small>{run.packageId || 'Adhoc'}</small>
+            <small className="harbor-metric-sub" title={run.packageId || 'Adhoc'}>{run.packageId || 'Adhoc'}</small>
           </div>
         </div>
       )}
@@ -402,7 +507,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
             >
               {activeFile ? (
                 <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#eaecf0', fontSize: '0.8rem', lineHeight: 1.5 }}>
-                  {activeFile.content || '(empty file)'}
+                  {formatHarborLogContent(activeFile.path, activeFile.content) || '(empty file)'}
                 </pre>
               ) : (
                 <div className="empty-state compact" style={{ color: '#98a2b3' }}>
@@ -425,20 +530,99 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               </div>
             )}
             {(() => {
-              const verifierFiles = scopedFiles.filter(
-                f => f.path.includes('verifier/') || f.path.endsWith('exception.txt'),
-              );
-              if (!verifierFiles.length) return null;
+              const verifierStdout = scopedFiles.find(f => f.path.endsWith('verifier/test-stdout.txt'))?.content ?? '';
+              const verifierStderr = scopedFiles.find(f => f.path.endsWith('verifier/test-stderr.txt'))?.content ?? '';
+              const rewardText = scopedFiles.find(f => f.path.endsWith('verifier/reward.txt'))?.content ?? null;
+              const exceptionFile = scopedFiles.find(f => f.path.endsWith('exception.txt'));
+              const sections = parseHarborVerifierSections(verifierStdout, rewardText, Boolean(isRunning));
+
+              if (!verifierStdout && !verifierStderr && !exceptionFile && !sections.length) {
+                return null;
+              }
+
+              const buildSections = sections.filter(s => s.phase === 'build');
+              const testSections = sections.filter(s => s.phase === 'tests');
+              const buildStatus = buildSections.length === 0
+                ? null
+                : buildSections.some(s => s.status === 'failed')
+                  ? 'failed'
+                  : buildSections.some(s => s.status === 'running')
+                    ? 'running'
+                    : 'passed';
+              const testStatus = testSections.length === 0
+                ? (buildStatus === 'failed' ? 'blocked' : null)
+                : testSections.some(s => s.status === 'failed')
+                  ? 'failed'
+                  : testSections.some(s => s.status === 'running')
+                    ? 'running'
+                    : 'passed';
+              const overallLabel = rewardText?.trim() === '1'
+                ? 'passed'
+                : rewardText?.trim() === '0'
+                  ? 'failed'
+                  : run?.status ?? 'running';
+
               return (
                 <div className="reference-execution-evidence" style={{ marginBottom: 12 }}>
                   <details className="reference-repository-evidence" open>
-                    <summary>Harbor verifier &amp; test execution ({verifierFiles.length} artifact{verifierFiles.length === 1 ? '' : 's'})</summary>
-                    {verifierFiles.map(file => (
-                      <section className="reference-command-evidence" key={file.path}>
-                        <h4>{file.path}</h4>
-                        <pre>{file.content || '(empty)'}</pre>
+                    <summary>
+                      {activePackageSpace?.title ?? run?.taskTitle ?? 'Harbor verification'} · {overallLabel}
+                    </summary>
+                    {sections.length > 0 ? (
+                      <>
+                        <section className="reference-command-evidence">
+                          <h4>build{buildStatus ? ` · ${buildStatus}` : ''}</h4>
+                          {buildSections.length === 0 && <p>No build command detected.</p>}
+                          {buildSections.map((cmd, idx) => (
+                            <details key={`build-${idx}`}>
+                              <summary>
+                                <span className={`status ${cmd.status === 'passed' ? 'green' : cmd.status === 'failed' ? 'amber' : 'gray'}`}>
+                                  {cmd.status}
+                                </span>
+                                <code>{cmd.command}</code>
+                              </summary>
+                              {cmd.output && <pre>{cmd.output}</pre>}
+                            </details>
+                          ))}
+                        </section>
+                        <section className="reference-command-evidence">
+                          <h4>tests{testStatus ? ` · ${testStatus}` : ''}</h4>
+                          {testSections.length === 0 && (
+                            <p>{buildStatus === 'failed' ? 'Skipped because build failed.' : 'No test output captured yet.'}</p>
+                          )}
+                          {testSections.map((cmd, idx) => (
+                            <details key={`test-${idx}`}>
+                              <summary>
+                                <span className={`status ${cmd.status === 'passed' ? 'green' : cmd.status === 'failed' ? 'amber' : 'gray'}`}>
+                                  {cmd.status}
+                                </span>
+                                <code>{cmd.command}</code>
+                              </summary>
+                              {cmd.output && <pre>{cmd.output}</pre>}
+                            </details>
+                          ))}
+                        </section>
+                      </>
+                    ) : (
+                      verifierStdout && (
+                        <section className="reference-command-evidence">
+                          <h4>verifier output</h4>
+                          <pre>{stripAnsiCodes(verifierStdout)}</pre>
+                        </section>
+                      )
+                    )}
+                    {verifierStderr.trim() && (
+                      <section className="reference-command-evidence">
+                        <h4>verifier stderr</h4>
+                        <pre>{stripAnsiCodes(verifierStderr)}</pre>
                       </section>
-                    ))}
+                    )}
+                    {exceptionFile?.content && (
+                      <section className="reference-command-evidence">
+                        <h4>exception</h4>
+                        <pre>{stripAnsiCodes(exceptionFile.content)}</pre>
+                      </section>
+                    )}
                   </details>
                 </div>
               );

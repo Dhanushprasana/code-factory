@@ -979,7 +979,12 @@ export class AgentBenchmarkService {
     const generatedTestFiles = (evaluation.reference?.tests ?? [])
       .map((item) => item?.file_path)
       .filter((item): item is string => typeof item === 'string' && item.length > 0);
-    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
+    const hiddenSuiteFiles = this.readHiddenSuite(
+      (evaluation.reference?.validation ?? {}) as Record<string, unknown>,
+    ).map((item) => item.filePath);
+    const newFeatureFiles = Array.from(new Set([...hiddenSuiteFiles, ...generatedTestFiles]));
+    const newFeatureSet = new Set(newFeatureFiles);
+    const regressionFiles = reportTestFiles.filter((file) => !newFeatureSet.has(file));
 
     const repoId = firstEntry?.repositoryId ?? '';
     const evalRepoDir = evaluation.workspacePath && repoId
@@ -998,23 +1003,51 @@ export class AgentBenchmarkService {
     }
 
     if (!checkoutPath) {
-      return { evaluationId, status: evaluation.status, testCases: [], existingFeatures };
+      return {
+        evaluationId,
+        status: evaluation.status,
+        testCases: [],
+        regressionTestCases: [],
+        newFeatureTestCases: [],
+        existingFeatures,
+      };
     }
 
     const runnerRepos = Array.isArray(evaluation.testResults)
       ? (evaluation.testResults as Array<Record<string, unknown>>)
       : [];
-    const runnerCases = parseRunnerTestCases(runnerRepos);
-    const overallStatus = evaluation.status === 'completed'
-      ? ((evaluation.metrics as { publicRegressionTests?: number } | null)?.publicRegressionTests === 20 ? 'passed' : 'failed')
+    const metrics = (evaluation.metrics ?? {}) as {
+      publicRegressionTests?: number;
+      hiddenTestCorrectness?: number;
+    };
+    const publicOverallStatus = evaluation.status === 'completed'
+      ? (metrics.publicRegressionTests === 20 ? 'passed' : 'failed')
       : evaluation.status;
-    const testCases = extractWorkspaceTestCases({
+    const hiddenOverallStatus = evaluation.status === 'completed'
+      ? (metrics.hiddenTestCorrectness === 60 ? 'passed' : 'failed')
+      : evaluation.status;
+
+    const regressionTestCases = extractWorkspaceTestCases({
       checkoutPath,
-      testFiles: allTestFiles,
-      runnerCases,
-      overallStatus,
+      testFiles: regressionFiles,
+      runnerCases: parseRunnerTestCases(runnerRepos, 'public'),
+      overallStatus: publicOverallStatus,
     });
-    return { evaluationId, status: evaluation.status, testCases, existingFeatures };
+    const newFeatureTestCases = extractWorkspaceTestCases({
+      checkoutPath,
+      testFiles: newFeatureFiles,
+      runnerCases: parseRunnerTestCases(runnerRepos, 'hidden'),
+      overallStatus: hiddenOverallStatus,
+    });
+    const testCases = [...newFeatureTestCases, ...regressionTestCases];
+    return {
+      evaluationId,
+      status: evaluation.status,
+      testCases,
+      regressionTestCases,
+      newFeatureTestCases,
+      existingFeatures,
+    };
   }
 
   async getTaskBenchmark(taskId: string) {

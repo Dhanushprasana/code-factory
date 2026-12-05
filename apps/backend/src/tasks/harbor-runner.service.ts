@@ -970,11 +970,22 @@ export class HarborRunnerService {
         ? 'failed'
         : 'not_run';
 
-    const allRepoTestFiles = Array.from(new Set([...packageTestFiles, ...reportTestFiles]));
-    const repoCases = checkoutPath && allRepoTestFiles.length > 0
+    const packageFileSet = new Set(packageTestFiles);
+    const regressionFiles = reportTestFiles.filter((file) => !packageFileSet.has(file));
+
+    const regressionTestCases = checkoutPath && regressionFiles.length > 0
       ? extractWorkspaceTestCases({
         checkoutPath,
-        testFiles: allRepoTestFiles,
+        testFiles: regressionFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+
+    const newFeatureRepoCases = checkoutPath && packageTestFiles.length > 0
+      ? extractWorkspaceTestCases({
+        checkoutPath,
+        testFiles: packageTestFiles,
         runnerCases,
         overallStatus,
       })
@@ -992,18 +1003,25 @@ export class HarborRunnerService {
       })
       : [];
 
-    const seenIds = new Set<string>();
-    const testCases = [...repoCases, ...packageOnlyCases].filter((tc) => {
-      if (seenIds.has(tc.id)) return false;
-      seenIds.add(tc.id);
-      return true;
-    });
+    const dedupeCases = (items: typeof regressionTestCases) => {
+      const seenIds = new Set<string>();
+      return items.filter((tc) => {
+        if (seenIds.has(tc.id)) return false;
+        seenIds.add(tc.id);
+        return true;
+      });
+    };
+
+    const newFeatureTestCases = dedupeCases([...newFeatureRepoCases, ...packageOnlyCases]);
+    const testCases = dedupeCases([...newFeatureTestCases, ...regressionTestCases]);
 
     return {
       jobId,
       packageId: pkg.packageId,
       status: overallStatus,
       testCases,
+      regressionTestCases,
+      newFeatureTestCases,
       existingFeatures,
     };
   }
