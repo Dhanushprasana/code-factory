@@ -297,9 +297,10 @@ export class HarborRunnerService {
     const summaries: HarborRunSummary[] = [];
 
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || entry.name.startsWith('refval-')) continue;
       const jobDir = path.join(root, entry.name);
       const meta = this.readJsonSafe(path.join(jobDir, 'meta.json'));
+      if (meta?.purpose === 'reference_validation') continue;
       const statusJson = this.readJsonSafe(path.join(jobDir, 'status.json'));
       const resultJson = this.findResultJson(path.join(jobDir, 'runs'));
       const jobYamlText = this.readTextSafe(path.join(jobDir, 'job.yaml'));

@@ -37,7 +37,7 @@ HARBOR_MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/_+-]{1,256}$")
 ALLOWED_EXECUTABLES = {
     "npm", "pnpm", "yarn", "nub", "node", "npx", "python", "python3", "pip", "pytest",
     "uv", "go", "cargo", "rustc", "mvn", "gradle", "make", "cmake", "ctest",
-    "ninja", "meson", "g++", "gcc", "clang", "clang++", "pkg-config", "git",
+    "ninja", "meson", "g++", "gcc", "clang", "clang++", "pkg-config", "git", "playwright",
 }
 MAX_COMMANDS_PER_PHASE = 40
 MAX_ARGUMENT_LENGTH = 512

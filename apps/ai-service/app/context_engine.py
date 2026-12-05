@@ -489,6 +489,7 @@ def build_task_context(
                         "ai_repository_overview",
                         "ai_architecture_highlights",
                         "scope_breakdown",
+                        "frontend_analysis",
                     )
                     if summary.get(key) is not None
                 },

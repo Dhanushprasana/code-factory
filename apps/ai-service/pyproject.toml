@@ -8,6 +8,7 @@ dependencies = [
     "httpx>=0.28.1",
     "networkx>=3.7",
     "pgvector>=0.5.1",
+    "playwright>=1.49.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
     "python-multipart>=0.0.34",
