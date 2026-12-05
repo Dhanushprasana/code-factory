@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, FileCode2, RefreshCw, Terminal } from 'lucide-react';
+import { ArrowLeft, Code2, FlaskConical, RefreshCw, Terminal } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import type { HarborRunEntry } from './LeaderboardPage';
 
@@ -157,13 +157,34 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           <span className="eyebrow">{jobId}</span>
           <h1>{run ? `${run.agentName} · ${run.modelName}` : 'Harbor Run Details'}</h1>
         </div>
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button type="button" className="secondary-button" onClick={() => navigate('/leaderboard')}>
-            <ArrowLeft size={15} /> Back to Leaderboard
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type="button" className="secondary-button" onClick={() => navigate('/benchmarks?tab=harbor')}>
+            <ArrowLeft size={15} /> Back to Benchmarks
           </button>
           <button type="button" className="secondary-button" onClick={() => void loadDetails()} disabled={loading}>
             <RefreshCw size={15} /> Refresh
           </button>
+          {jobId && (
+            !isRunning ? (
+              <a
+                className="secondary-button"
+                href={`/ide/harbor/${encodeURIComponent(jobId)}${activePackageSpace?.packageId ? `?packageId=${encodeURIComponent(activePackageSpace.packageId)}` : ''}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Code2 size={15} /> Open in IDE
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled
+                title="Available once Harbor run completes"
+              >
+                <Code2 size={15} /> Open in IDE
+              </button>
+            )
+          )}
         </div>
       </div>
 
@@ -313,7 +334,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
               onClick={() => setActiveTab('logs')}
             >
               <Terminal size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
-              Live Logs &amp; Test Results ({scopedFiles.length})
+              Live Logs ({scopedFiles.length})
             </button>
             {(!hasMultiplePackages || activePackageId !== JOB_RUNNER_TAB_ID) && (
               <button
@@ -323,8 +344,8 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
                 className={`pill-button ${activeTab === 'diff' ? 'active' : ''}`}
                 onClick={() => setActiveTab('diff')}
               >
-                <FileCode2 size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
-                Diff ({scopedChangedFiles.length} files)
+                <FlaskConical size={14} style={{ marginRight: 6, verticalAlign: 'text-bottom' }} />
+                Detailed Test Execution &amp; Diff ({scopedChangedFiles.length} files)
               </button>
             )}
           </div>
@@ -378,6 +399,25 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           </>
         ) : (
           <>
+            {(() => {
+              const verifierFiles = scopedFiles.filter(
+                f => f.path.includes('verifier/') || f.path.endsWith('exception.txt'),
+              );
+              if (!verifierFiles.length) return null;
+              return (
+                <div className="reference-execution-evidence" style={{ marginBottom: 12 }}>
+                  <details className="reference-repository-evidence" open>
+                    <summary>Harbor verifier &amp; test execution ({verifierFiles.length} artifact{verifierFiles.length === 1 ? '' : 's'})</summary>
+                    {verifierFiles.map(file => (
+                      <section className="reference-command-evidence" key={file.path}>
+                        <h4>{file.path}</h4>
+                        <pre>{file.content || '(empty)'}</pre>
+                      </section>
+                    ))}
+                  </details>
+                </div>
+              );
+            })()}
             <div className="diff-file-tabs">
               <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#475467', alignSelf: 'center', marginRight: '6px' }}>
                 Changed files:
