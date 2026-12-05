@@ -47,14 +47,47 @@ import { IdePage } from './components/IdePage';
 import { FileDetailPath } from './components/CopyPathButton';
 import { ProjectProvider, useProject } from './context/ProjectContext';
 
-const nav = [
-  { to: '/', label: 'Overview', icon: CircleGauge },
-  { to: '/projects', label: 'Projects', icon: FolderKanban },
-  { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
-  { to: '/tasks/new', label: 'Task Generator', icon: Sparkles },
-  { to: '/tasks', label: 'Task Library', icon: ClipboardList },
-  { to: '/benchmarks', label: 'Benchmarks', icon: BarChart3 },
-  { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
+type NavItem = {
+  to: string;
+  label: string;
+  icon: typeof CircleGauge;
+};
+
+type NavSection = {
+  id: string;
+  title: string;
+  items: NavItem[];
+};
+
+const navSections: NavSection[] = [
+  {
+    id: 'workspace',
+    title: 'Workspace',
+    items: [
+      { to: '/', label: 'Overview', icon: CircleGauge },
+      { to: '/projects', label: 'Projects', icon: FolderKanban },
+      { to: '/analysis', label: 'Repository Analysis', icon: GitBranch },
+      { to: '/tasks/new', label: 'Task Generator', icon: Sparkles },
+      { to: '/tasks', label: 'Task Library', icon: ClipboardList },
+    ],
+  },
+  {
+    id: 'evaluation',
+    title: 'Evaluation',
+    items: [
+      { to: '/benchmarks', label: 'Benchmarks', icon: BarChart3 },
+    ],
+  },
+  {
+    id: 'leaderboard',
+    title: 'Leaderboard',
+    items: [
+      { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
+    ],
+  },
+];
+
+const moreToolsNav: NavItem[] = [
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
@@ -443,6 +476,14 @@ function Shell() {
       return false;
     }
   });
+  const [moreToolsOpen, setMoreToolsOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('forgebench.moreToolsOpen');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const { projects, projectId, setProjectId, loadingProjects } = useProject();
 
   const toggleSidebar = () => {
@@ -456,6 +497,35 @@ function Shell() {
       return next;
     });
   };
+
+  const toggleMoreTools = () => {
+    setMoreToolsOpen(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('forgebench.moreToolsOpen', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const renderNavLink = ({ to, label, icon: Icon }: NavItem) => (
+    <NavLink
+      key={to}
+      to={to}
+      end={to === '/'}
+      title={sidebarCollapsed ? label : undefined}
+      className={({ isActive }) => {
+        const active = to === '/tasks' ? isActive && pathname !== '/tasks/new' : isActive;
+        return `nav-item ${active ? 'active' : ''}`;
+      }}
+    >
+      <Icon size={18} /><span>{label}</span>
+    </NavLink>
+  );
+
+  const showMoreToolsItems = sidebarCollapsed || moreToolsOpen || moreToolsNav.some(item => pathname.startsWith(item.to));
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -477,20 +547,24 @@ function Shell() {
           </button>
         </div>
         <nav aria-label="Primary navigation">
-          {nav.map(({ to, label, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={to === '/'}
-              title={sidebarCollapsed ? label : undefined}
-              className={({ isActive }) => {
-                const active = to === '/tasks' ? isActive && pathname !== '/tasks/new' : isActive;
-                return `nav-item ${active ? 'active' : ''}`;
-              }}
-            >
-              <Icon size={18} /><span>{label}</span>
-            </NavLink>
+          {navSections.map((section, index) => (
+            <div key={section.id} className={`nav-section ${index > 0 ? 'nav-section-spaced' : ''}`}>
+              <div className="nav-section-label">{section.title}</div>
+              {section.items.map(renderNavLink)}
+            </div>
           ))}
+          <div className="nav-section nav-section-more">
+            <button
+              type="button"
+              className="nav-group-toggle"
+              onClick={toggleMoreTools}
+              aria-expanded={showMoreToolsItems}
+            >
+              <span>More tools</span>
+              <span className="nav-group-symbol" aria-hidden="true">{showMoreToolsItems ? '−' : '+'}</span>
+            </button>
+            {showMoreToolsItems && moreToolsNav.map(renderNavLink)}
+          </div>
         </nav>
       </aside>
       <main>
