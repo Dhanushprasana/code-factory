@@ -447,12 +447,14 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
               onClick={() => setProjectId(project.id)}
             >
               <div className="project-card-head">
-                <div className="project-logo">{(project.name ?? 'P').slice(0, 2).toUpperCase()}</div>
+                <div className="project-card-identity">
+                  <div className="project-logo">{(project.name ?? 'P').slice(0, 2).toUpperCase()}</div>
+                  <h2>{project.name}</h2>
+                </div>
                 <span className={`status ${project.status === 'active' ? 'green' : 'gray'}`}>
                   {project.status === 'active' ? 'Active' : project.status}
                 </span>
               </div>
-              <h2>{project.name}</h2>
               <p>{project.description || 'Project repositories and immutable baselines.'}</p>
               <div className="project-card-meta">
                 <span>Open project workspace</span>
