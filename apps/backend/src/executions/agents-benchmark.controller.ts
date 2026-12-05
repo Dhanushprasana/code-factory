@@ -54,6 +54,11 @@ export class AgentsBenchmarkController {
     return new StreamableFile(stream);
   }
 
+  @Get('executions/:id/logs')
+  executionLogs(@Param('id') executionId: string) {
+    return this.benchmarkService.getExecutionLogs(executionId);
+  }
+
   @Post('references/:id/hidden-tests')
   configureHiddenTests(@Param('id') referenceId: string, @Body() body: Record<string, unknown>) {
     return this.benchmarkService.configureHiddenTests(referenceId, body);
@@ -62,5 +67,10 @@ export class AgentsBenchmarkController {
   @Get('evaluations/:id')
   evaluation(@Param('id') evaluationId: string) {
     return this.benchmarkService.getEvaluation(evaluationId);
+  }
+
+  @Get('evaluations/:id/test-cases')
+  evaluationTestCases(@Param('id') evaluationId: string) {
+    return this.benchmarkService.getEvaluationTestCases(evaluationId);
   }
 }
