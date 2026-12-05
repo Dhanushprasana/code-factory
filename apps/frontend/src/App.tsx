@@ -591,6 +591,24 @@ const navigate = useNavigate();
     }
   }, [searchParams, setProjectId]);
 
+  const prevProjectIdRef = useRef(projectId);
+  useEffect(() => {
+    const prev = prevProjectIdRef.current;
+    prevProjectIdRef.current = projectId;
+    if (prev && prev !== projectId && analysisId) {
+      setAnalysis(null);
+      navigate('/analysis', { replace: true });
+    }
+  }, [projectId, analysisId, navigate]);
+
+  useEffect(() => {
+    if (!projectId || !analysisId || !analysis || analysis.id !== analysisId || associations.length === 0) return;
+    if (!associations.some(item => item.repositoryId === analysis.repositoryId)) {
+      setAnalysis(null);
+      navigate('/analysis', { replace: true });
+    }
+  }, [projectId, analysisId, analysis, associations, navigate]);
+
   useEffect(() => {
     if (projectsError) setError(projectsError);
   }, [projectsError]);
@@ -1025,15 +1043,15 @@ const navigate = useNavigate();
             <div className="history-menu-wrap" ref={historyMenuRef}>
               <button
                 type="button"
-                className={`icon-button history-trigger ${historyOpen ? 'active' : ''}`}
+                className={`secondary-button ${historyOpen ? 'active' : ''}`}
                 onClick={() => setHistoryOpen(open => !open)}
                 aria-label="Analysis history"
                 aria-expanded={historyOpen}
                 aria-haspopup="menu"
                 title="Analysis history"
               >
-                <History size={16} />
-                {repositoryId && history.length > 0 && <span className="history-count-badge">{history.length}</span>}
+                <History size={15} />
+                <span>Analysis history{repositoryId ? ` (${history.length})` : ''}</span>
               </button>
               {historyOpen && (
                 <div className="history-menu" role="menu" aria-label="Analysis history">
@@ -1079,11 +1097,94 @@ const navigate = useNavigate();
       <section className="panel analysis-controls">
         <div className="panel-head"><div><h2>Select a project repository</h2></div></div>
         <div className="analysis-selectors">
-          <label>Repository<select value={repositoryId} onChange={event => setRepositoryId(event.target.value)} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
+          <label>Repository<select value={repositoryId} onChange={event => {
+            const nextRepoId = event.target.value;
+            setRepositoryId(nextRepoId);
+            if (analysisId && analysis && analysis.repositoryId !== nextRepoId) {
+              setAnalysis(null);
+              navigate('/analysis', { replace: true });
+            }
+          }} disabled={!projectId}><option value="">{projectId ? 'Select a repository' : 'Select a project in the top bar first'}</option>{associations.map(item => <option key={item.repositoryId} value={item.repositoryId}>{item.repository.fullName} · {item.selectedCommitSha?.slice(0, 12) ?? 'no commit'}</option>)}</select></label>
           <button className="primary-button" onClick={openAnalyzeModal} disabled={starting || !selectedAssociation?.selectedCommitSha}>{starting ? 'Starting…' : 'Analyze snapshot'}</button>
         </div>
         {selectedAssociation && <p className="analysis-hint">Analysis runs against {selectedAssociation.repository.fullName} at commit <code>{selectedAssociation.selectedCommitSha}</code>. Clone that snapshot from Projects first if it has not been cloned yet.</p>}
       </section>
+
+      {!analysis && (
+        <section className="panel" style={{ marginBottom: 14 }}>
+          <div className="panel-head">
+            <div>
+              <h2><History size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />Analysis history</h2>
+            </div>
+            <span className="form-hint" style={{ margin: 0 }}>
+              {repositoryId
+                ? `${history.length} ${history.length === 1 ? 'run' : 'runs'}`
+                : 'No repository selected'}
+            </span>
+          </div>
+          {!repositoryId ? (
+            <div className="empty-state compact">Select a repository above to view its analysis history.</div>
+          ) : history.length === 0 ? (
+            <div className="empty-state compact">
+              No analysis runs yet for this repository. Click <strong>Analyze snapshot</strong> to start one.
+            </div>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="agent-results-table">
+                <thead>
+                  <tr>
+                    <th>RUN TIME</th>
+                    <th>REPOSITORY & COMMIT</th>
+                    <th>ANALYZER</th>
+                    <th>REGRESSION</th>
+                    <th>STATUS</th>
+                    <th style={{ textAlign: 'right' }}>ACTION</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map(item => {
+                    const statusClass = item.status === 'completed'
+                      ? 'green'
+                      : item.status === 'failed'
+                        ? 'red'
+                        : 'amber';
+                    const regClass = item.regressionStatus === 'passed'
+                      ? 'green'
+                      : item.regressionStatus === 'failed'
+                        ? 'red'
+                        : item.regressionStatus
+                          ? 'amber'
+                          : 'gray';
+                    return (
+                      <tr
+                        key={item.id}
+                        onClick={() => navigate(`/analysis/${item.id}`)}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <td><strong>{new Date(item.createdAt).toLocaleString()}</strong></td>
+                        <td>
+                          <div>{item.repository?.fullName || selectedAssociation?.repository.fullName || 'Repository'}</div>
+                          <code style={{ fontSize: 11, color: '#667085' }}>{item.commitSha.slice(0, 12)}</code>
+                        </td>
+                        <td><code>{item.analyzerVersion}</code></td>
+                        <td>
+                          {item.regressionStatus ? (
+                            <span className={`status ${regClass}`}>{item.regressionStatus}</span>
+                          ) : '—'}
+                        </td>
+                        <td><span className={`status ${statusClass}`}>{item.status}</span></td>
+                        <td style={{ textAlign: 'right' }}>
+                          <span className="secondary-button">Open report</span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {analysis && <section className="analysis-report">
         <div className="analysis-repository-banner">
