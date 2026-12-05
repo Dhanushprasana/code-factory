@@ -1845,24 +1845,6 @@ function SettingsPage() {
         })()}
       </section>
 
-      <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', maxWidth: '820px' }}>
-        <div className="metric-card">
-          <span>Configured Agents</span>
-          <strong>{agents.length}</strong>
-          <small>Registered AI runtimes</small>
-        </div>
-        <div className="metric-card">
-          <span>Ready for Benchmarks</span>
-          <strong style={{ color: '#247044' }}>{readyCount}</strong>
-          <small>Active & verified harnesses</small>
-        </div>
-        <div className="metric-card">
-          <span>Offline / Draft</span>
-          <strong style={{ color: '#667085' }}>{offlineCount}</strong>
-          <small>Pending configuration</small>
-        </div>
-      </div>
-
       <section className="panel agents-section">
         <div className="panel-head">
           <div>
