@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   BarChart3,
   Boxes,
@@ -207,6 +207,7 @@ function ModuleMapSvg({
 }
 
 function Shell() {
+  const { pathname } = useLocation();
   const [modal, setModal] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -255,7 +256,10 @@ function Shell() {
               to={to}
               end={to === '/'}
               title={sidebarCollapsed ? label : undefined}
-              className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+              className={({ isActive }) => {
+                const active = to === '/tasks' ? isActive && pathname !== '/tasks/new' : isActive;
+                return `nav-item ${active ? 'active' : ''}`;
+              }}
             >
               <Icon size={18} /><span>{label}</span>
             </NavLink>
