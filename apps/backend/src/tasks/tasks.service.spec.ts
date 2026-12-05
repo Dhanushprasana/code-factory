@@ -1,3 +1,5 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { TasksService } from './tasks.service';
 
 describe('TasksService', () => {
@@ -70,5 +72,69 @@ describe('TasksService', () => {
         }),
       }),
     );
+  });
+
+  it('rejects task generation when existing repository regression tests have not passed', async () => {
+    const storageRoot = path.resolve(__dirname, '../../../../storage');
+    fs.mkdirSync(storageRoot, { recursive: true });
+    const checkoutPath = fs.mkdtempSync(path.join(storageRoot, 'jest-task-gate-'));
+    try {
+      const snapshotsRepo = {
+        createQueryBuilder: jest.fn().mockReturnValue({
+          addSelect: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          andWhere: jest.fn().mockReturnThis(),
+          getOne: jest.fn().mockResolvedValue({
+            id: 'snap-1',
+            repositoryId: 'repo-1',
+            checkoutPath,
+          }),
+        }),
+      };
+      const service = new TasksService(
+        {} as any,
+        { findOneBy: jest.fn().mockResolvedValue({ id: 'proj-1' }) } as any,
+        {
+          find: jest.fn().mockResolvedValue([
+            {
+              projectId: 'proj-1',
+              repositoryId: 'repo-1',
+              selectedCommitSha: 'abc123',
+              repository: { fullName: 'colinhacks/zod' },
+            },
+          ]),
+        } as any,
+        {
+          find: jest.fn().mockResolvedValue([
+            {
+              id: 'ana-1',
+              repositoryId: 'repo-1',
+              snapshotId: 'snap-1',
+              commitSha: 'abc123',
+              status: 'completed',
+              regressionStatus: 'failed',
+              summary: { modules: [] },
+              report: { overview: 'ok' },
+            },
+          ]),
+        } as any,
+        snapshotsRepo as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+
+      await expect(
+        service.suggestTasks('proj-1', {
+          provider: 'antigravity',
+          analysisIds: ['ana-1'],
+          category: 'feature',
+          difficulty: 'medium',
+          count: 1,
+        }),
+      ).rejects.toThrow('Existing repository tests must pass for colinhacks/zod before generating tasks (status: failed).');
+    } finally {
+      fs.rmSync(checkoutPath, { recursive: true, force: true });
+    }
   });
 });

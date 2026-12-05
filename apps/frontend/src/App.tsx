@@ -2844,6 +2844,9 @@ type TaskContextComponent = {
   analyzedAt: string | null;
   modules: string[];
   ready: boolean;
+  regressionStatus: string | null;
+  regressionError: string | null;
+  testsPassed: boolean;
 };
 
 type TaskGeneration = {
@@ -3004,6 +3007,7 @@ function TaskGeneratorPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [blockedRepoDialog, setBlockedRepoDialog] = useState<TaskContextComponent | null>(null);
 
   useEffect(() => {
     if (projectsError) {
@@ -3040,7 +3044,11 @@ function TaskGeneratorPage() {
     ]).then(([context, runs]) => {
       if (!active) return;
       setComponents(context.components);
-      setSelectedAnalysisIds(context.components.filter(item => item.ready && item.analysisId).map(item => item.analysisId!));
+      setSelectedAnalysisIds(
+        context.components
+          .filter(item => item.ready && item.analysisId && item.testsPassed)
+          .map(item => item.analysisId!),
+      );
       setHistory(runs);
     }).catch(reason => {
       if (active) setError(reason instanceof Error ? reason.message : 'Could not load project task context.');
@@ -3053,7 +3061,12 @@ function TaskGeneratorPage() {
     setCandidateIndex(index);
     setDraft(generation?.candidates?.[index] ?? null);
   };
-  const toggleAnalysis = (analysisId: string) => {
+  const toggleComponent = (component: TaskContextComponent) => {
+    if (!component.ready || !component.analysisId || !component.testsPassed) {
+      setBlockedRepoDialog(component);
+      return;
+    }
+    const analysisId = component.analysisId;
     setSelectedAnalysisIds(current => current.includes(analysisId)
       ? current.filter(id => id !== analysisId)
       : [...current, analysisId]);
@@ -3067,8 +3080,20 @@ function TaskGeneratorPage() {
       setError('Create or select a project before generating tasks.');
       return;
     }
+    const blockedSelected = components.find(
+      item => item.analysisId && selectedAnalysisIds.includes(item.analysisId) && !item.testsPassed,
+    );
+    if (blockedSelected) {
+      setBlockedRepoDialog(blockedSelected);
+      return;
+    }
     if (!selectedAnalysisIds.length) {
-      setError('Select at least one component with a completed analysis for its pinned commit.');
+      const blockedComponent = components.find(item => !item.testsPassed);
+      if (blockedComponent) {
+        setBlockedRepoDialog(blockedComponent);
+        return;
+      }
+      setError('Select at least one component with passed existing repository tests.');
       return;
     }
     const selectedLlm = llmConfigs.find(item => item.id === selectedLlmId);
@@ -3174,13 +3199,39 @@ function TaskGeneratorPage() {
         <p className="form-hint">Only the selected project's connected repositories and their current pinned commits can be used as task context.</p>
         <div className="task-context-picker">
           <div className="task-subhead"><strong>Analyzed project components</strong><span>{selectedAnalysisIds.length} selected</span></div>
-          {components.length ? components.map(component => <label className="task-context-option" key={component.repositoryId}>
-            <input type="checkbox" checked={Boolean(component.analysisId && selectedAnalysisIds.includes(component.analysisId))} disabled={!component.ready || !component.analysisId} onChange={() => component.analysisId && toggleAnalysis(component.analysisId)} />
-            <span><b>{component.repositoryName}</b><small>{component.role} · {component.branch || 'branch unavailable'} · {component.commitSha?.slice(0, 12) ?? 'No pinned commit'}</small>
-              <small>{component.ready ? `${component.modules.length} modules · analyzed ${component.analyzedAt ? new Date(component.analyzedAt).toLocaleDateString() : ''}` : 'Clone the selected snapshot and complete its repository analysis first.'}</small>
-            </span>
-            <span className={`status ${component.ready ? 'green' : 'amber'}`}>{component.ready ? 'Ready' : 'Needs analysis'}</span>
-          </label>) : <div className="empty-state compact">Connect, clone, and analyze a repository before creating a task.</div>}
+          {components.length ? components.map(component => {
+            const canSelect = Boolean(component.ready && component.analysisId && component.testsPassed);
+            const checked = Boolean(canSelect && component.analysisId && selectedAnalysisIds.includes(component.analysisId));
+            const testLabel = !component.ready
+              ? 'Needs analysis'
+              : component.testsPassed
+                ? 'Tests passed'
+                : component.regressionStatus === 'running'
+                  ? 'Tests running'
+                  : component.regressionStatus === 'failed'
+                    ? 'Tests failed'
+                    : 'Tests not passed';
+            return <label
+              className="task-context-option"
+              key={component.repositoryId}
+              onClick={event => {
+                if (!canSelect) {
+                  event.preventDefault();
+                  setBlockedRepoDialog(component);
+                }
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() => toggleComponent(component)}
+              />
+              <span><b>{component.repositoryName}</b><small>{component.role} · {component.branch || 'branch unavailable'} · {component.commitSha?.slice(0, 12) ?? 'No pinned commit'}</small>
+                <small>{component.ready ? `${component.modules.length} modules · analyzed ${component.analyzedAt ? new Date(component.analyzedAt).toLocaleDateString() : ''}` : 'Clone the selected snapshot and complete its repository analysis first.'}</small>
+              </span>
+              <span className={`status ${canSelect ? 'green' : 'amber'}`}>{testLabel}</span>
+            </label>;
+          }) : <div className="empty-state compact">Connect, clone, and analyze a repository before creating a task.</div>}
         </div>
         <div className="field-grid">
           <label>Task idea (optional)
@@ -3235,7 +3286,7 @@ function TaskGeneratorPage() {
         <p className="form-hint">
           LLMs are configured on the <Link to="/settings">Settings page</Link>. Task generation uses the LLM selected in this dropdown; source context goes only to the selected provider.
         </p>
-        <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedAnalysisIds.length || !selectedLlmId}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
+        <div className="task-form-actions"><button className="primary-button" onClick={generate} disabled={busy || !selectedLlmId || (!selectedAnalysisIds.length && components.length === 0)}><Sparkles size={16} />{busy ? 'Generating from repository context…' : 'Generate task drafts'}</button></div>
       </section>
       <div className="task-right-column">
         <section className="panel task-guardrails">
@@ -3314,6 +3365,49 @@ function TaskGeneratorPage() {
         </section>
       </div>
     </div>
+    {blockedRepoDialog && (
+      <div className="modal-backdrop" role="presentation" onMouseDown={() => setBlockedRepoDialog(null)}>
+        <div
+          className="modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Repository tests required for ${blockedRepoDialog.repositoryName}`}
+          onMouseDown={event => event.stopPropagation()}
+        >
+          <span className="eyebrow">Existing repository tests required</span>
+          <h2>{blockedRepoDialog.repositoryName}</h2>
+          <p className="form-hint" style={{ marginTop: 4 }}>
+            {blockedRepoDialog.branch || 'branch unavailable'} · {blockedRepoDialog.commitSha?.slice(0, 12) ?? 'No pinned commit'}
+            {' · '}
+            Test status: <strong>{!blockedRepoDialog.ready ? 'analysis incomplete' : (blockedRepoDialog.regressionStatus ?? 'not_run')}</strong>
+          </p>
+          <p>
+            Task generation is only allowed after the existing repository regression tests pass for this repository.
+          </p>
+          {blockedRepoDialog.regressionError && (
+            <div className="inline-notice error" role="alert" style={{ marginBottom: 12 }}>
+              {blockedRepoDialog.regressionError}
+            </div>
+          )}
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={() => setBlockedRepoDialog(null)}>
+              Close
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                const target = blockedRepoDialog.analysisId ? `/analysis/${blockedRepoDialog.analysisId}` : '/analysis';
+                setBlockedRepoDialog(null);
+                navigate(target);
+              }}
+            >
+              Open Repository Analysis
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
   </div>;
 }
 

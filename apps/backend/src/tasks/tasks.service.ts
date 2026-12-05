@@ -150,6 +150,9 @@ export class TasksService {
         analyzedAt: analysis?.createdAt ?? null,
         modules,
         ready: Boolean(analysis && snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)),
+        regressionStatus: analysis?.regressionStatus ?? null,
+        regressionError: analysis?.regressionError ?? null,
+        testsPassed: analysis?.regressionStatus === 'passed',
       };
     }));
     return { projectId, components };
@@ -493,6 +496,11 @@ export class TasksService {
       this.assertStoragePath(snapshot.checkoutPath);
       if (!analysis.summary || !analysis.report) {
         throw new BadRequestException('A selected analysis does not contain a complete report.');
+      }
+      if (analysis.regressionStatus !== 'passed') {
+        throw new BadRequestException(
+          `Existing repository tests must pass for ${association.repository.fullName} before generating tasks (status: ${analysis.regressionStatus ?? 'not_run'}).`,
+        );
       }
       resolved.push({
         repository_id: analysis.repositoryId,
