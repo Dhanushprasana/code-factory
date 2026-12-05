@@ -3264,15 +3264,18 @@ function TaskLibraryPage() {
                   <span className="eyebrow">Harbor Package · {selectedPackageDetail.packageId}</span>
                   <h2>{selectedPackageDetail.title}</h2>
                 </div>
-                <div className="panel-actions" style={{ alignItems: 'center' }}>
+                <div className="panel-actions" style={{ alignItems: 'center', marginLeft: 'auto', flexShrink: 0 }}>
+                  <span className="status green">finalized</span>
                   <a
-                    className="secondary-button"
+                    className="icon-button"
                     href={`${apiUrl}/harbor-packages/${encodeURIComponent(selectedPackageDetail.packageId)}/download`}
                     download={`${selectedPackageDetail.packageId}.zip`}
+                    title="Download ZIP"
+                    aria-label="Download ZIP"
+                    style={{ textDecoration: 'none' }}
                   >
-                    <Download size={14} /> Download ZIP
+                    <Download size={16} />
                   </a>
-                  <span className="status green">finalized</span>
                 </div>
               </div>
               <div className="package-files-browser">
