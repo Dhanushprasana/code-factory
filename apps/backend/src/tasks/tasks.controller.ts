@@ -203,6 +203,14 @@ export class TasksController {
     return this.harborRunner.getRunArtifacts(jobId);
   }
 
+  @Get('harbor/runs/:jobId/test-cases')
+  getHarborRunTestCases(
+    @Param('jobId') jobId: string,
+    @Query('packageId') packageId?: string,
+  ) {
+    return this.harborRunner.getRunTestCases(jobId, packageId);
+  }
+
   @Get('harbor/runs/:jobId/workspace/tree')
   getHarborRunWorkspaceTree(
     @Param('jobId') jobId: string,
