@@ -461,7 +461,7 @@ function PageHeader({ title, action }: { title: string; action?: React.ReactNode
 }
 
 function Overview() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { setProjectId } = useProject();
   const [dashboard, setDashboard] = useState<{ totalProjects: number; repositoriesConnected: number } | null>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -524,7 +524,7 @@ function ProjectRow({ name, repos, status, onClick }: { name: string; repos: str
 }
 
 function Projects({ onNewProject }: { onNewProject: () => void }) {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { projects, projectId, setProjectId, projectsError, refreshProjects } = useProject();
   const [components, setComponents] = useState<any[]>([]);
   const [repoModal, setRepoModal] = useState(false);
@@ -633,7 +633,7 @@ function Projects({ onNewProject }: { onNewProject: () => void }) {
 }
 
 function AnalysisPage() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { analysisId } = useParams();
   const [searchParams] = useSearchParams();
   const { projectId, setProjectId, projectsError } = useProject();
@@ -2867,7 +2867,7 @@ const taskCategories = [
 ] as const;
 
 function TaskGeneratorPage() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { projectId, projectsError } = useProject();
   const [components, setComponents] = useState<TaskContextComponent[]>([]);
   const [selectedAnalysisIds, setSelectedAnalysisIds] = useState<string[]>([]);
@@ -3291,7 +3291,7 @@ function TaskGeneratorPage() {
 }
 
 function TaskLibraryPage() {
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const { taskId } = useParams();
   const { projects, projectId, projectsError } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
@@ -4018,6 +4018,27 @@ function TaskLibraryPage() {
   </div>;
 }
 
+type SplitTestCounts = {
+  featurePassed: number;
+  featureTotal: number;
+  regressionPassed: number;
+  regressionTotal: number;
+};
+
+function summarizeSplitTests(payload: {
+  newFeatureTestCases?: Array<{ result?: string }>;
+  regressionTestCases?: Array<{ result?: string }>;
+}): SplitTestCounts {
+  const feat = Array.isArray(payload.newFeatureTestCases) ? payload.newFeatureTestCases : [];
+  const reg = Array.isArray(payload.regressionTestCases) ? payload.regressionTestCases : [];
+  return {
+    featurePassed: feat.filter(item => item.result === 'passed').length,
+    featureTotal: feat.length,
+    regressionPassed: reg.filter(item => item.result === 'passed').length,
+    regressionTotal: reg.length,
+  };
+}
+
 function BenchmarksPage() {
   type Agent = {
     id: string;
@@ -4071,7 +4092,7 @@ function BenchmarksPage() {
     assignments: BenchmarkAssignment[];
   };
 
-  const navigate = useNavigate();
+const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = searchParams.get('tab') === 'harbor' ? 'harbor' : 'benchmark';
   const setActiveTab = (tab: 'benchmark' | 'harbor') => {
@@ -4089,6 +4110,8 @@ function BenchmarksPage() {
   const [selectedHarborPackageIds, setSelectedHarborPackageIds] = useState<string[]>([]);
   const [harborBusy, setHarborBusy] = useState(false);
   const [liveExecutionLogs, setLiveExecutionLogs] = useState<Record<string, string>>({});
+  const [harborTestCounts, setHarborTestCounts] = useState<Record<string, SplitTestCounts>>({});
+  const [evalTestCounts, setEvalTestCounts] = useState<Record<string, SplitTestCounts>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -4107,7 +4130,10 @@ function BenchmarksPage() {
       setHarborPackages(pkgItems);
       setHarborRuns(runItems);
       setSelectedHarborAgentIds(prev => (prev.length ? prev : agentItems.filter(a => a.status === 'ready').map(a => a.id)));
-      setSelectedHarborPackageIds(prev => (prev.length ? prev : pkgItems.map(p => p.packageId)));
+      const scopedPkgs = projectId
+        ? pkgItems.filter(p => p.projectId === projectId || taskItems.some(t => t.id === p.taskId))
+        : pkgItems;
+      setSelectedHarborPackageIds(scopedPkgs.map(p => p.packageId));
     });
   }, [projectId]);
 
@@ -4188,6 +4214,64 @@ function BenchmarksPage() {
     };
   }, [benchmark]);
 
+  useEffect(() => {
+    const completedRuns = harborRuns.filter(
+      run => (run.status === 'passed' || run.status === 'failed') && !harborTestCounts[run.jobId],
+    );
+    if (!completedRuns.length) return;
+    let cancelled = false;
+    Promise.all(
+      completedRuns.map(run =>
+        request<{
+          newFeatureTestCases?: Array<{ result?: string }>;
+          regressionTestCases?: Array<{ result?: string }>;
+        }>(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`)
+          .then(payload => ({ key: run.jobId, counts: summarizeSplitTests(payload) }))
+          .catch(() => null),
+      ),
+    ).then(results => {
+      if (cancelled) return;
+      setHarborTestCounts(prev => {
+        const next = { ...prev };
+        for (const item of results) {
+          if (item) next[item.key] = item.counts;
+        }
+        return next;
+      });
+    });
+    return () => { cancelled = true; };
+  }, [harborRuns]);
+
+  useEffect(() => {
+    const completedEvals = (benchmark?.assignments ?? [])
+      .map(a => a.executions?.[0]?.submissions?.[0]?.evaluations?.[0])
+      .filter((ev): ev is NonNullable<typeof ev> =>
+        Boolean(ev && (ev.status === 'completed' || ev.status === 'failed') && !evalTestCounts[ev.id]),
+      );
+    if (!completedEvals.length) return;
+    let cancelled = false;
+    Promise.all(
+      completedEvals.map(ev =>
+        request<{
+          newFeatureTestCases?: Array<{ result?: string }>;
+          regressionTestCases?: Array<{ result?: string }>;
+        }>(`${apiUrl}/evaluations/${encodeURIComponent(ev.id)}/test-cases`)
+          .then(payload => ({ key: ev.id, counts: summarizeSplitTests(payload) }))
+          .catch(() => null),
+      ),
+    ).then(results => {
+      if (cancelled) return;
+      setEvalTestCounts(prev => {
+        const next = { ...prev };
+        for (const item of results) {
+          if (item) next[item.key] = item.counts;
+        }
+        return next;
+      });
+    });
+    return () => { cancelled = true; };
+  }, [benchmark]);
+
   const executeAgents = async () => {
     if (!taskId || selectedAgentIds.length === 0) {
       setError('Select a task and at least one agent.');
@@ -4252,7 +4336,88 @@ function BenchmarksPage() {
     label: agent.name,
     sublabel: agent.modelName,
   }));
-  const harborPackageOptions = harborPackages.map(pkg => ({
+  const projectTaskIds = useMemo(() => new Set(tasks.map(t => t.id)), [tasks]);
+  const harborPackageById = useMemo(
+    () => new Map(harborPackages.map(pkg => [pkg.packageId, pkg])),
+    [harborPackages],
+  );
+  const scopedHarborPackages = useMemo(() => {
+    if (!projectId) return harborPackages;
+    return harborPackages.filter(
+      pkg => pkg.projectId === projectId || projectTaskIds.has(pkg.taskId),
+    );
+  }, [harborPackages, projectId, projectTaskIds]);
+  const scopedHarborRuns = useMemo(() => {
+    if (!projectId) return harborRuns;
+    return harborRuns.filter(run => {
+      if (!run.packageId) return false;
+      const pkg = harborPackageById.get(run.packageId);
+      if (pkg) return pkg.projectId === projectId || projectTaskIds.has(pkg.taskId);
+      const inferredTaskId = run.packageId.replace(/-v\d+$/, '');
+      return projectTaskIds.has(inferredTaskId);
+    });
+  }, [harborRuns, projectId, harborPackageById, projectTaskIds]);
+
+  const activeProjectName = projectId
+    ? (projects.find(p => p.id === projectId)?.name ?? 'Selected project')
+    : 'All projects';
+
+  const harborProjectGroups = useMemo(() => {
+    const groups = new Map<string, {
+      projectId: string;
+      projectName: string;
+      tasks: Map<string, { packageId: string; title: string; runs: HarborRunEntry[] }>;
+    }>();
+    const ensureGroup = (pId: string, pName: string) => {
+      if (!groups.has(pId)) {
+        groups.set(pId, { projectId: pId, projectName: pName, tasks: new Map() });
+      }
+      return groups.get(pId)!;
+    };
+    const resolveProj = (pkgId: string | null, fallbackTitle?: string) => {
+      const pkg = pkgId ? harborPackageById.get(pkgId) : undefined;
+      if (pkg) {
+        const name = pkg.projectName?.trim()
+          || (pkg.projectId ? projects.find(p => p.id === pkg.projectId)?.name : undefined)
+          || 'Unassigned';
+        return { pId: pkg.projectId || 'unassigned', pName: name, title: pkg.title };
+      }
+      const inferredTaskId = pkgId ? pkgId.replace(/-v\d+$/, '') : '';
+      const matchedTask = tasks.find(t => t.id === inferredTaskId);
+      if (matchedTask) {
+        const name = matchedTask.projectName
+          || projects.find(p => p.id === matchedTask.projectId)?.name
+          || 'Unassigned';
+        return { pId: matchedTask.projectId || 'unassigned', pName: name, title: matchedTask.title };
+      }
+      return { pId: 'unassigned', pName: 'Other / Multi-package', title: fallbackTitle || pkgId || 'All packages' };
+    };
+
+    for (const pkg of scopedHarborPackages) {
+      const { pId, pName, title } = resolveProj(pkg.packageId, pkg.title);
+      const grp = ensureGroup(pId, pName);
+      if (!grp.tasks.has(pkg.packageId)) {
+        grp.tasks.set(pkg.packageId, { packageId: pkg.packageId, title, runs: [] });
+      }
+    }
+    for (const run of scopedHarborRuns) {
+      const key = run.packageId || `job:${run.jobId}`;
+      const { pId, pName, title } = resolveProj(run.packageId, run.taskTitle);
+      const grp = ensureGroup(pId, pName);
+      if (!grp.tasks.has(key)) {
+        grp.tasks.set(key, { packageId: run.packageId || 'multi-package', title, runs: [] });
+      }
+      grp.tasks.get(key)!.runs.push(run);
+    }
+
+    return Array.from(groups.values()).map(g => ({
+      projectId: g.projectId,
+      projectName: g.projectName,
+      tasks: Array.from(g.tasks.values()),
+    }));
+  }, [scopedHarborPackages, scopedHarborRuns, harborPackageById, projects, tasks]);
+
+  const harborPackageOptions = scopedHarborPackages.map(pkg => ({
     value: pkg.packageId,
     label: pkg.title,
     sublabel: pkg.packageId,
@@ -4288,7 +4453,7 @@ function BenchmarksPage() {
           onClick={() => setActiveTab('harbor')}
         >
           <Boxes size={14} style={{ verticalAlign: 'text-bottom', marginRight: 5 }} />
-          Harbor Evaluation ({harborRuns.length})
+          Harbor Evaluation ({scopedHarborRuns.length})
         </button>
       </div>
     </div>
@@ -4302,7 +4467,7 @@ function BenchmarksPage() {
               options={harborPackageOptions}
               selectedValues={selectedHarborPackageIds}
               onChange={setSelectedHarborPackageIds}
-              allOptionLabel={`All Finalized Packages (${harborPackages.length})`}
+              allOptionLabel={`All Finalized Packages (${scopedHarborPackages.length})`}
               placeholder="Select packages"
               pluralNoun="packages"
             />
@@ -4327,68 +4492,124 @@ function BenchmarksPage() {
           </div>
         </section>
 
-        {!harborRuns.length && (
+        {!harborProjectGroups.length && (
           <div className="empty-state compact">
-            Select agents and finalized Harbor packages to execute and compare Harbor runs.
+            {projectId
+              ? `No finalized tasks or Harbor runs yet for ${activeProjectName}.`
+              : 'Select agents and finalized Harbor packages to execute and compare Harbor runs.'}
           </div>
         )}
 
-        {harborRuns.map(run => {
-          const canOpenIde = run.status !== 'queued' && run.status !== 'running';
-          const statusClass = run.status === 'passed'
-            ? 'green'
-            : run.status === 'failed'
-              ? 'red'
-              : run.status === 'running' || run.status === 'queued'
-                ? 'amber'
-                : 'gray';
-          return (
-            <section
-              className="panel benchmark-agent-card"
-              key={run.id}
-              onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
-              style={{ cursor: 'pointer' }}
-            >
-              <div className="panel-head">
-                <div>
-                  <h2>{run.agentName}</h2>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {canOpenIde ? (
-                    <a
-                      className="secondary-button"
-                      href={`/ide/harbor/${encodeURIComponent(run.jobId)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={event => event.stopPropagation()}
-                    >
-                      <Code2 size={14} /> Open in IDE
-                    </a>
+        {harborProjectGroups.map(projectGroup => (
+          <section className="panel" key={projectGroup.projectId} style={{ marginBottom: 16 }}>
+            <div className="panel-head">
+              <div>
+                <span className="eyebrow">Project</span>
+                <h2>{projectGroup.projectName}</h2>
+              </div>
+              <span className="form-hint" style={{ margin: 0 }}>
+                {projectGroup.tasks.length} {projectGroup.tasks.length === 1 ? 'task' : 'tasks'}
+              </span>
+            </div>
+            <div style={{ padding: '12px 16px', display: 'grid', gap: 12 }}>
+              {projectGroup.tasks.map(taskItem => (
+                <details className="benchmark-evidence" style={{ margin: 0 }} key={taskItem.packageId} open>
+                  <summary style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <span>
+                      <strong>{taskItem.title}</strong>
+                      <code style={{ marginLeft: 8, fontSize: 11, color: '#667085' }}>{taskItem.packageId}</code>
+                    </span>
+                    <span className="analysis-tag">
+                      {taskItem.runs.length} model {taskItem.runs.length === 1 ? 'run' : 'runs'}
+                    </span>
+                  </summary>
+                  {taskItem.runs.length === 0 ? (
+                    <div className="empty-state compact">No model runs yet for this task.</div>
                   ) : (
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      disabled
-                      title="Available once Harbor run completes"
-                      onClick={event => event.stopPropagation()}
-                    >
-                      <Code2 size={14} /> Open in IDE
-                    </button>
+                    <div style={{ overflowX: 'auto', borderTop: '1px solid #edf0f4', background: '#fff' }}>
+                      <table className="agent-results-table">
+                        <thead>
+                          <tr>
+                            <th>MODEL / AGENT</th>
+                            <th>FEATURE TESTS</th>
+                            <th>REGRESSION</th>
+                            <th>SCORE</th>
+                            <th>DURATION</th>
+                            <th>STATUS</th>
+                            <th style={{ textAlign: 'right' }}>IDE</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {taskItem.runs.map(run => {
+                            const canOpenIde = run.status !== 'queued' && run.status !== 'running';
+                            const counts = harborTestCounts[run.jobId];
+                            const statusClass = run.status === 'passed'
+                              ? 'green'
+                              : run.status === 'failed'
+                                ? 'red'
+                                : run.status === 'running' || run.status === 'queued'
+                                  ? 'amber'
+                                  : 'gray';
+                            return (
+                              <tr
+                                key={run.id}
+                                onClick={() => navigate(`/benchmarks/harbor-runs/${encodeURIComponent(run.jobId)}`)}
+                                style={{ cursor: 'pointer' }}
+                              >
+                                <td>
+                                  <strong>{run.agentName}</strong>
+                                  <div style={{ fontSize: 11, color: '#667085' }}>{run.modelName || '—'}</div>
+                                </td>
+                                <td>
+                                  {counts && counts.featureTotal > 0
+                                    ? `${counts.featurePassed}/${counts.featureTotal}`
+                                    : run.status === 'running' || run.status === 'queued'
+                                      ? 'Running…'
+                                      : '—'}
+                                </td>
+                                <td>
+                                  {counts && counts.regressionTotal > 0
+                                    ? `${counts.regressionPassed}/${counts.regressionTotal}`
+                                    : run.status === 'running' || run.status === 'queued'
+                                      ? 'Running…'
+                                      : '—'}
+                                </td>
+                                <td><strong>{run.score}%</strong></td>
+                                <td>{run.durationSeconds ? `${Math.round(run.durationSeconds)}s` : '—'}</td>
+                                <td><span className={`status ${statusClass}`}>{run.status}</span></td>
+                                <td style={{ textAlign: 'right' }} onClick={event => event.stopPropagation()}>
+                                  {canOpenIde ? (
+                                    <a
+                                      className="secondary-button"
+                                      href={`/ide/harbor/${encodeURIComponent(run.jobId)}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                    >
+                                      <Code2 size={14} /> Open in IDE
+                                    </a>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="secondary-button"
+                                      disabled
+                                      title="Available once Harbor run completes"
+                                    >
+                                      <Code2 size={14} /> Open in IDE
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
-                  <span className={`status ${statusClass}`}>{run.status}</span>
-                </div>
-              </div>
-              <div className="benchmark-score-grid">
-                <div><span>Score</span><strong>{run.score}</strong><small>%</small></div>
-                <div><span>Tasks passed</span><strong>{run.passedTasks}</strong><small>/ {run.totalTasks}</small></div>
-                <div><span>Duration</span><strong>{run.durationSeconds ? `${Math.round(run.durationSeconds)}s` : '—'}</strong><small>runtime</small></div>
-                <div><span>Model</span><strong style={{ fontSize: 13 }}>{run.modelName || '—'}</strong><small>agent model</small></div>
-                <div><span>Package</span><strong style={{ fontSize: 13 }}>{run.taskTitle || run.packageId || '—'}</strong><small>{new Date(run.startedAt).toLocaleString()}</small></div>
-              </div>
-              {run.error && <div className="inline-notice error" role="alert">{run.error}</div>}
-            </section>
-          );
-        })}
+                </details>
+              ))}
+            </div>
+          </section>
+        ))}
       </>
     ) : (
       <>
@@ -4432,6 +4653,50 @@ function BenchmarksPage() {
     </section>
 
     {!benchmark?.assignments?.length && <div className="empty-state compact">Select a task and execute configured agents to compare submissions.</div>}
+
+    {benchmark?.assignments?.length ? (
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <div className="panel-head">
+          <div><h2>Agent results</h2></div>
+          <span className="form-hint" style={{ margin: 0 }}>{benchmark.assignments.length} {benchmark.assignments.length === 1 ? 'agent' : 'agents'}</span>
+        </div>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="agent-results-table">
+            <thead>
+              <tr>
+                <th>AGENT</th>
+                <th>FEATURE TESTS</th>
+                <th>REGRESSION</th>
+                <th>TOTAL SCORE</th>
+                <th>STATUS</th>
+              </tr>
+            </thead>
+            <tbody>
+              {benchmark.assignments.map(assignment => {
+                const execution = assignment.executions?.[0];
+                const evaluation = execution?.submissions?.[0]?.evaluations?.[0];
+                const counts = evaluation ? evalTestCounts[evaluation.id] : undefined;
+                const statusText = evaluation?.status ?? execution?.status ?? assignment.status;
+                const statusClass = execution?.status === 'submitted' && evaluation?.status === 'completed'
+                  ? 'green'
+                  : execution?.status === 'failed' || evaluation?.status === 'failed'
+                    ? 'amber'
+                    : 'gray';
+                return (
+                  <tr key={`task-summary-${assignment.id}`}>
+                    <td><strong>{assignment.agent.name}</strong></td>
+                    <td>{counts && counts.featureTotal > 0 ? `${counts.featurePassed}/${counts.featureTotal}` : '—'}</td>
+                    <td>{counts && counts.regressionTotal > 0 ? `${counts.regressionPassed}/${counts.regressionTotal}` : '—'}</td>
+                    <td><strong>{evaluation?.totalScore ?? '—'}</strong></td>
+                    <td><span className={`status ${statusClass}`}>{statusText}</span></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    ) : null}
 
     {benchmark?.assignments?.map(assignment => {
       const execution = assignment.executions?.[0];

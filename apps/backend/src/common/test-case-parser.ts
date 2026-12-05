@@ -20,6 +20,7 @@ export interface ExtractedTestCase {
 
 export function parseRunnerTestCases(
   repositories: Array<Record<string, unknown>>,
+  scope: 'all' | 'public' | 'hidden' = 'all',
 ): RunnerTestCase[] {
   const cases: RunnerTestCase[] = [];
   const seen = new Set<string>();
@@ -33,9 +34,9 @@ export function parseRunnerTestCases(
 
   for (const repo of repositories) {
     const commandBuckets = [
-      ...(Array.isArray(repo.tests) ? (repo.tests as Array<Record<string, unknown>>) : []),
-      ...(Array.isArray(repo.public_tests) ? (repo.public_tests as Array<Record<string, unknown>>) : []),
-      ...(Array.isArray(repo.hidden_tests) ? (repo.hidden_tests as Array<Record<string, unknown>>) : []),
+      ...(scope !== 'hidden' && Array.isArray(repo.tests) ? (repo.tests as Array<Record<string, unknown>>) : []),
+      ...(scope !== 'hidden' && Array.isArray(repo.public_tests) ? (repo.public_tests as Array<Record<string, unknown>>) : []),
+      ...(scope !== 'public' && Array.isArray(repo.hidden_tests) ? (repo.hidden_tests as Array<Record<string, unknown>>) : []),
     ];
     for (const cmd of commandBuckets) {
       const raw = stripAnsi(

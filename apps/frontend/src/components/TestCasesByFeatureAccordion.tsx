@@ -14,10 +14,12 @@ export function TestCasesByFeatureAccordion({
   testCases,
   existingFeatures,
   defaultOpen = false,
+  title = 'Test cases by existing feature',
 }: {
   testCases: ExtractedTestCaseItem[];
   existingFeatures: Array<Record<string, any>>;
   defaultOpen?: boolean;
+  title?: string;
 }) {
   const [filterText, setFilterText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'passed' | 'failed' | 'skipped' | 'not_run'>('all');
@@ -85,7 +87,7 @@ export function TestCasesByFeatureAccordion({
   const skippedCount = testCases.filter(c => c.result === 'skipped').length;
 
   return <details className="benchmark-evidence" style={{ margin: '10px 0 0' }} open={defaultOpen}>
-    <summary>Test cases by existing feature ({testCases.length} across {groups.length} features) · {passedCount} passed · {failedCount} failed · {skippedCount} skipped</summary>
+    <summary>{title} ({testCases.length} across {groups.length} {groups.length === 1 ? 'feature' : 'features'}) · {passedCount} passed · {failedCount} failed · {skippedCount} skipped</summary>
     <div style={{ padding: '10px 12px', display: 'grid', gap: '8px' }}>
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
         <input
@@ -156,6 +158,8 @@ export function RemoteTestCasesByFeature({
 }) {
   const [data, setData] = useState<{
     testCases: ExtractedTestCaseItem[];
+    regressionTestCases?: ExtractedTestCaseItem[];
+    newFeatureTestCases?: ExtractedTestCaseItem[];
     existingFeatures: Array<Record<string, any>>;
   }>({ testCases: [], existingFeatures: [] });
 
@@ -164,12 +168,19 @@ export function RemoteTestCasesByFeature({
     fetch(endpoint)
       .then(async res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json() as Promise<{ testCases?: ExtractedTestCaseItem[]; existingFeatures?: Array<Record<string, any>> }>;
+        return res.json() as Promise<{
+          testCases?: ExtractedTestCaseItem[];
+          regressionTestCases?: ExtractedTestCaseItem[];
+          newFeatureTestCases?: ExtractedTestCaseItem[];
+          existingFeatures?: Array<Record<string, any>>;
+        }>;
       })
       .then(res => {
         if (active) {
           setData({
             testCases: Array.isArray(res.testCases) ? res.testCases : [],
+            regressionTestCases: Array.isArray(res.regressionTestCases) ? res.regressionTestCases : undefined,
+            newFeatureTestCases: Array.isArray(res.newFeatureTestCases) ? res.newFeatureTestCases : undefined,
             existingFeatures: Array.isArray(res.existingFeatures) ? res.existingFeatures : [],
           });
         }
@@ -179,6 +190,29 @@ export function RemoteTestCasesByFeature({
       });
     return () => { active = false; };
   }, [endpoint, refreshKey]);
+
+  if (data.regressionTestCases !== undefined || data.newFeatureTestCases !== undefined) {
+    return (
+      <>
+        {data.newFeatureTestCases && data.newFeatureTestCases.length > 0 && (
+          <TestCasesByFeatureAccordion
+            title="New feature tests"
+            testCases={data.newFeatureTestCases}
+            existingFeatures={data.existingFeatures}
+            defaultOpen
+          />
+        )}
+        {data.regressionTestCases && data.regressionTestCases.length > 0 && (
+          <TestCasesByFeatureAccordion
+            title="Existing regression tests"
+            testCases={data.regressionTestCases}
+            existingFeatures={data.existingFeatures}
+            defaultOpen={defaultOpen}
+          />
+        )}
+      </>
+    );
+  }
 
   return (
     <TestCasesByFeatureAccordion

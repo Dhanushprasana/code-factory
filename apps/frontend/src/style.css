@@ -467,3 +467,19 @@ button.project-card:hover,.project-card:hover{border-color:#98a2b3;box-shadow:0 
 .agent-exec-cell{display:flex;flex-direction:column;gap:2px;font-size:12px;color:#344054}
 .agent-exec-cell small{font-size:11px;color:#667085}
 .agent-table-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;white-space:nowrap}
+.harbor-metric-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.harbor-metric-grid .metric-card{padding:16px 18px;min-width:0}
+.harbor-metric-grid .metric-card strong{font-size:22px;line-height:1.25}
+.harbor-metric-grid .metric-card strong.harbor-metric-text{font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.harbor-metric-grid .metric-card small.harbor-metric-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:1100px){.harbor-metric-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:650px){.harbor-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.agent-results-table{width:100%;border-collapse:collapse;font-size:13px}
+.agent-results-table th{text-align:left;padding:10px 18px;font-size:11px;font-weight:700;letter-spacing:.04em;color:#667085;border-bottom:1px solid #edf0f4;background:#fafbfc}
+.agent-results-table td{padding:12px 18px;color:#344054;border-bottom:1px solid #edf0f4;vertical-align:middle}
+.agent-results-table tbody tr:last-child td{border-bottom:0}
+.agent-results-table tbody tr:hover{background:#f8fafc}
+.model-task-matrix th{max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.matrix-cell{display:grid;gap:4px}
+.matrix-cell-top{display:flex;align-items:center;gap:8px}
+.matrix-cell-sub{font-size:11px;color:#667085;white-space:nowrap}
