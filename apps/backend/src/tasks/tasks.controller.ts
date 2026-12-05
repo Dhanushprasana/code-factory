@@ -146,6 +146,11 @@ export class TasksController {
     return this.referenceSolutions.executeValidation(referenceId);
   }
 
+  @Get('references/:id/test-cases')
+  getReferenceTestCases(@Param('id') referenceId: string) {
+    return this.referenceSolutions.getReferenceTestCases(referenceId);
+  }
+
   @Patch('references/:id/review')
   reviewReference(@Param('id') referenceId: string, @Body() body: Record<string, unknown>) {
     return this.referenceSolutions.review(referenceId, body);

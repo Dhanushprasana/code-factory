@@ -16,6 +16,11 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { request as undiciRequest } from 'undici';
 import { Repository } from 'typeorm';
+import {
+  extractExistingFeaturesFromAnalysis,
+  extractWorkspaceTestCases,
+  parseRunnerTestCases,
+} from '../common/test-case-parser';
 import { AgentConfigEntity } from '../agents/entities/agent-config.entity';
 import { AgentEntity } from '../agents/entities/agent.entity';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
@@ -644,6 +649,71 @@ export class AgentBenchmarkService {
     });
     if (!evaluation) throw new NotFoundException('Evaluation was not found.');
     return evaluation;
+  }
+
+  async getEvaluationTestCases(evaluationId: string) {
+    const evaluation = await this.evaluations.findOne({
+      where: { id: evaluationId },
+      relations: ['reference', 'submission', 'submission.execution', 'submission.execution.assignment'],
+    });
+    if (!evaluation) throw new NotFoundException('Evaluation was not found.');
+
+    const assignment = evaluation.submission?.execution?.assignment;
+    const manifest = Array.isArray(assignment?.baselineManifest) ? assignment.baselineManifest : [];
+    const firstEntry = manifest[0] as { analysisId?: string; snapshotId?: string; repositoryId?: string } | undefined;
+    const analysis = firstEntry?.analysisId
+      ? await this.analyses.findOneBy({ id: firstEntry.analysisId })
+      : firstEntry?.repositoryId
+        ? await this.analyses.findOne({
+          where: { repositoryId: firstEntry.repositoryId, status: 'completed' },
+          order: { createdAt: 'DESC' },
+        })
+        : null;
+
+    const existingFeatures = extractExistingFeaturesFromAnalysis(analysis);
+    const report = (analysis?.report ?? {}) as { tests?: { files?: unknown } };
+    const reportTestFiles = Array.isArray(report.tests?.files)
+      ? report.tests.files.filter((item): item is string => typeof item === 'string')
+      : [];
+    const generatedTestFiles = (evaluation.reference?.tests ?? [])
+      .map((item) => item?.file_path)
+      .filter((item): item is string => typeof item === 'string' && item.length > 0);
+    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
+
+    const repoId = firstEntry?.repositoryId ?? '';
+    const evalRepoDir = evaluation.workspacePath && repoId
+      ? path.join(evaluation.workspacePath, 'repositories', repoId)
+      : '';
+    let checkoutPath = evalRepoDir && fs.existsSync(evalRepoDir) ? evalRepoDir : '';
+    if (!checkoutPath && firstEntry?.snapshotId) {
+      const snapshot = await this.snapshots
+        .createQueryBuilder('snapshot')
+        .addSelect('snapshot.checkoutPath')
+        .where('snapshot.id = :snapshotId', { snapshotId: firstEntry.snapshotId })
+        .getOne();
+      if (snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)) {
+        checkoutPath = snapshot.checkoutPath;
+      }
+    }
+
+    if (!checkoutPath) {
+      return { evaluationId, status: evaluation.status, testCases: [], existingFeatures };
+    }
+
+    const runnerRepos = Array.isArray(evaluation.testResults)
+      ? (evaluation.testResults as Array<Record<string, unknown>>)
+      : [];
+    const runnerCases = parseRunnerTestCases(runnerRepos);
+    const overallStatus = evaluation.status === 'completed'
+      ? ((evaluation.metrics as { publicRegressionTests?: number } | null)?.publicRegressionTests === 20 ? 'passed' : 'failed')
+      : evaluation.status;
+    const testCases = extractWorkspaceTestCases({
+      checkoutPath,
+      testFiles: allTestFiles,
+      runnerCases,
+      overallStatus,
+    });
+    return { evaluationId, status: evaluation.status, testCases, existingFeatures };
   }
 
   async getTaskBenchmark(taskId: string) {

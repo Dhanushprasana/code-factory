@@ -17,6 +17,11 @@ import { request as undiciRequest } from 'undici';
 import { promisify } from 'util';
 import { Repository } from 'typeorm';
 import { findProjectManifests, suggestBuildAndTestCommands } from '../common/build-test-commands';
+import {
+  extractExistingFeaturesFromAnalysis,
+  extractWorkspaceTestCases,
+  parseRunnerTestCases,
+} from '../common/test-case-parser';
 import { RepositoryAnalysisEntity } from '../analysis/entities/repository-analysis.entity';
 import { RepositoryEntity } from '../repositories/entities/repository.entity';
 import { RepositorySnapshotEntity } from '../repositories/entities/repository-snapshot.entity';
@@ -1362,6 +1367,65 @@ export class ReferenceSolutionsService {
       throw new NotFoundException('Task was not found.');
     }
     return task;
+  }
+
+  async getReferenceTestCases(referenceId: string) {
+    const reference = await this.findReference(referenceId);
+    const task = await this.tasks.findOneBy({ id: reference.taskId });
+    const manifest = Array.isArray(task?.baselineManifest) ? task.baselineManifest : [];
+    const firstEntry = manifest[0] as { analysisId?: string; snapshotId?: string; repositoryId?: string } | undefined;
+    const analysis = firstEntry?.analysisId
+      ? await this.analyses.findOneBy({ id: firstEntry.analysisId })
+      : firstEntry?.repositoryId
+        ? await this.analyses.findOne({
+          where: { repositoryId: firstEntry.repositoryId, status: 'completed' },
+          order: { createdAt: 'DESC' },
+        })
+        : null;
+
+    const existingFeatures = extractExistingFeaturesFromAnalysis(analysis);
+    const report = (analysis?.report ?? {}) as { tests?: { files?: unknown } };
+    const reportTestFiles = Array.isArray(report.tests?.files)
+      ? report.tests.files.filter((item): item is string => typeof item === 'string')
+      : [];
+    const generatedTestFiles = (reference.tests ?? [])
+      .map((item) => item?.file_path)
+      .filter((item): item is string => typeof item === 'string' && item.length > 0);
+    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
+
+    const repoId = firstEntry?.repositoryId ?? '';
+    const appliedRepoDir = repoId
+      ? path.join(this.workspacePath(reference.id), 'repositories', repoId)
+      : '';
+    let checkoutPath = appliedRepoDir && fs.existsSync(appliedRepoDir) ? appliedRepoDir : '';
+    if (!checkoutPath && firstEntry?.snapshotId) {
+      const snapshot = await this.snapshots
+        .createQueryBuilder('snapshot')
+        .addSelect('snapshot.checkoutPath')
+        .where('snapshot.id = :snapshotId', { snapshotId: firstEntry.snapshotId })
+        .getOne();
+      if (snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)) {
+        checkoutPath = snapshot.checkoutPath;
+      }
+    }
+
+    if (!checkoutPath) {
+      return { referenceId, testCases: [], existingFeatures };
+    }
+
+    const runs = Array.isArray(reference.validation?.execution_runs)
+      ? (reference.validation.execution_runs as Array<{ repositories?: Array<Record<string, unknown>> }>)
+      : [];
+    const latestRunRepos = runs[0]?.repositories ?? [];
+    const runnerCases = parseRunnerTestCases(latestRunRepos);
+    const overallStatus = String(reference.validation?.tests ?? 'not_run');
+    const testCases = extractWorkspaceTestCases({
+      checkoutPath,
+      testFiles: allTestFiles,
+      runnerCases,
+      overallStatus,
+    });
+    return { referenceId, status: overallStatus, testCases, existingFeatures };
   }
 
   private async findReference(referenceId: string) {

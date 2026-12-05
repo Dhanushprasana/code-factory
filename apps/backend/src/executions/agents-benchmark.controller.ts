@@ -29,4 +29,9 @@ export class AgentsBenchmarkController {
   evaluation(@Param('id') evaluationId: string) {
     return this.benchmarkService.getEvaluation(evaluationId);
   }
+
+  @Get('evaluations/:id/test-cases')
+  evaluationTestCases(@Param('id') evaluationId: string) {
+    return this.benchmarkService.getEvaluationTestCases(evaluationId);
+  }
 }
