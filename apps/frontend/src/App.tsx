@@ -16,7 +16,6 @@ import {
   History,
   Plus,
   Power,
-  RefreshCw,
   Search,
   Settings,
   Sparkles,
@@ -1652,7 +1651,6 @@ function SettingsPage() {
   const [notice, setNotice] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
-  const [seeding, setSeeding] = useState(false);
 
   const loadAgents = async () => {
     setLoading(true);
@@ -1711,21 +1709,6 @@ function SettingsPage() {
       setNotice(`LLM "${llm.name}" deleted.`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Failed to delete LLM configuration.');
-    }
-  };
-
-  const handleSeedDefaults = async () => {
-    setSeeding(true);
-    setError('');
-    setNotice('');
-    try {
-      const seeded = await request<Agent[]>(`${apiUrl}/agents/seed`, { method: 'POST' });
-      setAgents(seeded);
-      setNotice('Default benchmark agents (Codex, Claude Code, Antigravity, Gemini CLI, Harbor) loaded successfully.');
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Failed to seed default agents.');
-    } finally {
-      setSeeding(false);
     }
   };
 
@@ -1889,26 +1872,15 @@ function SettingsPage() {
               Manage registered coding agents, models, and isolated execution harnesses.
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <button
-              className="secondary-button"
-              onClick={handleSeedDefaults}
-              disabled={seeding}
-              title="Populate recommended agent baselines (Codex, Claude Code, Antigravity, Gemini CLI, Harbor)"
-            >
-              <RefreshCw size={14} />
-              {seeding ? 'Seeding…' : 'Seed Defaults'}
-            </button>
-            <button
-              className="primary-button"
-              onClick={() => {
-                setEditingAgent(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={16} /> Register agent
-            </button>
-          </div>
+          <button
+            className="primary-button"
+            onClick={() => {
+              setEditingAgent(null);
+              setModalOpen(true);
+            }}
+          >
+            <Plus size={16} /> Register agent
+          </button>
         </div>
 
         <div className="agents-toolbar">
@@ -1948,7 +1920,7 @@ function SettingsPage() {
         ) : filteredAgents.length === 0 ? (
           <div className="empty-state">
             <h2>No coding agents found</h2>
-            <p>Register a coding agent (Harbor or Direct CLI) or seed defaults to start benchmarking.</p>
+            <p>Register a coding agent to start benchmarking.</p>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
               <button
                 className="primary-button"
@@ -1958,9 +1930,6 @@ function SettingsPage() {
                 }}
               >
                 <Plus size={16} /> Register agent
-              </button>
-              <button className="secondary-button" onClick={handleSeedDefaults} disabled={seeding}>
-                Seed default agents
               </button>
             </div>
           </div>
