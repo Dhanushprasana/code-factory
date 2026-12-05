@@ -159,17 +159,58 @@ export class TasksService {
     await this.requireProject(projectId);
     const items = await this.tasks.find({
       where: { projectId },
+      relations: ['project'],
       order: { updatedAt: 'DESC' },
     });
-    return items.map((task) => this.toTask(task));
+    return this.enrichTasks(items);
   }
 
   async listTasks(projectId?: string) {
     if (projectId) {
       return this.listProjectTasks(projectId);
     }
-    const items = await this.tasks.find({ order: { updatedAt: 'DESC' }, take: 200 });
-    return items.map((task) => this.toTask(task));
+    const items = await this.tasks.find({
+      relations: ['project'],
+      order: { updatedAt: 'DESC' },
+      take: 200,
+    });
+    return this.enrichTasks(items);
+  }
+
+  private async enrichTasks(items: TaskEntity[]) {
+    if (items.length === 0) return [];
+    const projectIds = Array.from(new Set(items.map((item) => item.projectId).filter(Boolean)));
+    const associations = projectIds.length > 0
+      ? await this.projectRepositories.find({
+          where: { projectId: In(projectIds) },
+          relations: ['repository'],
+        })
+      : [];
+    const repoNameById = new Map<string, string>();
+    for (const assoc of associations) {
+      if (assoc.repository?.fullName) {
+        repoNameById.set(assoc.repositoryId, assoc.repository.fullName);
+      }
+    }
+    return items.map((task) => {
+      const repoNames = Array.isArray(task.baselineManifest)
+        ? Array.from(
+            new Set(
+              task.baselineManifest
+                .map((entry) => {
+                  const repoId = typeof entry?.repositoryId === 'string' ? entry.repositoryId : '';
+                  return repoId ? repoNameById.get(repoId) : undefined;
+                })
+                .filter((name): name is string => Boolean(name)),
+            ),
+          )
+        : [];
+      return {
+        ...this.toTask(task),
+        projectName: task.project?.name ?? null,
+        repositoryNames: repoNames,
+      };
+    });
   }
 
   async listGenerations(projectId: string) {
