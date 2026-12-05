@@ -6,6 +6,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import { Repository } from 'typeorm';
 import { RepositorySnapshotEntity } from '../repositories/entities/repository-snapshot.entity';
 import { ReferenceSolutionEntity } from './entities/reference-solution.entity';
@@ -260,6 +261,184 @@ export class HarborPackageService {
       status: task?.status ?? 'finalized',
       files,
     };
+  }
+
+  /**
+   * Builds a downloadable ZIP archive for a finalized Harbor package with
+   * `instruction.md`, `task.toml`, `environment/Dockerfile`, `environment/repo/`,
+   * `solution/solve.sh`, and `tests/` at the archive root so extracting it into
+   * a directory produces a runnable Harbor task folder.
+   */
+  async createPackageZip(packageId: string): Promise<{ filename: string; buffer: Buffer }> {
+    this.assertSafePackageId(packageId);
+    const pkgDir = path.join(this.packagesRoot(), packageId);
+    if (!fs.existsSync(pkgDir)) {
+      throw new NotFoundException('Harbor package was not found.');
+    }
+
+    const entries: Array<{ path: string; data: Buffer; mode: number; mtime: Date }> = [];
+    const seenPaths = new Set<string>();
+
+    const walkDirectory = async (
+      rootDir: string,
+      prefix: string,
+      filterEntry?: (fullPath: string) => boolean,
+    ) => {
+      const dirEntries = await fs.promises.readdir(rootDir, { withFileTypes: true });
+      for (const entry of dirEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+        const fullPath = path.join(rootDir, entry.name);
+        if (entry.isSymbolicLink() || entry.name === '.git') {
+          continue;
+        }
+        if (filterEntry && !filterEntry(fullPath)) {
+          continue;
+        }
+        const rel = prefix
+          ? `${prefix}/${entry.name}`
+          : path.relative(pkgDir, fullPath).replace(/\\/g, '/');
+        if (entry.isDirectory()) {
+          await walkDirectory(fullPath, rel, filterEntry);
+        } else if (entry.isFile() && !seenPaths.has(rel)) {
+          seenPaths.add(rel);
+          const [data, stat] = await Promise.all([
+            fs.promises.readFile(fullPath),
+            fs.promises.stat(fullPath),
+          ]);
+          const isExecutable = rel.endsWith('.sh') || (stat.mode & 0o111) !== 0;
+          entries.push({
+            path: rel,
+            data,
+            mode: isExecutable ? 0o755 : 0o644,
+            mtime: stat.mtime,
+          });
+        }
+      }
+    };
+
+    await walkDirectory(pkgDir, '');
+
+    // Ensure environment/repo/ is populated if the package was finalized without it
+    const hasRepoEntries = entries.some((entry) => entry.path.startsWith('environment/repo/'));
+    if (!hasRepoEntries) {
+      const match = /^(.+)-v(\d+)$/.exec(packageId);
+      const taskId = match ? match[1] : packageId;
+      const task = await this.tasks.findOneBy({ id: taskId });
+      const firstBaseline = Array.isArray(task?.baselineManifest) ? task.baselineManifest[0] : undefined;
+      if (firstBaseline && typeof firstBaseline.snapshotId === 'string') {
+        const snapshot = await this.snapshots
+          .createQueryBuilder('snapshot')
+          .addSelect('snapshot.checkoutPath')
+          .where('snapshot.id = :snapshotId', { snapshotId: firstBaseline.snapshotId })
+          .getOne();
+        if (snapshot?.checkoutPath && fs.existsSync(snapshot.checkoutPath)) {
+          await walkDirectory(
+            snapshot.checkoutPath,
+            'environment/repo',
+            (src) => this.shouldCopyRepoEntry(src),
+          );
+        }
+      }
+    }
+
+    return {
+      filename: `${packageId}.zip`,
+      buffer: this.buildZipArchive(entries),
+    };
+  }
+
+  private toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
+    const year = Math.max(1980, date.getFullYear());
+    const month = date.getMonth() + 1;
+    const day = date.getDate();
+    const hours = date.getHours();
+    const minutes = date.getMinutes();
+    const seconds = Math.floor(date.getSeconds() / 2);
+    return {
+      dosTime: (hours << 11) | (minutes << 5) | seconds,
+      dosDate: ((year - 1980) << 9) | (month << 5) | day,
+    };
+  }
+
+  private computeCrc32(data: Buffer): number {
+    if (typeof (zlib as { crc32?: (buf: Buffer) => number }).crc32 === 'function') {
+      return (zlib as { crc32: (buf: Buffer) => number }).crc32(data) >>> 0;
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < data.length; i += 1) {
+      crc ^= data[i];
+      for (let bit = 0; bit < 8; bit += 1) {
+        crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+      }
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  private buildZipArchive(
+    entries: Array<{ path: string; data: Buffer; mode: number; mtime: Date }>,
+  ): Buffer {
+    const localChunks: Buffer[] = [];
+    const centralChunks: Buffer[] = [];
+    let offset = 0;
+
+    for (const entry of entries) {
+      const nameBytes = Buffer.from(entry.path, 'utf8');
+      const crc = this.computeCrc32(entry.data);
+      const deflated = zlib.deflateRawSync(entry.data);
+      const useDeflate = deflated.length < entry.data.length;
+      const payload = useDeflate ? deflated : entry.data;
+      const method = useDeflate ? 8 : 0;
+      const { dosTime, dosDate } = this.toDosDateTime(entry.mtime);
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0x0800, 6);
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(payload.length, 18);
+      localHeader.writeUInt32LE(entry.data.length, 22);
+      localHeader.writeUInt16LE(nameBytes.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localChunks.push(localHeader, nameBytes, payload);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(0x031e, 4);
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0x0800, 8);
+      centralHeader.writeUInt16LE(method, 10);
+      centralHeader.writeUInt16LE(dosTime, 12);
+      centralHeader.writeUInt16LE(dosDate, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(payload.length, 20);
+      centralHeader.writeUInt32LE(entry.data.length, 24);
+      centralHeader.writeUInt16LE(nameBytes.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE((((0o100000 | (entry.mode & 0o777)) << 16) >>> 0), 38);
+      centralHeader.writeUInt32LE(offset, 42);
+
+      centralChunks.push(centralHeader, nameBytes);
+      offset += localHeader.length + nameBytes.length + payload.length;
+    }
+
+    const centralDir = Buffer.concat(centralChunks);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(centralDir.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localChunks, centralDir, eocd]);
   }
 
   private async collectPackageFiles(pkgDir: string, includeContent: boolean): Promise<HarborPackageFile[]> {

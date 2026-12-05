@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, FileCode2, FileDiff } from 'lucide-react';
+import { CopyPathButton } from './CopyPathButton';
 
 export interface ReferenceModification {
   repository_id: string;
@@ -295,6 +296,7 @@ export function ReferenceSolutionViewer({
                   <article className="patch-failure-card" key={idx}>
                     <div className="patch-failure-head">
                       <span><strong>File:</strong> <code>{err.file_path || 'Unknown file'}</code></span>
+                      {err.file_path && <CopyPathButton value={err.file_path} />}
                       {err.operation && <span className={`op-badge op-${err.operation}`}>{err.operation}</span>}
                       {err.code && <span className="status amber">{err.code}</span>}
                     </div>
@@ -361,7 +363,10 @@ export function ReferenceSolutionViewer({
             {activeChange && (
               <div className="diff-file-detail">
                 <div className="diff-file-meta">
-                  <span><strong>File:</strong> <code>{activeChange.file_path}</code></span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <span><strong>File:</strong> <code>{activeChange.file_path}</code></span>
+                    <CopyPathButton value={activeChange.file_path} />
+                  </span>
                   <span><strong>Operation:</strong> <span className={`op-badge op-${activeChange.operation}`}>{activeChange.operation}</span></span>
                 </div>
                 {activeModifications.length > 0 && (

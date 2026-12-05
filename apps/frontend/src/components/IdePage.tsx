@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Code2 } from 'lucide-react';
 import { buildFileTree } from './FileTreeHelpers';
-import { InBrowserIdeModal } from './InBrowserIdeModal';
+import { InBrowserIdeModal, type WorkspaceChange } from './InBrowserIdeModal';
 
 type AnalysisIdePayload = {
   id: string;
@@ -18,15 +18,18 @@ type AnalysisIdePayload = {
 };
 
 type ReferenceWorkspaceTreePayload = {
-  referenceId: string;
-  taskId: string;
-  appliedAt: string | null;
+  referenceId?: string;
+  executionId?: string;
+  jobId?: string;
+  taskId?: string;
+  appliedAt?: string | null;
   repositories: Array<{
     repositoryId: string;
     repositoryName: string;
     directory: string;
   }>;
   entries: Array<{ path: string; type: 'file' | 'directory' }>;
+  changes?: WorkspaceChange[];
 };
 
 export function IdePage({
@@ -34,18 +37,26 @@ export function IdePage({
   mode,
 }: {
   apiUrl: string;
-  mode: 'analysis' | 'reference';
+  mode: 'analysis' | 'reference' | 'execution' | 'harbor';
 }) {
-  const { analysisId, referenceId } = useParams();
+  const navigate = useNavigate();
+  const { analysisId, referenceId, executionId, jobId } = useParams();
   const [searchParams] = useSearchParams();
   const initialFilePath = searchParams.get('file') ?? undefined;
+  const packageIdParam = searchParams.get('packageId') ?? undefined;
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [analysis, setAnalysis] = useState<AnalysisIdePayload | null>(null);
   const [workspaceTree, setWorkspaceTree] = useState<ReferenceWorkspaceTreePayload | null>(null);
 
-  const targetId = mode === 'analysis' ? analysisId : referenceId;
+  const targetId = mode === 'analysis'
+    ? analysisId
+    : mode === 'reference'
+      ? referenceId
+      : mode === 'execution'
+        ? executionId
+        : jobId;
 
   useEffect(() => {
     if (!targetId) {
@@ -58,9 +69,14 @@ export function IdePage({
     setLoading(true);
     setError('');
 
+    const packageQuery = packageIdParam ? `?packageId=${encodeURIComponent(packageIdParam)}` : '';
     const endpoint = mode === 'analysis'
       ? `${apiUrl}/analyses/${targetId}`
-      : `${apiUrl}/references/${targetId}/workspace/tree`;
+      : mode === 'reference'
+        ? `${apiUrl}/references/${targetId}/workspace/tree`
+        : mode === 'execution'
+          ? `${apiUrl}/executions/${targetId}/workspace/tree`
+          : `${apiUrl}/harbor/runs/${targetId}/workspace/tree${packageQuery}`;
 
     fetch(endpoint)
       .then(async response => {
@@ -95,7 +111,7 @@ export function IdePage({
     return () => {
       active = false;
     };
-  }, [apiUrl, mode, targetId]);
+  }, [apiUrl, mode, targetId, packageIdParam]);
 
   const fileTree = useMemo(() => {
     if (mode === 'analysis') {
@@ -164,6 +180,46 @@ export function IdePage({
         initialFilePath={initialFilePath}
         fileEndpoint={`${apiUrl}/analyses/${targetId}/file`}
         rawFileEndpoint={`${apiUrl}/analyses/${targetId}/file/raw`}
+        onBack={() => navigate(`/analysis/${targetId}`)}
+        backLabel="Back to Analysis"
+      />
+    );
+  }
+
+  if (mode === 'execution') {
+    return (
+      <InBrowserIdeModal
+        repoFullName={repoFullName}
+        subtitleBadge="Agent run workspace"
+        statusbarLabel={`Execution ${targetId.slice(0, 8)} · Agent changes applied`}
+        fileTree={fileTree}
+        initialFilePath={initialFilePath}
+        fileEndpoint={`${apiUrl}/executions/${targetId}/workspace/file`}
+        rawFileEndpoint={`${apiUrl}/executions/${targetId}/workspace/file/raw`}
+        changes={workspaceTree?.changes ?? []}
+        diffEndpoint={`${apiUrl}/executions/${targetId}/workspace/diff`}
+        onBack={() => navigate(`/benchmarks/executions/${targetId}`)}
+        backLabel="Back to Execution"
+      />
+    );
+  }
+
+  if (mode === 'harbor') {
+    const pkgQuery = packageIdParam ? `packageId=${encodeURIComponent(packageIdParam)}` : '';
+    const appendPkg = (base: string) => (pkgQuery ? `${base}?${pkgQuery}` : base);
+    return (
+      <InBrowserIdeModal
+        repoFullName={repoFullName}
+        subtitleBadge="Harbor run workspace"
+        statusbarLabel={`Harbor job ${targetId.slice(0, 8)} · Agent changes applied`}
+        fileTree={fileTree}
+        initialFilePath={initialFilePath}
+        fileEndpoint={appendPkg(`${apiUrl}/harbor/runs/${targetId}/workspace/file`)}
+        rawFileEndpoint={appendPkg(`${apiUrl}/harbor/runs/${targetId}/workspace/file/raw`)}
+        changes={workspaceTree?.changes ?? []}
+        diffEndpoint={appendPkg(`${apiUrl}/harbor/runs/${targetId}/workspace/diff`)}
+        onBack={() => navigate(`/benchmarks/harbor-runs/${targetId}`)}
+        backLabel="Back to Harbor Run"
       />
     );
   }
@@ -177,6 +233,10 @@ export function IdePage({
       initialFilePath={initialFilePath}
       fileEndpoint={`${apiUrl}/references/${targetId}/workspace/file`}
       rawFileEndpoint={`${apiUrl}/references/${targetId}/workspace/file/raw`}
+      changes={workspaceTree?.changes ?? []}
+      diffEndpoint={`${apiUrl}/references/${targetId}/workspace/diff`}
+      onBack={() => navigate('/tasks')}
+      backLabel="Back to Tasks"
     />
   );
 }

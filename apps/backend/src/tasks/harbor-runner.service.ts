@@ -1,16 +1,21 @@
 import {
   BadRequestException,
   Injectable,
+  NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
+import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { promisify } from 'util';
 import { request as undiciRequest } from 'undici';
 import { Repository } from 'typeorm';
 import { AgentEntity } from '../agents/entities/agent.entity';
 import { HarborPackageService } from './harbor-package.service';
+
+const execFileAsync = promisify(execFile);
 
 const AGENT_CREDENTIAL_REFERENCES = new Set([
   'GEMINI_API_KEY',
@@ -865,5 +870,320 @@ export class HarborRunnerService {
     }
 
     return { changedFiles: Array.from(found), fallbackDiff: diffChunks.join('\n') };
+  }
+
+  async getRunWorkspaceTree(jobId: string, packageId?: string) {
+    const { pkg, workspaceRoot, baselineRepoPath, patchText } = await this.ensureHarborReviewWorkspace(jobId, packageId);
+    const entries: Array<{ path: string; type: 'file' | 'directory' }> = [];
+    const maxEntries = 25_000;
+    const walk = (dirPath: string, relativeBase: string) => {
+      if (entries.length >= maxEntries) return;
+      const dirEntries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const entry of dirEntries) {
+        if (entries.length >= maxEntries) break;
+        if (entry.isSymbolicLink()) continue;
+        if (entry.name === '.git' || entry.name === 'node_modules') continue;
+        const relPath = relativeBase ? `${relativeBase}/${entry.name}` : entry.name;
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          entries.push({ path: relPath, type: 'directory' });
+          walk(fullPath, relPath);
+        } else if (entry.isFile()) {
+          entries.push({ path: relPath, type: 'file' });
+        }
+      }
+    };
+    walk(workspaceRoot, '');
+
+    const repositories = [{
+      repositoryId: pkg.packageId,
+      repositoryName: pkg.title || pkg.packageId,
+      directory: `repositories/${pkg.packageId}`,
+    }];
+
+    const changes: Array<{
+      path: string;
+      relativePath: string;
+      repositoryId: string;
+      repositoryName: string;
+      status: 'added' | 'modified' | 'deleted';
+    }> = [];
+    const seen = new Set<string>();
+    const candidatePaths = new Set<string>([
+      ...(pkg.changedFiles ?? []),
+      ...this.extractPathsFromPatchDiff(patchText),
+    ]);
+    const workspaceRepoPath = path.join(workspaceRoot, 'repositories', pkg.packageId);
+
+    for (const rawRelPath of candidatePaths) {
+      const relPath = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!this.isSafeRelativePath(relPath)) continue;
+      const fullRelPath = `repositories/${pkg.packageId}/${relPath}`;
+      if (seen.has(fullRelPath)) continue;
+      seen.add(fullRelPath);
+      const baselineTarget = path.resolve(baselineRepoPath, relPath);
+      const workspaceTarget = path.resolve(workspaceRepoPath, relPath);
+      const hasBaseline = fs.existsSync(baselineTarget) && fs.statSync(baselineTarget).isFile();
+      const hasWorkspace = fs.existsSync(workspaceTarget) && fs.statSync(workspaceTarget).isFile();
+      if (!hasBaseline && !hasWorkspace) continue;
+      changes.push({
+        path: fullRelPath,
+        relativePath: relPath,
+        repositoryId: pkg.packageId,
+        repositoryName: pkg.title || pkg.packageId,
+        status: !hasBaseline ? 'added' : !hasWorkspace ? 'deleted' : 'modified',
+      });
+    }
+
+    return {
+      jobId,
+      packageId: pkg.packageId,
+      repositories,
+      entries,
+      changes,
+    };
+  }
+
+  async getRunWorkspaceFileContent(jobId: string, filePath?: string, packageId?: string) {
+    const { workspaceRoot } = await this.ensureHarborReviewWorkspace(jobId, packageId);
+    const { targetPath, relativePath } = this.resolveWorkspaceFile(workspaceRoot, filePath);
+    const preview = this.readWorkspaceFilePreview(targetPath);
+    return {
+      path: relativePath,
+      ...preview,
+    };
+  }
+
+  async getRunWorkspaceFileDiff(jobId: string, filePath?: string, packageId?: string) {
+    const normalizedInput = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalizedInput) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+    const { pkg, workspaceRoot, baselineRepoPath } = await this.ensureHarborReviewWorkspace(jobId, packageId);
+    const workspaceTargetPath = path.resolve(workspaceRoot, normalizedInput);
+    const relativeToWorkspace = path.relative(workspaceRoot, workspaceTargetPath).replace(/\\/g, '/');
+    if (!relativeToWorkspace || relativeToWorkspace.startsWith('..') || path.isAbsolute(relativeToWorkspace)) {
+      throw new BadRequestException('File path must stay within the Harbor workspace directory.');
+    }
+
+    const prefix = `repositories/${pkg.packageId}/`;
+    const repoRelativePath = relativeToWorkspace.startsWith(prefix)
+      ? relativeToWorkspace.slice(prefix.length)
+      : relativeToWorkspace.replace(/^repositories\/[^/]+\//, '');
+    if (!this.isSafeRelativePath(repoRelativePath)) {
+      throw new BadRequestException('File path must stay within the repository directory.');
+    }
+
+    const baselineTargetPath = path.resolve(baselineRepoPath, repoRelativePath);
+    const relBaseline = path.relative(path.resolve(baselineRepoPath), baselineTargetPath);
+    if (!relBaseline || relBaseline.startsWith('..') || path.isAbsolute(relBaseline)) {
+      throw new BadRequestException('File path must stay within the baseline repository directory.');
+    }
+
+    const hasBaselineFile = fs.existsSync(baselineTargetPath) && fs.statSync(baselineTargetPath).isFile();
+    const hasWorkspaceFile = fs.existsSync(workspaceTargetPath) && fs.statSync(workspaceTargetPath).isFile();
+    if (!hasBaselineFile && !hasWorkspaceFile) {
+      throw new NotFoundException('File was not found in the baseline package or Harbor workspace.');
+    }
+
+    const baselinePreview = hasBaselineFile ? this.readWorkspaceFilePreview(baselineTargetPath) : null;
+    const workspacePreview = hasWorkspaceFile ? this.readWorkspaceFilePreview(workspaceTargetPath) : null;
+    const status: 'added' | 'modified' | 'deleted' = !hasBaselineFile
+      ? 'added'
+      : !hasWorkspaceFile
+        ? 'deleted'
+        : 'modified';
+    const binary = Boolean(baselinePreview?.binary || workspacePreview?.binary);
+    const truncated = Boolean(baselinePreview?.truncated || workspacePreview?.truncated);
+
+    return {
+      path: relativeToWorkspace,
+      status,
+      binary,
+      truncated,
+      size: workspacePreview?.size ?? baselinePreview?.size ?? 0,
+      originalContent: binary ? null : (baselinePreview?.content ?? ''),
+      modifiedContent: binary ? null : (workspacePreview?.content ?? ''),
+    };
+  }
+
+  async getRunWorkspaceRawFileStream(jobId: string, filePath?: string, packageId?: string) {
+    const { workspaceRoot } = await this.ensureHarborReviewWorkspace(jobId, packageId);
+    const { targetPath, relativePath } = this.resolveWorkspaceFile(workspaceRoot, filePath);
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.pdf': 'application/pdf',
+    };
+    return {
+      stream: fs.createReadStream(targetPath),
+      mimeType: mimeByExt[ext] ?? 'application/octet-stream',
+      fileName: path.basename(relativePath),
+    };
+  }
+
+  private async ensureHarborReviewWorkspace(jobId: string, requestedPackageId?: string) {
+    const artifacts = await this.getRunArtifacts(jobId);
+    const pkg = (requestedPackageId
+      ? artifacts.packages.find((item) => item.packageId === requestedPackageId)
+      : artifacts.packages[0]) ?? artifacts.packages[0];
+    if (!pkg) {
+      throw new NotFoundException('No Harbor package was found for this run.');
+    }
+
+    const baselineRepoPath = path.join(this.storagePath, 'harbor-packages', pkg.packageId, 'environment', 'repo');
+    if (!fs.existsSync(baselineRepoPath)) {
+      throw new NotFoundException(`Baseline repository for Harbor package "${pkg.packageId}" was not found.`);
+    }
+
+    const workspaceRoot = path.join(this.storagePath, 'harbor-review-workspaces', jobId, pkg.packageId);
+    const patchText = (pkg.gitDiff || artifacts.gitDiff || '').trim();
+    const markerPath = path.join(workspaceRoot, '.forgebench-harbor-marker.json');
+    const markerSignature = JSON.stringify({
+      jobId,
+      packageId: pkg.packageId,
+      status: pkg.status,
+      patchLen: patchText.length,
+    });
+
+    let alreadyMaterialized = false;
+    if (fs.existsSync(markerPath)) {
+      try {
+        if (fs.readFileSync(markerPath, 'utf8') === markerSignature) {
+          alreadyMaterialized = true;
+        }
+      } catch {
+        alreadyMaterialized = false;
+      }
+    }
+
+    if (!alreadyMaterialized) {
+      await fs.promises.rm(workspaceRoot, { recursive: true, force: true });
+      await fs.promises.mkdir(workspaceRoot, { recursive: true });
+      const repoDest = path.join(workspaceRoot, 'repositories', pkg.packageId);
+      await fs.promises.mkdir(path.dirname(repoDest), { recursive: true });
+      await fs.promises.cp(baselineRepoPath, repoDest, {
+        recursive: true,
+        filter: (src) => path.basename(src) !== '.git' && path.basename(src) !== 'node_modules',
+      });
+      if (patchText) {
+        const patchPath = path.join(workspaceRoot, '.harbor-agent.patch');
+        await fs.promises.writeFile(patchPath, `${patchText}\n`, 'utf8');
+        await this.tryApplyPatch(repoDest, patchPath);
+      }
+      await fs.promises.writeFile(markerPath, markerSignature, 'utf8');
+    }
+
+    return {
+      pkg,
+      workspaceRoot,
+      baselineRepoPath,
+      patchText,
+    };
+  }
+
+  private async tryApplyPatch(repositoryPath: string, patchPath: string) {
+    const attemptModes: string[][] = [
+      ['apply', '--recount', '--allow-binary-replacement', '--whitespace=nowarn'],
+      ['apply', '--recount', '--allow-binary-replacement', '--ignore-space-change', '--whitespace=nowarn'],
+      ['apply', '--recount', '--allow-binary-replacement', '--3way', '--whitespace=nowarn'],
+    ];
+    for (const mode of attemptModes) {
+      try {
+        await execFileAsync('git', [...mode, '--check', '--', patchPath], {
+          cwd: repositoryPath,
+          timeout: 30_000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        });
+        await execFileAsync('git', [...mode, '--', patchPath], {
+          cwd: repositoryPath,
+          timeout: 30_000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        });
+        return;
+      } catch {
+        // Try next git apply mode
+      }
+    }
+  }
+
+  private resolveWorkspaceFile(workspaceRoot: string, filePath?: string) {
+    const normalized = typeof filePath === 'string'
+      ? filePath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : '';
+    if (!normalized) {
+      throw new BadRequestException('A file path query parameter is required.');
+    }
+    const targetPath = path.resolve(workspaceRoot, normalized);
+    const rel = path.relative(workspaceRoot, targetPath).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new BadRequestException('File path must stay within the Harbor workspace directory.');
+    }
+    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      throw new NotFoundException('File was not found in the Harbor workspace.');
+    }
+    return { targetPath, relativePath: rel };
+  }
+
+  private readWorkspaceFilePreview(targetPath: string) {
+    const stat = fs.statSync(targetPath);
+    const maxBytes = 512 * 1024;
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const buffer = Buffer.alloc(bytesToRead);
+    const fd = fs.openSync(targetPath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, bytesToRead, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const binary = buffer.includes(0);
+    return {
+      size: stat.size,
+      truncated: stat.size > maxBytes,
+      binary,
+      content: binary ? null : buffer.toString('utf8'),
+    };
+  }
+
+  private isSafeRelativePath(filePath: string): boolean {
+    if (!filePath || path.isAbsolute(filePath)) return false;
+    const parts = filePath.replace(/\\/g, '/').split('/');
+    return parts.every((part) => part !== '' && part !== '.' && part !== '..');
+  }
+
+  private extractPathsFromPatchDiff(patchDiff: string): string[] {
+    const paths = new Set<string>();
+    for (const line of patchDiff.split(/\r?\n/)) {
+      if (line.startsWith('diff --git ')) {
+        const rest = line.slice('diff --git '.length).trim();
+        const quoted = rest.match(/^"a\/(.+?)"\s+"b\/(.+?)"$/);
+        if (quoted) {
+          if (this.isSafeRelativePath(quoted[1])) paths.add(quoted[1]);
+          if (this.isSafeRelativePath(quoted[2])) paths.add(quoted[2]);
+          continue;
+        }
+        const unquoted = rest.match(/^a\/(\S+)\s+b\/(\S+)$/);
+        if (unquoted) {
+          if (this.isSafeRelativePath(unquoted[1])) paths.add(unquoted[1]);
+          if (this.isSafeRelativePath(unquoted[2])) paths.add(unquoted[2]);
+        }
+      } else if (line.startsWith('+++ b/') || line.startsWith('--- a/')) {
+        const p = line.slice(6).trim();
+        if (p !== '/dev/null' && this.isSafeRelativePath(p)) {
+          paths.add(p);
+        }
+      }
+    }
+    return Array.from(paths);
   }
 }
