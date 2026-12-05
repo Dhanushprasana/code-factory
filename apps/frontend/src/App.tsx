@@ -3327,7 +3327,6 @@ function TaskLibraryPage() {
   const { projects, projectId, projectsError } = useProject();
   const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [task, setTask] = useState<SavedTask | null>(null);
-  const [versions, setVersions] = useState<Array<{ id: string; version: number; content: Record<string, any>; createdAt: string }>>([]);
   const [referenceSolutions, setReferenceSolutions] = useState<ReferenceSolution[]>([]);
   const [selectedReferenceId, setSelectedReferenceId] = useState('');
   const [selectedArtifacts, setSelectedArtifacts] = useState<ReferenceArtifactsData | null>(null);
@@ -3342,7 +3341,6 @@ function TaskLibraryPage() {
   const [constraints, setConstraints] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [saving, setSaving] = useState(false);
   const [draftQuery, setDraftQuery] = useState('');
   const [packageQuery, setPackageQuery] = useState('');
   const [libraryTab, setLibraryTab] = useState<'drafts' | 'packages'>('drafts');
@@ -3441,7 +3439,6 @@ function TaskLibraryPage() {
   useEffect(() => {
     if (!taskId) {
       setTask(null);
-      setVersions([]);
       setReferenceSolutions([]);
       setSelectedReferenceId('');
       setReferenceFeedback('');
@@ -3450,11 +3447,9 @@ function TaskLibraryPage() {
     }
     Promise.all([
       request<SavedTask>(`${apiUrl}/tasks/${taskId}`),
-      request<Array<{ id: string; version: number; content: Record<string, any>; createdAt: string }>>(`${apiUrl}/tasks/${taskId}/versions`),
       request<ReferenceSolution[]>(`${apiUrl}/tasks/${taskId}/references`),
-    ]).then(([loaded, history, references]) => {
+    ]).then(([loaded, references]) => {
       setTask(loaded);
-      setVersions(history);
       setReferenceSolutions(references);
       setSelectedReferenceId(references[0]?.id ?? '');
       setReviewNote(references[0]?.reviewNote ?? '');
@@ -3548,34 +3543,6 @@ function TaskLibraryPage() {
     return () => { active = false; };
   }, [selectedReference?.id, selectedReference?.status]);
 
-  const saveChanges = async () => {
-    if (!task) return;
-    setSaving(true);
-    setError('');
-    setNotice('');
-    try {
-      const updated = await request<SavedTask>(`${apiUrl}/tasks/${task.id}`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          description,
-          requirements: requirements.split(/\r?\n/).map(item => item.trim()).filter(Boolean),
-          acceptanceCriteria: acceptanceCriteria.split(/\r?\n/).map(item => item.trim()).filter(Boolean),
-          constraints: constraints.split(/\r?\n/).map(item => item.trim()).filter(Boolean),
-        }),
-      });
-      setTask(updated);
-      const history = await request<typeof versions>(`${apiUrl}/tasks/${task.id}/versions`);
-      setVersions(history);
-      setNotice(`Saved task version ${updated.currentVersion}.`);
-      setTasks(current => current.map(item => item.id === updated.id ? updated : item));
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not save task changes.');
-    } finally {
-      setSaving(false);
-    }
-  };
   const generateReference = async () => {
     if (!task) return;
     setReferenceBusy(true);
@@ -3890,9 +3857,6 @@ function TaskLibraryPage() {
             <label>Description<textarea value={description} onChange={event => setDescription(event.target.value)} rows={4} /></label>
             <div className="field-grid"><label>Requirements<textarea value={requirements} onChange={event => setRequirements(event.target.value)} rows={5} /></label><label>Acceptance criteria<textarea value={acceptanceCriteria} onChange={event => setAcceptanceCriteria(event.target.value)} rows={5} /></label></div>
             <label>Constraints<textarea value={constraints} onChange={event => setConstraints(event.target.value)} rows={3} /></label>
-            <div className="task-detail-section"><h3>Affected modules</h3><div className="task-module-tags">{task.affectedModules.map(module => <span className="analysis-tag" key={module}>{module}</span>)}</div></div>
-            <div className="task-detail-section"><h3>Commit-pinned baseline</h3><div className="task-baseline-list">{task.baselineManifest.map(base => <div key={base.snapshotId}><code>{base.commitSha}</code><small>Snapshot {base.snapshotId} · analysis {base.analysisId}</small></div>)}</div></div>
-            <div className="task-form-actions"><button className="primary-button" disabled={saving} onClick={saveChanges}>{saving ? 'Saving…' : `Save as version ${(task.currentVersion ?? 1) + 1}`}</button></div>
           </div>
         </>}
       </section>
