@@ -2700,7 +2700,7 @@ function TaskGeneratorPage() {
     {notice && <div className="inline-notice" role="status">{notice}</div>}
     <div className="task-layout">
       <section className="panel task-form">
-        <div className="panel-head"><div><span className="eyebrow">Step 1 · project scope</span><h2>Task configuration</h2></div><Sparkles size={18} /></div>
+        <div className="panel-head"><div><span className="eyebrow">Project scope</span><h2>Task configuration</h2></div><Sparkles size={18} /></div>
         {!projectId && <p className="form-hint">Select a project from the global filter in the top bar to load its connected repositories and analyses.</p>}
         <p className="form-hint">Only the selected project's connected repositories and their current pinned commits can be used as task context.</p>
         <div className="task-context-picker">
@@ -2794,7 +2794,7 @@ function TaskGeneratorPage() {
           </div>
         </section>
         <section className="panel task-preview">
-      <div className="panel-head"><div><span className="eyebrow">Step 2 · review and edit</span><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
+      <div className="panel-head"><div><span className="eyebrow">Review and edit</span><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
       {!generation?.candidates?.length || !draft ? (
         <div className="empty-state">
           {history.length > 0
