@@ -193,6 +193,45 @@ export class TasksController {
     return this.harborRunner.getRunArtifacts(jobId);
   }
 
+  @Get('harbor/runs/:jobId/workspace/tree')
+  getHarborRunWorkspaceTree(
+    @Param('jobId') jobId: string,
+    @Query('packageId') packageId?: string,
+  ) {
+    return this.harborRunner.getRunWorkspaceTree(jobId, packageId);
+  }
+
+  @Get('harbor/runs/:jobId/workspace/file')
+  getHarborRunWorkspaceFile(
+    @Param('jobId') jobId: string,
+    @Query('path') filePath?: string,
+    @Query('packageId') packageId?: string,
+  ) {
+    return this.harborRunner.getRunWorkspaceFileContent(jobId, filePath, packageId);
+  }
+
+  @Get('harbor/runs/:jobId/workspace/diff')
+  getHarborRunWorkspaceDiff(
+    @Param('jobId') jobId: string,
+    @Query('path') filePath?: string,
+    @Query('packageId') packageId?: string,
+  ) {
+    return this.harborRunner.getRunWorkspaceFileDiff(jobId, filePath, packageId);
+  }
+
+  @Get('harbor/runs/:jobId/workspace/file/raw')
+  async getHarborRunWorkspaceRawFile(
+    @Param('jobId') jobId: string,
+    @Query('path') filePath: string | undefined,
+    @Query('packageId') packageId: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const { stream, mimeType, fileName } = await this.harborRunner.getRunWorkspaceRawFileStream(jobId, filePath, packageId);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `inline; filename="${fileName.replace(/"/g, '')}"`);
+    return new StreamableFile(stream);
+  }
+
   @Post('harbor/run')
   startHarborRun(
     @Body()
