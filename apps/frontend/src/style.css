@@ -233,7 +233,13 @@ input,textarea,select { width:100%;border:1px solid #d0d5dd;border-radius:7px;ba
 .checkbox-field{display:flex;align-items:flex-start;gap:8px;margin:12px 18px 0;color:#475467;font-size:12px;font-weight:600}.checkbox-field input{margin-top:2px}.field-help{margin:8px 18px 0;color:#667085;font-size:11px;line-height:1.5}
 .analysis-view-intro{display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:14px;margin:4px 0 14px}.analysis-view-intro h2{margin:4px 0;font-size:19px}.analysis-view-intro p{max-width:720px;margin:4px 0 0;color:#667085;font-size:12px;line-height:1.5}.analysis-feature-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;flex:1 1 420px;justify-content:flex-end}.analysis-feature-filters input{flex:1 1 180px;min-width:160px;height:36px;font-size:12px}.analysis-feature-filters select{flex:0 1 180px;min-width:140px;max-width:220px;height:36px;font-size:12px}.analysis-feature-filters button{white-space:nowrap;flex-shrink:0}.file-tree-search input{height:36px;font-size:12px}.analysis-feature-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;margin-bottom:14px}
 .analysis-existing-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
-.llm-config-section{background:white;border:1px solid #e5e9f0;border-radius:10px;padding:20px;margin-bottom:20px}
+.llm-config-section{background:white;border:1px solid #e5e9f0;border-radius:12px;padding:0;margin-bottom:20px;box-shadow:0 1px 3px rgba(16,24,40,.05),0 1px 2px rgba(16,24,40,.03)}
+.llm-selector-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;padding:16px 18px}
+.llm-selector-control{flex:1 1 320px;min-width:240px;max-width:460px}
+.llm-selector-control select{height:38px;border:1px solid #d0d5dd;border-radius:8px;background:#fff;padding:0 12px;color:#172033;font-size:13px;font-weight:600}
+.llm-selector-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px;flex:1 1 260px}
+.llm-key-status{font-size:12px;color:#667085}
+.llm-selector-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .llm-radio-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;margin-top:14px}
 .llm-radio-card{position:relative;display:flex;flex-direction:column;gap:10px;background:#fafbfc;border:1.5px solid #e5e9f0;border-radius:10px;padding:16px;cursor:pointer;transition:border-color .15s,box-shadow .15s,background .15s}
 .llm-radio-card:hover{border-color:#98a2b3;background:#fff}

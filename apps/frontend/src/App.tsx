@@ -1815,87 +1815,62 @@ function SettingsPage() {
           <div className="empty-state compact">Loading LLM configurations…</div>
         ) : llmConfigs.length === 0 ? (
           <div className="empty-state compact">No LLMs configured yet. Add an LLM to get started.</div>
-        ) : (
-          <div className="llm-radio-grid" role="radiogroup" aria-label="Default platform LLM">
-            {llmConfigs.map(llm => (
-              <div
-                key={llm.id}
-                role="radio"
-                aria-checked={llm.isSelected}
-                tabIndex={0}
-                className={`llm-radio-card ${llm.isSelected ? 'selected' : ''}`}
-                onClick={() => !llm.isSelected && handleSelectLlm(llm.id)}
-                onKeyDown={event => {
-                  if ((event.key === 'Enter' || event.key === ' ') && !llm.isSelected) {
-                    event.preventDefault();
-                    handleSelectLlm(llm.id);
-                  }
-                }}
-              >
-                <div className="llm-radio-card-head">
-                  <div className="llm-radio-title">
-                    <input
-                      type="radio"
-                      name="platform-default-llm"
-                      checked={llm.isSelected}
-                      onChange={() => handleSelectLlm(llm.id)}
-                      onClick={e => e.stopPropagation()}
-                      aria-label={`Select ${llm.name}`}
-                    />
-                    <div>
-                      <strong>{llm.name}</strong>
-                      <div className="agent-tags" style={{ marginTop: 4 }}>
-                        <span className="tag-badge provider">{llm.provider}</span>
-                        <span className="tag-badge">{llm.model}</span>
-                      </div>
-                    </div>
-                  </div>
-                  {llm.isSelected && <span className="status green">Active</span>}
-                </div>
-                <div className="llm-radio-meta">
-                  <span>
-                    {llm.provider === 'ollama'
-                      ? 'Local Ollama endpoint'
-                      : llm.hasApiKey
-                        ? 'Custom API key saved'
-                        : llm.envKeyConfigured
-                          ? `Using ${llm.envKeyName ?? 'backend .env'} (.env)`
-                          : `Missing ${llm.envKeyName ?? 'API key'} (.env)`}
-                  </span>
-                  {llm.baseUrl && <span style={{ color: '#667085', wordBreak: 'break-all' }}>{llm.baseUrl}</span>}
-                </div>
-                <div className="llm-radio-actions" onClick={e => e.stopPropagation()}>
-                  <span style={{ fontSize: 12, color: llm.isSelected ? '#4055ce' : '#667085', fontWeight: 600 }}>
-                    {llm.isSelected ? 'Selected for pre-task steps' : 'Click card to select'}
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      style={{ height: 30, fontSize: 12, padding: '0 9px' }}
-                      onClick={() => {
-                        setEditingLlm(llm);
-                        setLlmModalOpen(true);
-                      }}
-                    >
-                      <Edit2 size={12} /> Edit
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary-button danger-button"
-                      style={{ height: 30, fontSize: 12, padding: '0 9px' }}
-                      onClick={() => handleDeleteLlm(llm)}
-                      disabled={llmConfigs.length <= 1}
-                      title={llmConfigs.length <= 1 ? 'At least one LLM configuration is required' : 'Delete LLM'}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
+        ) : (() => {
+          const selectedLlm = llmConfigs.find(llm => llm.isSelected) ?? llmConfigs[0];
+          const keyStatus = selectedLlm.provider === 'ollama'
+            ? 'Local Ollama endpoint'
+            : selectedLlm.hasApiKey
+              ? 'Custom API key saved'
+              : selectedLlm.envKeyConfigured
+                ? `Using ${selectedLlm.envKeyName ?? 'backend .env'}`
+                : `Missing ${selectedLlm.envKeyName ?? 'API key'}`;
+          return (
+            <div className="llm-selector-bar">
+              <div className="llm-selector-control">
+                <select
+                  aria-label="Default platform LLM"
+                  value={selectedLlm.id}
+                  onChange={e => handleSelectLlm(e.target.value)}
+                >
+                  {llmConfigs.map(llm => (
+                    <option key={llm.id} value={llm.id}>
+                      {llm.name} — {llm.provider} ({llm.model})
+                    </option>
+                  ))}
+                </select>
               </div>
-            ))}
-          </div>
-        )}
+              <div className="llm-selector-meta">
+                <span className="status green">Active</span>
+                <span className="tag-badge provider">{selectedLlm.provider}</span>
+                <span className="tag-badge" title={selectedLlm.model}>{selectedLlm.model}</span>
+                <span className="llm-key-status" title={selectedLlm.baseUrl || keyStatus}>
+                  {keyStatus}
+                </span>
+              </div>
+              <div className="llm-selector-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setEditingLlm(selectedLlm);
+                    setLlmModalOpen(true);
+                  }}
+                >
+                  <Edit2 size={13} /> Edit
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button danger-button"
+                  onClick={() => handleDeleteLlm(selectedLlm)}
+                  disabled={llmConfigs.length <= 1}
+                  title={llmConfigs.length <= 1 ? 'At least one LLM configuration is required' : 'Delete LLM'}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', maxWidth: '820px' }}>
