@@ -1775,18 +1775,7 @@ function SettingsPage() {
     <div className="page">
       <PageHeader
         eyebrow="Configuration & Runtime"
-        title="Settings & Agent Management"
-        action={
-          <button
-            className="primary-button"
-            onClick={() => {
-              setEditingAgent(null);
-              setModalOpen(true);
-            }}
-          >
-            <Plus size={17} /> Register agent
-          </button>
-        }
+        title="Settings"
       />
 
       {error && <div className="inline-notice error" role="alert">{error}</div>}
@@ -1891,16 +1880,47 @@ function SettingsPage() {
         </div>
       </div>
 
-      <div className="filter-bar">
-        <div className="search-field" style={{ background: 'white', border: '1px solid #d0d5dd', borderRadius: 8, padding: '0 10px' }}>
-          <input
-            className="filter-search"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Filter agents by name, model, provider…"
-          />
+      <section className="panel agents-section">
+        <div className="panel-head">
+          <div>
+            <span className="eyebrow">Runtime Harnesses</span>
+            <h2>Agents</h2>
+            <p className="form-hint" style={{ margin: '4px 0 0' }}>
+              Manage registered coding agents, models, and isolated execution harnesses.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button
+              className="secondary-button"
+              onClick={handleSeedDefaults}
+              disabled={seeding}
+              title="Populate recommended agent baselines (Codex, Claude Code, Antigravity, Gemini CLI, Harbor)"
+            >
+              <RefreshCw size={14} />
+              {seeding ? 'Seeding…' : 'Seed Defaults'}
+            </button>
+            <button
+              className="primary-button"
+              onClick={() => {
+                setEditingAgent(null);
+                setModalOpen(true);
+              }}
+            >
+              <Plus size={16} /> Register agent
+            </button>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+
+        <div className="agents-toolbar">
+          <div className="agents-search-box">
+            <Search size={14} />
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Filter agents by name, model, or provider…"
+              aria-label="Filter agents"
+            />
+          </div>
           <div className="filter-pills">
             <button
               className={`pill-button ${statusFilter === 'all' ? 'active' : ''}`}
@@ -1921,122 +1941,123 @@ function SettingsPage() {
               Offline ({offlineCount})
             </button>
           </div>
-          <button
-            className="secondary-button"
-            onClick={handleSeedDefaults}
-            disabled={seeding}
-            title="Populate recommended agent baselines (Codex, Claude Code, Antigravity, Gemini CLI, Harbor)"
-          >
-            <RefreshCw size={14} />
-            {seeding ? 'Seeding…' : 'Seed Defaults'}
-          </button>
         </div>
-      </div>
 
-      {loading ? (
-        <div className="empty-state compact">Loading agents…</div>
-      ) : filteredAgents.length === 0 ? (
-        <section className="panel empty-state">
-          <h2>No coding agents found</h2>
-          <p>Register a coding agent (Harbor or Direct CLI) or seed defaults to start benchmarking.</p>
-          <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
-            <button
-              className="primary-button"
-              onClick={() => {
-                setEditingAgent(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={16} /> Register agent
-            </button>
-            <button className="secondary-button" onClick={handleSeedDefaults} disabled={seeding}>
-              Seed default agents
-            </button>
+        {loading ? (
+          <div className="empty-state compact">Loading agents…</div>
+        ) : filteredAgents.length === 0 ? (
+          <div className="empty-state">
+            <h2>No coding agents found</h2>
+            <p>Register a coding agent (Harbor or Direct CLI) or seed defaults to start benchmarking.</p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', marginTop: 14 }}>
+              <button
+                className="primary-button"
+                onClick={() => {
+                  setEditingAgent(null);
+                  setModalOpen(true);
+                }}
+              >
+                <Plus size={16} /> Register agent
+              </button>
+              <button className="secondary-button" onClick={handleSeedDefaults} disabled={seeding}>
+                Seed default agents
+              </button>
+            </div>
           </div>
-        </section>
-      ) : (
-        <div className="agent-grid">
-          {filteredAgents.map(agent => {
-            const words = agent.name.trim().split(/\s+/).filter(Boolean);
-            const initials =
-              (words.length > 1
-                ? words.map(w => w[0]).slice(0, 2).join('')
-                : (words[0] ?? '').slice(0, 2)
-              ).toUpperCase() || 'AG';
-            const isReady = agent.status === 'ready';
+        ) : (
+          <div className="leaderboard-table-wrap">
+            <table className="leaderboard-table agents-table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Provider &amp; Adapter</th>
+                  <th>Model</th>
+                  <th>Execution</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredAgents.map(agent => {
+                  const words = agent.name.trim().split(/\s+/).filter(Boolean);
+                  const initials =
+                    (words.length > 1
+                      ? words.map(w => w[0]).slice(0, 2).join('')
+                      : (words[0] ?? '').slice(0, 2)
+                    ).toUpperCase() || 'AG';
+                  const isReady = agent.status === 'ready';
 
-            return (
-              <div key={agent.id} className="agent-card-item">
-                <div>
-                  <div className="agent-card-head">
-                    <div className="agent-card-identity">
-                      <div className="agent-avatar-badge">{initials}</div>
-                      <div className="agent-card-meta">
-                        <strong>{agent.name}</strong>
-                        <div className="agent-tags">
+                  return (
+                    <tr key={agent.id}>
+                      <td>
+                        <div className="agent-table-identity">
+                          <div className="agent-avatar-badge compact">{initials}</div>
+                          <div className="agent-table-name">
+                            <strong>{agent.name}</strong>
+                            <span>{agent.description || 'No description provided.'}</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="agent-tags" style={{ marginTop: 0 }}>
                           <span className="tag-badge provider">{agent.provider}</span>
                           <span className="tag-badge adapter">{agent.adapterType}</span>
                         </div>
-                      </div>
-                    </div>
-                    <span className={`status ${isReady ? 'green' : 'gray'}`}>
-                      {isReady ? 'Ready' : 'Offline'}
-                    </span>
-                  </div>
-
-                  <div className="agent-card-body" style={{ marginTop: 12 }}>
-                    <p>{agent.description || 'No description provided.'}</p>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div className="agent-card-specs">
-                    <span>Model: <strong>{agent.modelName || 'unassigned'}</strong></span>
-                    <span>Config: <strong>v{agent.configs?.length || 1}</strong></span>
-                    <span>Mode: <strong>{agent.settings?.executionMode || 'docker-sandbox'}</strong></span>
-                    {agent.settings?.timeoutMinutes && (
-                      <span>Timeout: <strong>{agent.settings.timeoutMinutes}m</strong></span>
-                    )}
-                  </div>
-
-                  <div className="agent-card-actions">
-                    <button
-                      className={`secondary-button ${isReady ? '' : 'primary-button'}`}
-                      style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                      onClick={() => handleToggleStatus(agent)}
-                    >
-                      <Power size={13} />
-                      {isReady ? 'Set Offline' : 'Set Ready'}
-                    </button>
-
-                    <div className="action-group">
-                      <button
-                        className="secondary-button"
-                        style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                        onClick={() => {
-                          setEditingAgent(agent);
-                          setModalOpen(true);
-                        }}
-                        title="Edit agent parameters"
-                      >
-                        <Edit2 size={13} /> Edit
-                      </button>
-                      <button
-                        className="secondary-button danger-button"
-                        style={{ height: 32, fontSize: 12, padding: '0 10px' }}
-                        onClick={() => handleDeleteAgent(agent)}
-                        title="Delete agent"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                      </td>
+                      <td>
+                        <code className="agent-model-code">{agent.modelName || 'unassigned'}</code>
+                      </td>
+                      <td className="agent-exec-cell">
+                        <span>{agent.settings?.executionMode || 'docker-sandbox'}</span>
+                        <small>
+                          v{agent.configs?.length || 1}
+                          {agent.settings?.timeoutMinutes ? ` · ${agent.settings.timeoutMinutes}m timeout` : ''}
+                        </small>
+                      </td>
+                      <td>
+                        <span className={`status ${isReady ? 'green' : 'gray'}`}>
+                          {isReady ? 'Ready' : 'Offline'}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="agent-table-actions">
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => handleToggleStatus(agent)}
+                          >
+                            <Power size={12} />
+                            {isReady ? 'Set Offline' : 'Set Ready'}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => {
+                              setEditingAgent(agent);
+                              setModalOpen(true);
+                            }}
+                            title="Edit agent parameters"
+                          >
+                            <Edit2 size={12} /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button danger-button"
+                            onClick={() => handleDeleteAgent(agent)}
+                            title="Delete agent"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {modalOpen && (
         <AgentModal
