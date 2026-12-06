@@ -798,21 +798,27 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         }
 
     repo_dicts = [repository.model_dump() for repository in request.repositories]
-    requested_target_files = list(dict.fromkeys(request.task.target_files))
-    if not requested_target_files:
-        requested_target_files = list(dict.fromkeys(
+    explicit_target_files = list(dict.fromkeys(request.task.target_files))
+    if explicit_target_files:
+        valid_target_files, target_errors = validate_target_files(explicit_target_files, repo_dicts)
+        if target_errors:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid target_files: {target_errors[0]['message']}",
+            )
+    else:
+        fallback_target_files = list(dict.fromkeys(
             chunk["file_path"]
             for repo_ctx in context["repositories"]
             for chunk in repo_ctx.get("chunks", [])
             if isinstance(chunk.get("file_path"), str)
         ))
-
-    valid_target_files, target_errors = validate_target_files(requested_target_files, repo_dicts)
-    if target_errors:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid target_files: {target_errors[0]['message']}",
-        )
+        valid_target_files, target_errors = validate_target_files(fallback_target_files, repo_dicts)
+        if not valid_target_files and target_errors:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid target_files: {target_errors[0]['message']}",
+            )
 
     loaded_sources, excluded_sources = load_target_sources(repo_dicts, valid_target_files)
     logger.info(

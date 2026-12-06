@@ -947,10 +947,12 @@ export class ReferenceSolutionsService {
       let repositoryResults = result.repositories as Array<Record<string, unknown>>;
       let buildStatus = this.aggregateExecutionStatus(repositoryResults, 'build_status');
       let buildRepairAttempts = Number(reference.validation.build_repair_attempts ?? 0);
-      const maxBuildRepairs = Math.max(
-        0,
-        Math.min(3, Number(this.config.get<string>('REFERENCE_BUILD_REPAIR_ATTEMPTS', '3')) || 3),
+      const configuredBuildRepairs = Number(
+        this.config.get<string>('REFERENCE_BUILD_REPAIR_ATTEMPTS', '0'),
       );
+      const maxBuildRepairs = Number.isFinite(configuredBuildRepairs)
+        ? Math.max(0, Math.min(3, configuredBuildRepairs))
+        : 0;
 
       while (
         buildStatus === 'failed'
@@ -1621,7 +1623,6 @@ export class ReferenceSolutionsService {
     const generatedTestFiles = (reference.tests ?? [])
       .map((item) => item?.file_path)
       .filter((item): item is string => typeof item === 'string' && item.length > 0);
-    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
 
     const repoId = firstEntry?.repositoryId ?? '';
     const appliedRepoDir = repoId
@@ -1640,7 +1641,13 @@ export class ReferenceSolutionsService {
     }
 
     if (!checkoutPath) {
-      return { referenceId, testCases: [], existingFeatures };
+      return {
+        referenceId,
+        testCases: [],
+        newFeatureTestCases: [],
+        regressionTestCases: [],
+        existingFeatures,
+      };
     }
 
     const runs = Array.isArray(reference.validation?.execution_runs)
@@ -1649,13 +1656,33 @@ export class ReferenceSolutionsService {
     const latestRunRepos = runs[0]?.repositories ?? [];
     const runnerCases = parseRunnerTestCases(latestRunRepos);
     const overallStatus = String(reference.validation?.tests ?? 'not_run');
-    const testCases = extractWorkspaceTestCases({
-      checkoutPath,
-      testFiles: allTestFiles,
-      runnerCases,
-      overallStatus,
-    });
-    return { referenceId, status: overallStatus, testCases, existingFeatures };
+    const generatedSet = new Set(generatedTestFiles);
+    const regressionFiles = reportTestFiles.filter((filePath) => !generatedSet.has(filePath));
+    const newFeatureTestCases = generatedTestFiles.length
+      ? extractWorkspaceTestCases({
+        checkoutPath,
+        testFiles: generatedTestFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+    const regressionTestCases = regressionFiles.length
+      ? extractWorkspaceTestCases({
+        checkoutPath,
+        testFiles: regressionFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+    const testCases = [...newFeatureTestCases, ...regressionTestCases];
+    return {
+      referenceId,
+      status: overallStatus,
+      testCases,
+      newFeatureTestCases,
+      regressionTestCases,
+      existingFeatures,
+    };
   }
 
   private async findReference(referenceId: string) {

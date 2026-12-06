@@ -236,3 +236,16 @@ For this task, add public product-search tests to the repository and configure t
 | “No tests found” | The configured test script ran, but its framework discovered no test files | Add tests or update the reviewed test command; do not mark an empty suite as passed |
 | `0/60` hidden-test points | No hidden test commands were configured, or none passed | Configure hidden tests on the approved reference and rerun |
 | Build passes but score is low | Build correctness is only 10 points; behavior requires public/hidden test evidence | Add/run tests that cover the acceptance criteria |
+
+## Harbor Package Evaluation & Leaderboard
+
+In the current UI, **Agent evaluation** (`/benchmarks`) runs directly against finalized Harbor packages (`harbor-packages`) rather than the legacy Validation Runner task-benchmark tab:
+
+- **Execution (`POST /api/v1/harbor/run`)**: Select one or more finalized Harbor packages (scoped by the active project in the header) and one or more ready agents, then start Harbor evaluation runs.
+- **Run Cards (`BenchmarksPage`)**: Each Harbor run is rendered as a card with:
+  - Agent name, **Open in IDE** (`/ide/harbor/:jobId`), and status badge (`queued`, `running`, `passed`, `failed`).
+  - **Score** (`%`), **Feature tests** (`passed / total` and `X passed · Y failed` from `newFeatureTestCases`), **Regression tests** (`passed / total` and `X passed · Y failed` from `regressionTestCases`), **Duration**, **Model**, and **Package** (with timestamp).
+  - Clicking a card opens **Harbor Run Details** (`/benchmarks/harbor-runs/:jobId`) with **Live Logs** (`/api/v1/harbor/runs/:jobId/artifacts`) and **Detailed Test Execution & Diff**.
+- **Leaderboard (`LeaderboardPage` at `/leaderboard`)**:
+  - Top 4 KPI cards scoped to the active project: **Project Tasks**, **Model Executions**, **Execution Pass Rate** (with average duration), and **Top Performing Model**.
+  - Below the KPI cards, runs are grouped hierarchically as **Project → Tasks → Model runs**, showing **Model / Agent**, **Feature tests**, **Regression**, **Score**, **Duration**, **Status**, and **Open in IDE**.

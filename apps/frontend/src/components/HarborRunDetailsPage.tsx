@@ -46,7 +46,9 @@ function isEssentialHarborFile(filePath: string): boolean {
 
 function stripAnsiCodes(value: string): string {
   // eslint-disable-next-line no-control-regex
-  return value.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  return value
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\[(?:\d{1,3}(?:;\d{1,3})*)m/g, '');
 }
 
 function formatHarborJsonlLine(line: string): string {
@@ -581,7 +583,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
                                 </span>
                                 <code>{cmd.command}</code>
                               </summary>
-                              {cmd.output && <pre>{cmd.output}</pre>}
+                              {cmd.output && <pre>{stripAnsiCodes(cmd.output)}</pre>}
                             </details>
                           ))}
                         </section>
@@ -598,7 +600,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
                                 </span>
                                 <code>{cmd.command}</code>
                               </summary>
-                              {cmd.output && <pre>{cmd.output}</pre>}
+                              {cmd.output && <pre>{stripAnsiCodes(cmd.output)}</pre>}
                             </details>
                           ))}
                         </section>
