@@ -1216,8 +1216,26 @@ def _run_repository(client, request: ExecutionRequest, repository: RepositoryPla
             public_test_results = _blocked_commands(public_commands, "public_test")
             hidden_test_results = _blocked_commands(repository.hidden_test_commands, "hidden_test")
         else:
+            if repository.build_commands:
+                container.exec_run(
+                    [
+                        "sh",
+                        "-c",
+                        'find /workspace -maxdepth 4 -name "*.tsbuildinfo" -not -path "*/node_modules/*" -delete 2>/dev/null || true',
+                    ],
+                    workdir="/workspace",
+                )
             for command in repository.build_commands:
                 build_results.append(_run_command(container, command, "build", repository.repository_id, venv_path, request.reference_id))
+            if repository.build_commands and _phase_status(build_results) == "passed":
+                container.exec_run(
+                    [
+                        "sh",
+                        "-c",
+                        'find /workspace/packages -maxdepth 3 -name "index.js" -exec touch {} + 2>/dev/null || true',
+                    ],
+                    workdir="/workspace",
+                )
             for command in public_commands:
                 public_test_results.append(
                     _run_command(container, command, "public_test", repository.repository_id, venv_path, request.reference_id)
