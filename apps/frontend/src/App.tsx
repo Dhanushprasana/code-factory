@@ -44,7 +44,6 @@ import {
 } from './components/FileTreeHelpers';
 import { IdePage } from './components/IdePage';
 import { RepoAnalysisOverview, type OverviewFeatureArea } from './components/RepoAnalysisOverview';
-import { RepoModuleMap } from './components/RepoModuleMap';
 import { FileDetailPath } from './components/CopyPathButton';
 import {
   type ExtractedTestCaseItem,
@@ -98,6 +97,13 @@ const moreToolsNav: NavItem[] = [
 ];
 
 const apiUrl = 'http://127.0.0.1:4000/api/v1';
+
+function stripAnsiCodes(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\[(?:\d{1,3}(?:;\d{1,3})*)m/g, '');
+}
 
 function renderInlineMarkdown(text: string): React.ReactNode {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -161,6 +167,126 @@ type AnalysisRecord = {
 };
 
 type FeatureArea = OverviewFeatureArea;
+type ModuleConnection = {
+  source: string;
+  target: string;
+  calls: number;
+};
+
+function ModuleMapSvg({
+  areas,
+  connections,
+  selectedAreaId,
+  onSelect,
+}: {
+  areas: FeatureArea[];
+  connections: ModuleConnection[];
+  selectedAreaId: string;
+  onSelect: (id: string) => void;
+}) {
+  const degreeMap = new Map<string, number>();
+  for (const edge of connections) {
+    degreeMap.set(edge.source, (degreeMap.get(edge.source) ?? 0) + edge.calls);
+    degreeMap.set(edge.target, (degreeMap.get(edge.target) ?? 0) + edge.calls);
+  }
+  const ranked = [...areas]
+    .filter(area => area.fileCount > 1 || (degreeMap.get(area.id) ?? 0) > 0 || area.routeCount > 0 || area.entityCount > 0)
+    .sort((a, b) => {
+      const degDiff = (degreeMap.get(b.id) ?? 0) - (degreeMap.get(a.id) ?? 0);
+      if (degDiff !== 0) return degDiff;
+      return b.fileCount - a.fileCount;
+    });
+  const nodes = (ranked.length > 0 ? ranked : areas).slice(0, 18);
+  const positions = new Map(nodes.map((area, index) => [area.id, {
+    x: 28 + (index % 3) * 302,
+    y: 24 + Math.floor(index / 3) * 116,
+  }]));
+  const visibleConnections = connections.filter(edge => positions.has(edge.source) && positions.has(edge.target) && edge.source !== edge.target);
+  const connectedIds = new Set<string>();
+  if (selectedAreaId) {
+    connectedIds.add(selectedAreaId);
+    for (const edge of visibleConnections) {
+      if (edge.source === selectedAreaId) connectedIds.add(edge.target);
+      if (edge.target === selectedAreaId) connectedIds.add(edge.source);
+    }
+  }
+  const height = Math.max(180, Math.ceil(nodes.length / 3) * 116 + 36);
+  const shortenPath = (fullPath: string) => {
+    if (fullPath.length <= 36) return fullPath;
+    const parts = fullPath.split('/');
+    if (parts.length <= 2) return `…${fullPath.slice(-33)}`;
+    return `${parts[0]}/…/${parts.slice(-2).join('/')}`.slice(0, 36);
+  };
+  return <svg className="module-map-svg" viewBox={`0 0 940 ${height}`} role="img" aria-label="Repository module dependency map">
+    <defs>
+      <marker id="module-map-arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#9aa4b5" /></marker>
+      <marker id="module-map-arrow-out" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#4f46e5" /></marker>
+      <marker id="module-map-arrow-in" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 z" fill="#0d9488" /></marker>
+    </defs>
+    {visibleConnections.map(edge => {
+      const source = positions.get(edge.source)!;
+      const target = positions.get(edge.target)!;
+      const isOutgoing = Boolean(selectedAreaId) && edge.source === selectedAreaId;
+      const isIncoming = Boolean(selectedAreaId) && edge.target === selectedAreaId;
+      const isDimmed = Boolean(selectedAreaId) && !isOutgoing && !isIncoming;
+      const startX = source.x <= target.x ? source.x + 242 : source.x;
+      const endX = source.x <= target.x ? target.x - 6 : target.x + 248;
+      const startY = source.y + 38;
+      const endY = target.y + 38;
+      const midX = (startX + endX) / 2;
+      const midY = (startY + endY) / 2;
+      const ctrlOffset = source.y === target.y && Math.abs(source.x - target.x) > 350 ? -42 : 0;
+      const stroke = isOutgoing ? '#4f46e5' : isIncoming ? '#0d9488' : '#8692a7';
+      const marker = isOutgoing ? 'url(#module-map-arrow-out)' : isIncoming ? 'url(#module-map-arrow-in)' : 'url(#module-map-arrow)';
+      return <g key={`${edge.source}-${edge.target}`} style={{ opacity: isDimmed ? 0.14 : isOutgoing || isIncoming ? 1 : 0.6 }}>
+        <path
+          className="module-map-edge"
+          style={{ stroke, strokeWidth: isOutgoing || isIncoming ? 2.4 : 1.5 }}
+          d={`M ${startX} ${startY} Q ${midX} ${midY + ctrlOffset}, ${endX} ${endY}`}
+          markerEnd={marker}
+        />
+        {(isOutgoing || isIncoming || edge.calls > 1) && <g transform={`translate(${midX}, ${midY + ctrlOffset * 0.5})`}>
+          <rect x="-18" y="-9" width="36" height="18" rx="9" fill="#fff" stroke={stroke} strokeWidth="1" />
+          <text className="module-map-edge-label" x="0" y="3.5" style={{ fill: stroke, fontWeight: 600 }}>{edge.calls}</text>
+        </g>}
+      </g>;
+    })}
+    {nodes.map(area => {
+      const position = positions.get(area.id)!;
+      const isSelected = selectedAreaId === area.id;
+      const isRelated = !selectedAreaId || connectedIds.has(area.id);
+      const linkCount = degreeMap.get(area.id) ?? 0;
+      const metricsParts = [
+        `${area.fileCount} files`,
+        area.testFileCount > 0 ? `${area.testFileCount} tests` : null,
+        area.routeCount > 0 ? `${area.routeCount} routes` : null,
+        area.entityCount > 0 ? `${area.entityCount} entities` : null,
+        linkCount > 0 ? `${linkCount} links` : null,
+      ].filter(Boolean).join(' · ');
+      return <g
+        key={area.id}
+        className={`module-map-node ${isSelected ? 'selected' : ''}`}
+        style={{ opacity: isRelated ? 1 : 0.45 }}
+        transform={`translate(${position.x},${position.y})`}
+        role="button"
+        tabIndex={0}
+        aria-label={`${area.path} module, ${area.fileCount} files`}
+        onClick={() => onSelect(area.id)}
+        onKeyDown={event => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onSelect(area.id);
+          }
+        }}
+      >
+        <rect width="242" height="76" rx="8" />
+        <text className="module-map-title" x="13" y="23">{area.name.length > 26 ? `${area.name.slice(0, 23)}…` : area.name}</text>
+        <text className="module-map-meta" x="13" y="40" style={{ fill: '#475467' }}>{shortenPath(area.path)}</text>
+        <text className="module-map-meta" x="13" y="58">{metricsParts}</text>
+      </g>;
+    })}
+  </svg>;
+}
 
 function Shell() {
   const { pathname } = useLocation();
@@ -391,6 +517,18 @@ const navigate = useNavigate();
   const [repoModal, setRepoModal] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (!error) return;
+    const timer = window.setTimeout(() => setError(''), 8000);
+    return () => window.clearTimeout(timer);
+  }, [error]);
+
   useEffect(() => {
     if (projectsError) {
       setError(projectsError);
@@ -859,6 +997,7 @@ const navigate = useNavigate();
       documented: true,
     }));
   }, [modules, directoryTree, apiRoutes, databaseEntities, testFiles, features]);
+  const selectedArea = featureAreas.find(area => area.id === selectedAreaId) ?? featureAreas[0];
   const selectedTreeNode = findFileTreeNode(fileTree, selectedFilePath);
   const selectedRoutes = selectedTreeNode?.type === 'file' ? apiRoutes.filter((item: any) => item.file_path === selectedFilePath) : [];
   const selectedEntities = selectedTreeNode?.type === 'file' ? databaseEntities.filter((item: any) => item.file_path === selectedFilePath) : [];
@@ -869,6 +1008,27 @@ const navigate = useNavigate();
     : analysisView === 'tests'
       ? selectedTestFilePath
       : '';
+  const moduleConnections = useMemo<ModuleConnection[]>(() => {
+    const nodeById = new Map((graph?.nodes ?? []).map((node: any) => [node.id, node]));
+    const moduleForFile = (filePath?: string) => {
+      if (!filePath) return undefined;
+      return modules
+        .filter((module: any) => filePath === module.path || filePath.startsWith(`${module.path}/`))
+        .sort((left: any, right: any) => right.path.length - left.path.length)[0]?.path as string | undefined;
+    };
+    const counts = new Map<string, ModuleConnection>();
+    for (const edge of graph?.edges ?? []) {
+      if (edge.type !== 'calls') continue;
+      const sourceModule = moduleForFile(nodeById.get(edge.source)?.file_path);
+      const targetModule = moduleForFile(nodeById.get(edge.target)?.file_path);
+      if (!sourceModule || !targetModule || sourceModule === targetModule) continue;
+      const key = `${sourceModule}\u0000${targetModule}`;
+      const current = counts.get(key) ?? { source: sourceModule, target: targetModule, calls: 0 };
+      current.calls += 1;
+      counts.set(key, current);
+    }
+    return [...counts.values()].sort((left, right) => right.calls - left.calls);
+  }, [graph, modules]);
   const openPathInStructure = (targetPath: string) => {
     const parts = targetPath.split('/').filter(Boolean);
     setExpandedPaths(prev => {
@@ -880,10 +1040,6 @@ const navigate = useNavigate();
     });
     setSelectedFilePath(targetPath);
     setAnalysisView('structure');
-  };
-  const openTestFile = (filePath: string) => {
-    setSelectedTestFilePath(filePath);
-    setAnalysisView('tests');
   };
   const openModuleInMap = (moduleId: string) => {
     setSelectedAreaId(moduleId);
@@ -1189,7 +1345,14 @@ const navigate = useNavigate();
       {analysis && <section className="analysis-report">
         <div className="analysis-repository-banner">
           <div className="analysis-banner-copy">
-            <span className={`status ${analysis.status === 'completed' ? 'green' : analysis.status === 'failed' ? 'red' : 'amber'}`}>{analysis.status}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span className={`status ${analysis.status === 'completed' ? 'green' : analysis.status === 'failed' ? 'red' : 'amber'}`}>{analysis.status}</span>
+              {analysis.regressionStatus && (
+                <span className={`status ${analysis.regressionStatus === 'passed' ? 'green' : analysis.regressionStatus === 'failed' ? 'red' : 'amber'}`}>
+                  Regression: {analysis.regressionStatus}
+                </span>
+              )}
+            </div>
             <h2>{repoFullName}</h2>
             <p>Commit-pinned repository analysis · Analyzer {analysis.analyzerVersion}</p>
             <div className="analysis-banner-actions">
@@ -1665,19 +1828,50 @@ const navigate = useNavigate();
                 </div> : <div className="empty-state compact">No test files were detected in this repository snapshot.</div>}
               </section>}
 
-              {analysisView === 'modules' && (
-                <RepoModuleMap
-                  areas={featureAreas}
-                  graph={graph}
-                  directoryTree={directoryTree}
-                  apiRoutes={apiRoutes}
-                  databaseEntities={databaseEntities}
-                  selectedAreaId={selectedAreaId}
-                  onSelectArea={setSelectedAreaId}
-                  onOpenFile={openPathInStructure}
-                  onOpenTestFile={openTestFile}
-                />
-              )}
+              {analysisView === 'modules' && <section id="analysis-panel-modules" role="tabpanel" aria-labelledby="analysis-tab-modules" className="analysis-module-view">
+                <div className="analysis-view-intro">
+                  <div><h2>Module map</h2><p>Directed edges show cross-module calls that the static parser could resolve. Missing edges do not imply that modules are unrelated.</p></div>
+                  <span className="status gray">{featureAreas.length} areas · {moduleConnections.length} cross-module links</span>
+                </div>
+                <div className="module-map-layout">
+                  <div className="panel module-map-canvas">
+                    {featureAreas.length
+                      ? <ModuleMapSvg areas={featureAreas} connections={moduleConnections} selectedAreaId={selectedArea?.id ?? ''} onSelect={setSelectedAreaId} />
+                      : <div className="empty-state compact">No modules or README areas are available for this snapshot.</div>}
+                    {featureAreas.length > 18 && <p className="analysis-hint">The map displays the first 18 areas. Use the file structure tab to browse all folders.</p>}
+                    {!moduleConnections.length && <p className="analysis-hint">No cross-module calls were statically resolved for this snapshot.</p>}
+                    <div className="module-map-legend">
+                      <span><i style={{ borderColor: '#4f46e5' }} />Outgoing calls (from selected)</span>
+                      <span><i style={{ borderColor: '#0d9488' }} />Incoming callers (to selected)</span>
+                      <span><i />Other cross-module calls</span>
+                    </div>
+                  </div>
+                  <aside className="panel module-map-details">
+                    {selectedArea ? <>
+                      <span className="status gray">{selectedArea.documented ? 'README heading' : 'Source module'}</span>
+                      <h3>{selectedArea.name}</h3>
+                      <code>{selectedArea.path}</code>
+                      <div className="module-detail-metrics"><span><b>{selectedArea.fileCount}</b> files</span><span><b>{selectedArea.testFileCount}</b> tests</span><span><b>{selectedArea.routeCount}</b> routes</span></div>
+                      <h4>Resolved relationships</h4>
+                      {moduleConnections.filter(edge => edge.source === selectedArea.id || edge.target === selectedArea.id).map(edge => {
+                        const peerId = edge.source === selectedArea.id ? edge.target : edge.source;
+                        const isOut = edge.source === selectedArea.id;
+                        return <button
+                          type="button"
+                          className="analysis-reference"
+                          key={`${edge.source}-${edge.target}`}
+                          onClick={() => setSelectedAreaId(peerId)}
+                          style={{ width: '100%', textAlign: 'left', background: 'transparent', border: 'none', cursor: 'pointer', padding: '6px 0' }}
+                        >
+                          <strong style={{ color: isOut ? '#4f46e5' : '#0d9488' }}>{isOut ? 'Calls →' : '← Called by'}</strong>
+                          <code>{peerId} · {edge.calls} calls</code>
+                        </button>;
+                      })}
+                      {!moduleConnections.some(edge => edge.source === selectedArea.id || edge.target === selectedArea.id) && <p>No cross-module call edge was resolved for this area.</p>}
+                    </> : <p>Select a module node to inspect its evidence.</p>}
+                  </aside>
+                </div>
+              </section>}
             </>}
       </section>}
 
@@ -1872,7 +2066,7 @@ interface Agent {
 type LlmConfig = {
   id: string;
   name: string;
-  provider: 'openrouter' | 'antigravity' | 'ollama';
+  provider: 'openrouter' | 'antigravity' | 'anthropic' | 'ollama';
   model: string;
   baseUrl: string | null;
   isSelected: boolean;
@@ -2290,7 +2484,7 @@ function LlmConfigModal({
 }) {
   const isEdit = Boolean(llm);
   const [name, setName] = useState(llm?.name ?? '');
-  const [provider, setProvider] = useState<'openrouter' | 'antigravity' | 'ollama'>(llm?.provider ?? 'openrouter');
+  const [provider, setProvider] = useState<'openrouter' | 'antigravity' | 'anthropic' | 'ollama'>(llm?.provider ?? 'openrouter');
   const [model, setModel] = useState(llm?.model ?? 'google/gemini-flash-1.5-8b');
   const [baseUrl, setBaseUrl] = useState(llm?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
@@ -2298,7 +2492,7 @@ function LlmConfigModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const handleProviderChange = (nextProvider: 'openrouter' | 'antigravity' | 'ollama') => {
+  const handleProviderChange = (nextProvider: 'openrouter' | 'antigravity' | 'anthropic' | 'ollama') => {
     setProvider(nextProvider);
     if (!isEdit) {
       if (nextProvider === 'openrouter') {
@@ -2307,6 +2501,9 @@ function LlmConfigModal({
       } else if (nextProvider === 'antigravity') {
         setModel('gemini-flash-lite-latest');
         setBaseUrl('https://generativelanguage.googleapis.com/v1beta/openai');
+      } else if (nextProvider === 'anthropic') {
+        setModel('claude-sonnet-5-5');
+        setBaseUrl('https://api.anthropic.com/v1');
       } else {
         setModel('qwen2.5:7b');
         setBaseUrl('http://host.docker.internal:11434/v1');
@@ -2369,10 +2566,11 @@ function LlmConfigModal({
               Provider *
               <select
                 value={provider}
-                onChange={e => handleProviderChange(e.target.value as 'openrouter' | 'antigravity' | 'ollama')}
+                onChange={e => handleProviderChange(e.target.value as 'openrouter' | 'antigravity' | 'anthropic' | 'ollama')}
               >
                 <option value="openrouter">OpenRouter</option>
                 <option value="antigravity">Antigravity (Gemini)</option>
+                <option value="anthropic">Anthropic (Claude)</option>
                 <option value="ollama">Ollama (Local)</option>
               </select>
             </label>
@@ -2396,7 +2594,7 @@ function LlmConfigModal({
           </label>
           {provider !== 'ollama' && (
             <label>
-              API Key (optional — falls back to {provider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'ANTIGRAVITY_API_KEY or GEMINI_API_KEY'} in backend .env)
+              API Key (optional — falls back to {provider === 'openrouter' ? 'OPENROUTER_API_KEY' : provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'ANTIGRAVITY_API_KEY or GEMINI_API_KEY'} in backend .env)
               <input
                 type="password"
                 value={apiKey}
@@ -2632,7 +2830,7 @@ type TaskGeneration = {
   createdAt: string;
 };
 
-type TaskProvider = 'openrouter' | 'antigravity' | 'ollama';
+type TaskProvider = 'openrouter' | 'antigravity' | 'anthropic' | 'ollama';
 
 type TaskCandidate = {
   title: string;
@@ -2782,6 +2980,18 @@ const navigate = useNavigate();
   const [blockedRepoDialog, setBlockedRepoDialog] = useState<TaskContextComponent | null>(null);
 
   useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (!error) return;
+    const timer = window.setTimeout(() => setError(''), 8000);
+    return () => window.clearTimeout(timer);
+  }, [error]);
+
+  useEffect(() => {
     if (projectsError) {
       setError(projectsError);
     }
@@ -2874,6 +3084,18 @@ const navigate = useNavigate();
       return;
     }
     setBusy(true);
+    const pendingId = `pending-${Date.now()}`;
+    const pendingRun: TaskGeneration = {
+      id: pendingId,
+      status: 'running',
+      provider: selectedLlm.provider,
+      model: selectedLlm.model,
+      promptVersion: 'generating',
+      createdAt: new Date().toISOString(),
+      candidates: [],
+    };
+    setHistory(current => [pendingRun, ...current]);
+    setGeneration(pendingRun);
     try {
       const result = await request<TaskGeneration & { rejected_tasks?: Array<Record<string, any>> }>(`${apiUrl}/projects/${projectId}/tasks/suggest`, {
         method: 'POST',
@@ -2895,13 +3117,15 @@ const navigate = useNavigate();
       setGeneration(result);
       setCandidateIndex(0);
       setDraft(result.candidates?.[0] ?? null);
-      setHistory(current => [result, ...current.filter(run => run.id !== result.id)]);
+      setHistory(current => [result, ...current.filter(run => run.id !== pendingId && run.id !== result.id)]);
       const rejectedCount = result.rejected_tasks?.length ?? 0;
       setNotice(
         `Generated ${result.candidates?.length ?? 0} verified draft(s) with ${result.provider} · ${result.model}` +
         (rejectedCount > 0 ? ` (${rejectedCount} duplicate/out-of-scope candidate(s) filtered by verifier).` : '.'),
       );
     } catch (reason) {
+      setHistory(current => current.filter(run => run.id !== pendingId));
+      setGeneration(current => (current?.id === pendingId ? null : current));
       setError(reason instanceof Error ? reason.message : 'Task generation failed.');
     } finally {
       setBusy(false);
@@ -2909,11 +3133,20 @@ const navigate = useNavigate();
   };
   const loadGeneration = (generationId: string) => {
     const selected = history.find(run => run.id === generationId);
-    if (!selected?.candidates?.length) {
-      setError(selected?.errorMessage ?? 'This generation has no saved suggestions.');
+    if (!selected) return;
+    setError('');
+    setNotice('');
+    if (selected.status === 'running' || selected.status === 'queued') {
+      setGeneration(selected);
+      setDraft(null);
       return;
     }
-    setError('');
+    if (!selected.candidates?.length) {
+      setGeneration(null);
+      setDraft(null);
+      setError(selected.errorMessage ?? 'This generation has no saved suggestions.');
+      return;
+    }
     setGeneration(selected);
     setCandidateIndex(0);
     setDraft(selected.candidates[0]);
@@ -2961,8 +3194,18 @@ const navigate = useNavigate();
       }
     />
     <p className="task-page-intro">Create task drafts from completed analyses of this project's pinned repository snapshots. Every suggestion keeps file and commit provenance for review.</p>
-    {error && <div className="inline-notice error" role="alert">{error}</div>}
-    {notice && <div className="inline-notice" role="status">{notice}</div>}
+    {error && (
+      <div className="inline-notice error" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>{error}</span>
+        <button type="button" className="icon-button" aria-label="Dismiss error" onClick={() => setError('')}><X size={14} /></button>
+      </div>
+    )}
+    {notice && (
+      <div className="inline-notice" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>{notice}</span>
+        <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setNotice('')}><X size={14} /></button>
+      </div>
+    )}
     <div className="task-layout">
       <section className="panel task-form">
         <div className="panel-head"><div><h2>Task configuration</h2></div><Sparkles size={18} /></div>
@@ -3085,8 +3328,14 @@ const navigate = useNavigate();
           </div>
         </section>
         <section className="panel task-preview">
-      <div className="panel-head"><div><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
-      {!generation?.candidates?.length || !draft ? (
+      <div className="panel-head"><div><h2>Generated task preview</h2></div><span className={`status ${generation?.status === 'completed' ? 'green' : generation?.status === 'running' || generation?.status === 'queued' ? 'amber' : 'gray'}`}>{generation?.status ?? 'Waiting for generation'}</span></div>
+      {generation?.status === 'running' || generation?.status === 'queued' ? (
+        <div className="empty-state">
+          <Sparkles size={22} />
+          <h3>Generating task drafts…</h3>
+          <p>Analyzing selected repository context and verifying candidates with {generation.provider} · {generation.model}.</p>
+        </div>
+      ) : !generation?.candidates?.length || !draft ? (
         <div className="empty-state">
           {history.length > 0
             ? 'Select a previous run from Generation history above, or generate new task drafts on the left to review them here.'
@@ -3227,6 +3476,18 @@ const navigate = useNavigate();
   const [packageFileQuery, setPackageFileQuery] = useState('');
   const [packageExpandedPaths, setPackageExpandedPaths] = useState<Set<string>>(new Set());
   const [finalizing, setFinalizing] = useState(false);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (!error) return;
+    const timer = window.setTimeout(() => setError(''), 8000);
+    return () => window.clearTimeout(timer);
+  }, [error]);
 
   useEffect(() => {
     if (projectsError) {
@@ -3507,8 +3768,18 @@ const navigate = useNavigate();
 
   return <div className="page task-library-page">
     <PageHeader title={libraryTab === 'packages' ? 'Harbor packages' : task ? 'Task review' : 'Task library'} action={<button className="primary-button" onClick={() => navigate('/tasks/new')}><Sparkles size={15} /> New task</button>} />
-    {error && <div className="inline-notice error" role="alert">{error}</div>}
-    {notice && <div className="inline-notice" role="status">{notice}</div>}
+    {error && (
+      <div className="inline-notice error" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>{error}</span>
+        <button type="button" className="icon-button" aria-label="Dismiss error" onClick={() => setError('')}><X size={14} /></button>
+      </div>
+    )}
+    {notice && (
+      <div className="inline-notice" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>{notice}</span>
+        <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setNotice('')}><X size={14} /></button>
+      </div>
+    )}
     <div className="filter-bar" style={{ marginBottom: 12 }}>
       <div className="filter-pills" role="tablist" aria-label="Task library view">
         <button
@@ -3534,7 +3805,7 @@ const navigate = useNavigate();
     </div>
 
     {libraryTab === 'packages' ? (
-      <div className="task-library-layout packages-layout">
+      <div className="task-library-layout">
         <section className="panel task-list-panel">
           <div className="panel-head"><div><h2>{packages.length} package{packages.length === 1 ? '' : 's'}</h2></div></div>
           <div className="task-list-search">
@@ -3603,14 +3874,66 @@ const navigate = useNavigate();
                     className="icon-button"
                     href={`${apiUrl}/harbor-packages/${encodeURIComponent(selectedPackageDetail.packageId)}/download`}
                     download={`${selectedPackageDetail.packageId}.zip`}
-                    title="Download ZIP"
-                    aria-label="Download ZIP"
+                    title="Export Harbor benchmark package (.zip) with task prompt, Dockerfile, environment, and tests"
+                    aria-label="Export Harbor benchmark package (.zip)"
                     style={{ textDecoration: 'none' }}
                   >
                     <Download size={16} />
                   </a>
                 </div>
               </div>
+              {(() => {
+                const pkgMeta = packages.find(pkg => pkg.packageId === selectedPackageDetail.packageId);
+                const pkgTask = pkgMeta ? tasks.find(t => t.id === pkgMeta.taskId) : undefined;
+                if (!pkgTask) return null;
+                return (
+                  <details className="reference-artifact" open style={{ margin: '12px 18px 0' }}>
+                    <summary style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                      <span>Task details · v{pkgTask.currentVersion} ({pkgTask.category} · {pkgTask.difficulty})</span>
+                    </summary>
+                    <div style={{ padding: '12px 14px', display: 'grid', gap: 10, fontSize: 13 }}>
+                      <div>
+                        <strong style={{ fontSize: 11, color: '#667085', textTransform: 'uppercase' }}>Description</strong>
+                        <p style={{ margin: '4px 0 0', color: '#344054' }}>{pkgTask.description}</p>
+                      </div>
+                      <div className="field-grid">
+                        <div>
+                          <strong style={{ fontSize: 11, color: '#667085', textTransform: 'uppercase' }}>Requirements</strong>
+                          <ul style={{ margin: '4px 0 0', paddingLeft: 18, color: '#344054' }}>
+                            {(pkgTask.requirements ?? []).map((req, idx) => <li key={idx}>{req}</li>)}
+                          </ul>
+                        </div>
+                        <div>
+                          <strong style={{ fontSize: 11, color: '#667085', textTransform: 'uppercase' }}>Acceptance criteria</strong>
+                          <ul style={{ margin: '4px 0 0', paddingLeft: 18, color: '#344054' }}>
+                            {(pkgTask.acceptanceCriteria ?? []).map((ac, idx) => <li key={idx}>{ac}</li>)}
+                          </ul>
+                        </div>
+                      </div>
+                      {pkgTask.constraints?.length ? (
+                        <div>
+                          <strong style={{ fontSize: 11, color: '#667085', textTransform: 'uppercase' }}>Constraints</strong>
+                          <ul style={{ margin: '4px 0 0', paddingLeft: 18, color: '#344054' }}>
+                            {pkgTask.constraints.map((c, idx) => <li key={idx}>{c}</li>)}
+                          </ul>
+                        </div>
+                      ) : null}
+                      <div>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => {
+                            setLibraryTab('drafts');
+                            navigate(`/tasks/${pkgTask.id}`);
+                          }}
+                        >
+                          Open task & reference solution
+                        </button>
+                      </div>
+                    </div>
+                  </details>
+                );
+              })()}
               <div className="package-files-browser">
                 {selectedPackageDetail.files.length ? (
                   <div className="file-explorer-layout">
@@ -3721,9 +4044,9 @@ const navigate = useNavigate();
       </section>
     </div>
     {task && <section className="panel reference-workspace">
-      <div className="panel-head"><div><h2>Generate and review a solution</h2></div>
+      <div className="panel-head"><div><h2>Generate and review a reference solution</h2></div>
         <button className="primary-button" disabled={referenceBusy || !task.generationId} onClick={generateReference}>
-          {referenceBusy ? 'Working…' : 'Generate reference'}
+          {referenceBusy ? 'Working…' : 'Generate reference solution'}
         </button>
       </div>
       <p className="reference-disclaimer">
@@ -3734,7 +4057,7 @@ const navigate = useNavigate();
         <textarea value={referenceFeedback} maxLength={2000} onChange={event => setReferenceFeedback(event.target.value)} placeholder="Use this to guide a revised reference after requesting changes." />
       </label>
       {referenceSolutions.length > 0 && <div className="reference-history">
-        <label>Reference version
+        <label>Reference solution version
           <select value={selectedReference?.id ?? ''} onChange={event => {
             setSelectedReferenceId(event.target.value);
             setReviewNote(referenceSolutions.find(item => item.id === event.target.value)?.reviewNote ?? '');
@@ -3743,7 +4066,7 @@ const navigate = useNavigate();
           </select>
         </label>
       </div>}
-      {!selectedReference && <div className="empty-state compact">No reference generated yet. Generate one to create a file-by-file plan, patch, and public test files.</div>}
+      {!selectedReference && <div className="empty-state compact">No reference solution generated yet. Generate one to create a file-by-file plan, patch, and public test files.</div>}
       {selectedReference && <>
         <div className="reference-status-row">
           <span className={`status ${selectedReference.status === 'approved' ? 'green' : selectedReference.status === 'failed' || selectedReference.status === 'rejected' ? 'amber' : 'gray'}`}>{(selectedReference.status ?? 'unknown').replaceAll('_', ' ')}</span>
@@ -3808,12 +4131,26 @@ const navigate = useNavigate();
                 <button className="secondary-button" disabled={referenceBusy || selectedReference.status !== 'pending_review' || workspaceApplied} onClick={applyReference}>
                   {referenceBusy ? 'Applying…' : workspaceApplied ? 'Patches applied' : 'Apply patches to review workspace'}
                 </button>
-                {workspaceApplied && <a className="secondary-button" href={`${apiUrl}/references/${selectedReference.id}/workspace/archive`}>
-                  Download workspace (.tar.gz)
-                </a>}
-                {workspaceApplied && <a className="secondary-button" href={`/ide/reference/${selectedReference.id}`} target="_blank" rel="noopener noreferrer">
-                  <Code2 size={14} /> Open IDE
-                </a>}
+                {workspaceApplied && (
+                  <a
+                    className="secondary-button"
+                    href={`${apiUrl}/references/${selectedReference.id}/workspace/archive`}
+                    style={{ background: '#f2f4f7', color: '#344054', borderColor: '#d0d5dd', textDecoration: 'none' }}
+                  >
+                    Download workspace (.tar.gz)
+                  </a>
+                )}
+                {workspaceApplied && (
+                  <a
+                    className="primary-button"
+                    href={`/ide/reference/${selectedReference.id}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <Code2 size={14} /> Open IDE
+                  </a>
+                )}
               </div>
               {selectedReference.validation.apply_error && <div className="inline-notice error" role="alert">{selectedReference.validation.apply_error}</div>}
               {workspaceApplied && selectedReference.validation.workspace?.repositories?.map(repository => <div className="reference-command-list" key={repository.repository_id}>
@@ -3841,7 +4178,7 @@ const navigate = useNavigate();
               {activeValidationRun && (
                 <section className="reference-command-evidence" style={{ marginTop: '10px', padding: '10px', border: '1px solid #e5e9f0', borderRadius: '7px' }}>
                   <h4>Live execution logs · {activeValidationRun.status}</h4>
-                  <pre>{referenceValidationLogs || 'Waiting for container output…'}</pre>
+                  <pre>{stripAnsiCodes(referenceValidationLogs || 'Waiting for container output…')}</pre>
                 </section>
               )}
               {latestValidationRun && <div className="reference-execution-evidence">
@@ -3866,8 +4203,8 @@ const navigate = useNavigate();
                           <span>exit {command.exit_code ?? '—'} · {command.duration_ms ?? 0} ms{command.timed_out ? ' · timed out' : ''}</span>
                         </summary>
                         {command.error && <p>{command.error}</p>}
-                        {command.stdout && <pre>{command.stdout}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
-                        {command.stderr && <pre>{command.stderr}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                        {command.stdout && <pre>{stripAnsiCodes(command.stdout)}{command.stdout_truncated ? '\n… earlier output omitted' : ''}</pre>}
+                        {command.stderr && <pre>{stripAnsiCodes(command.stderr)}{command.stderr_truncated ? '\n… earlier output omitted' : ''}</pre>}
                       </details>)}
                     </section>;
                   })}
@@ -3990,33 +4327,32 @@ function BenchmarksPage() {
     return () => window.clearInterval(timer);
   }, [harborRuns]);
 
+  const fetchingHarborCountsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     const completedRuns = harborRuns.filter(
-      run => (run.status === 'passed' || run.status === 'failed') && !harborTestCounts[run.jobId],
+      run =>
+        (run.status === 'passed' || run.status === 'failed') &&
+        !harborTestCounts[run.jobId] &&
+        !fetchingHarborCountsRef.current.has(run.jobId),
     );
     if (!completedRuns.length) return;
-    let cancelled = false;
-    Promise.all(
-      completedRuns.map(run =>
-        request<{
-          newFeatureTestCases?: Array<{ result?: string }>;
-          regressionTestCases?: Array<{ result?: string }>;
-        }>(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`)
-          .then(payload => ({ key: run.jobId, counts: summarizeSplitTests(payload) }))
-          .catch(() => null),
-      ),
-    ).then(results => {
-      if (cancelled) return;
-      setHarborTestCounts(prev => {
-        const next = { ...prev };
-        for (const item of results) {
-          if (item) next[item.key] = item.counts;
-        }
-        return next;
-      });
-    });
-    return () => { cancelled = true; };
-  }, [harborRuns]);
+    for (const run of completedRuns) {
+      fetchingHarborCountsRef.current.add(run.jobId);
+      request<{
+        newFeatureTestCases?: Array<{ result?: string }>;
+        regressionTestCases?: Array<{ result?: string }>;
+      }>(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`)
+        .then(payload => {
+          const counts = summarizeSplitTests(payload);
+          setHarborTestCounts(prev => ({ ...prev, [run.jobId]: counts }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          fetchingHarborCountsRef.current.delete(run.jobId);
+        });
+    }
+  }, [harborRuns, harborTestCounts]);
 
   const executeHarbor = async () => {
     if (selectedHarborAgentIds.length === 0 || selectedHarborPackageIds.length === 0) {
@@ -4094,8 +4430,18 @@ function BenchmarksPage() {
     <PageHeader
       title="Execute and compare coding agents"
     />
-    {error && <div className="inline-notice error" role="alert">{error}</div>}
-    {notice && <div className="inline-notice" role="status">{notice}</div>}
+    {error && (
+      <div className="inline-notice error" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>{error}</span>
+        <button type="button" className="icon-button" aria-label="Dismiss error" onClick={() => setError('')}><X size={14} /></button>
+      </div>
+    )}
+    {notice && (
+      <div className="inline-notice" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <span>{notice}</span>
+        <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setNotice('')}><X size={14} /></button>
+      </div>
+    )}
 
     <section className="panel benchmark-controls">
           <div className="field-grid">

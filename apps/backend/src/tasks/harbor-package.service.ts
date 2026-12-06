@@ -684,12 +684,16 @@ export class HarborPackageService {
       .map((cmd) => this.toVerboseTestCommand(cmd));
     lines.push('set +e');
     lines.push('STATUS=0');
+    if (buildCommands.length > 0) {
+      lines.push('find /workspace -maxdepth 4 -name "*.tsbuildinfo" -not -path "*/node_modules/*" -delete 2>/dev/null || true');
+    }
     for (const cmd of buildCommands) {
       lines.push(`echo "=== [Harbor Verifier] Build: ${cmd.replace(/"/g, '\\"')} ==="`);
       lines.push(`${cmd} || STATUS=$?`);
     }
     if (buildCommands.length > 0) {
       lines.push('if [ "$STATUS" -eq 0 ]; then');
+      lines.push('  find /workspace/packages -maxdepth 3 -name "index.js" -exec touch {} + 2>/dev/null || true');
       for (const cmd of commands) {
         lines.push(`  echo "=== [Harbor Verifier] Test: ${cmd.replace(/"/g, '\\"')} ==="`);
         lines.push(`  ${cmd} || STATUS=$?`);

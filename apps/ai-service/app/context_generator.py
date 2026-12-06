@@ -101,7 +101,9 @@ async def generate_repository_context_markdown(
 
     from app.task_factory import resolve_provider_settings
 
-    normalized_provider = provider if provider in {"openrouter", "antigravity", "ollama"} else "openrouter"
+    normalized_provider = (
+        provider if provider in {"openrouter", "antigravity", "ollama", "anthropic"} else "openrouter"
+    )
     resolved_api_key, resolved_model, resolved_base_url = resolve_provider_settings(
         normalized_provider,  # type: ignore[arg-type]
         api_key_override=api_key,
@@ -231,71 +233,113 @@ Write the Markdown directly now:"""
     headers: dict[str, str] = {
         "content-type": "application/json",
     }
+    is_anthropic = normalized_provider == "anthropic"
+    provider_label = (
+        "Anthropic"
+        if is_anthropic
+        else ("Antigravity" if normalized_provider == "antigravity" else normalized_provider.capitalize())
+    )
     if api_key:
-        headers["authorization"] = f"Bearer {api_key}"
+        if is_anthropic:
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            headers["authorization"] = f"Bearer {api_key}"
+
+    endpoint = f"{base_url.rstrip('/')}/messages" if is_anthropic else f"{base_url.rstrip('/')}/chat/completions"
+
+    request_body: dict[str, Any] = {
+        "model": model,
+        "max_tokens": 6144,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if not is_anthropic:
+        request_body["temperature"] = 0.2
 
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(180.0, connect=15.0),
         ) as client:
             response = await client.post(
-                f"{base_url.rstrip('/')}/chat/completions",
+                endpoint,
                 headers=headers,
-                json={
-                    "model": model,
-                    "max_tokens": 6144,
-                    "temperature": 0.2,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
+                json=request_body,
             )
     except httpx.TimeoutException as error:
         raise HTTPException(
             status_code=504,
-            detail=f"OpenRouter context generation timed out ({model}).",
+            detail=f"{provider_label} context generation timed out ({model}).",
         ) from error
     except httpx.RequestError as error:
         raise HTTPException(
             status_code=502,
-            detail="Could not connect to OpenRouter for context generation.",
+            detail=f"Could not connect to {provider_label} for context generation.",
         ) from error
 
     if response.status_code in {401, 403}:
+        key_hint = (
+            "ANTHROPIC_API_KEY"
+            if is_anthropic
+            else ("ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)" if normalized_provider == "antigravity" else "OPENROUTER_API_KEY")
+        )
         raise HTTPException(
             status_code=503,
-            detail="OpenRouter rejected the configured API key. Check OPENROUTER_API_KEY in apps/backend/.env.",
+            detail=f"{provider_label} rejected the configured API key. Check {key_hint} in apps/backend/.env.",
         )
     if response.status_code == 429:
         raise HTTPException(
             status_code=503,
-            detail="OpenRouter rate limit or usage quota reached. Check OpenRouter account.",
+            detail=f"{provider_label} rate limit or usage quota reached. Check {provider_label} account.",
         )
     if not response.is_success:
         detail = response.text[:300]
         raise HTTPException(
             status_code=502,
-            detail=f"OpenRouter returned HTTP {response.status_code}: {detail}",
+            detail=f"{provider_label} returned HTTP {response.status_code}: {detail}",
         )
 
     data = response.json()
-    choices = data.get("choices", [])
-    if not choices:
-        raise HTTPException(
-            status_code=502,
-            detail="OpenRouter returned an empty choices array.",
+    if is_anthropic:
+        content_blocks = data.get("content", [])
+        raw_content = "".join(
+            block.get("text", "")
+            for block in content_blocks
+            if isinstance(block, dict) and block.get("type") == "text"
         )
+        if not raw_content:
+            raise HTTPException(
+                status_code=502,
+                detail="Anthropic returned empty message content.",
+            )
+        usage = data.get("usage", {})
+        input_tokens = usage.get("input_tokens")
+        output_tokens = usage.get("output_tokens")
+        tokens_used = (
+            (input_tokens or 0) + (output_tokens or 0)
+            if isinstance(input_tokens, int) or isinstance(output_tokens, int)
+            else None
+        )
+    else:
+        choices = data.get("choices", [])
+        if not choices:
+            raise HTTPException(
+                status_code=502,
+                detail=f"{provider_label} returned an empty choices array.",
+            )
 
-    raw_content = choices[0].get("message", {}).get("content", "")
-    if not raw_content:
-        raise HTTPException(
-            status_code=502,
-            detail="OpenRouter returned empty message content.",
-        )
+        raw_content = choices[0].get("message", {}).get("content", "")
+        if not raw_content:
+            raise HTTPException(
+                status_code=502,
+                detail=f"{provider_label} returned empty message content.",
+            )
+        usage = data.get("usage", {})
+        tokens_used = usage.get("total_tokens", None)
 
     cleaned_markdown = _clean_markdown_response(raw_content)
-    usage = data.get("usage", {})
 
     return {
         "context_markdown": cleaned_markdown,
         "model": model,
-        "tokens_used": usage.get("total_tokens", None),
+        "tokens_used": tokens_used,
     }

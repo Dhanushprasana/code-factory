@@ -290,20 +290,25 @@ export class AnalysisService {
               this.config.get<string>('ANTIGRAVITY_API_KEY')?.trim()
               || this.config.get<string>('GEMINI_API_KEY')?.trim(),
             );
+            const hasAnthropic = Boolean(this.config.get<string>('ANTHROPIC_API_KEY')?.trim());
             const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
             if (
               hasOpenRouter
               || hasAntigravity
+              || hasAnthropic
               || configuredProvider === 'openrouter'
               || configuredProvider === 'ollama'
               || configuredProvider === 'antigravity'
+              || configuredProvider === 'anthropic'
             ) {
               try {
                 const autoProvider = configuredProvider === 'ollama'
                   ? 'ollama'
                   : configuredProvider === 'antigravity' || (!hasOpenRouter && hasAntigravity)
                     ? 'antigravity'
-                    : 'openrouter';
+                    : configuredProvider === 'anthropic' || (!hasOpenRouter && !hasAntigravity && hasAnthropic)
+                      ? 'anthropic'
+                      : 'openrouter';
                 await this.extractFeaturesWithLlm(analysis.id, {
                   provider: autoProvider,
                   allowWhileRunning: true,
@@ -382,29 +387,34 @@ export class AnalysisService {
       : undefined;
     const requestedProvider = input?.provider;
     let resolvedLlm: ResolvedLlmConfig | null = null;
-    let provider: 'openrouter' | 'ollama' | 'antigravity';
+    let provider: 'openrouter' | 'ollama' | 'antigravity' | 'anthropic';
     if (requestedLlmConfigId && this.llmConfigs) {
       resolvedLlm = await this.llmConfigs.resolveById(requestedLlmConfigId);
       provider = resolvedLlm.provider;
-    } else if (requestedProvider === 'openrouter' || requestedProvider === 'ollama' || requestedProvider === 'antigravity') {
+    } else if (
+      requestedProvider === 'openrouter'
+      || requestedProvider === 'ollama'
+      || requestedProvider === 'antigravity'
+      || requestedProvider === 'anthropic'
+    ) {
       provider = requestedProvider;
       if (this.llmConfigs) {
         resolvedLlm = this.llmConfigs.resolveFromEnv(provider);
       }
     } else if (requestedProvider !== undefined) {
-      throw new BadRequestException('Provider must be openrouter, antigravity, or ollama.');
+      throw new BadRequestException('Provider must be openrouter, antigravity, anthropic, or ollama.');
     } else if (this.llmConfigs) {
       resolvedLlm = await this.llmConfigs.getSelectedResolved();
       provider = resolvedLlm.provider;
     } else {
       const configuredProvider = this.config.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
-      if (configuredProvider === 'ollama' || configuredProvider === 'antigravity') {
+      if (configuredProvider === 'ollama' || configuredProvider === 'antigravity' || configuredProvider === 'anthropic') {
         provider = configuredProvider;
       } else if (!configuredProvider || configuredProvider === 'openrouter') {
         provider = 'openrouter';
       } else {
         throw new ServiceUnavailableException(
-          'ANALYSIS_FEATURE_PROVIDER must be configured as openrouter, antigravity, or ollama.',
+          'ANALYSIS_FEATURE_PROVIDER must be configured as openrouter, antigravity, anthropic, or ollama.',
         );
       }
     }
@@ -448,8 +458,17 @@ export class AnalysisService {
       this.config.get<string>('ANTIGRAVITY_API_KEY')
       || this.config.get<string>('GEMINI_API_KEY')
     )?.trim();
+    const anthropicApiKey = this.config.get<string>('ANTHROPIC_API_KEY')?.trim();
     const effectiveApiKey = resolvedLlm?.apiKey
-      ?? (provider === 'openrouter' ? openRouterApiKey : provider === 'antigravity' ? antigravityApiKey : undefined);
+      ?? (
+        provider === 'openrouter'
+          ? openRouterApiKey
+          : provider === 'antigravity'
+            ? antigravityApiKey
+            : provider === 'anthropic'
+              ? anthropicApiKey
+              : undefined
+      );
     if (provider !== 'ollama' && effectiveApiKey) {
       featureHeaders.authorization = `Bearer ${effectiveApiKey}`;
     }

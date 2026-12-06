@@ -48,6 +48,9 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       ANTIGRAVITY_BASE_URL: ${ANTIGRAVITY_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
       ANTIGRAVITY_MODEL: ${ANTIGRAVITY_MODEL:-gemini-flash-lite-latest}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.anthropic.com/v1}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-5-5}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
       OLLAMA_FEATURE_MODEL: ${OLLAMA_FEATURE_MODEL:-qwen2.5:1.5b}

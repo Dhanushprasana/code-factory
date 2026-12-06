@@ -30,7 +30,7 @@ import { TaskEntity } from './entities/task.entity';
 import { TaskGenerationEntity } from './entities/task-generation.entity';
 import { TaskVersionEntity } from './entities/task-version.entity';
 
-type Provider = 'openrouter' | 'ollama' | 'antigravity';
+type Provider = 'openrouter' | 'ollama' | 'antigravity' | 'anthropic';
 type BuildOrTestStatus = 'not_run' | 'passed' | 'failed' | 'blocked' | 'not_configured';
 const execFileAsync = promisify(execFile);
 const MAX_PATCH_REPAIR_CHARS = 30_000;
@@ -125,8 +125,16 @@ export class ReferenceSolutionsService {
       throw new BadRequestException('This task has no task-generation record to select its AI provider.');
     }
     const generation = await this.generations.findOneBy({ id: task.generationId });
-    if (!generation || (generation.provider !== 'openrouter' && generation.provider !== 'ollama' && generation.provider !== 'antigravity')) {
-      throw new BadRequestException('The task generation has no supported OpenRouter, Antigravity, or Ollama provider.');
+    if (
+      !generation
+      || (
+        generation.provider !== 'openrouter'
+        && generation.provider !== 'ollama'
+        && generation.provider !== 'antigravity'
+        && generation.provider !== 'anthropic'
+      )
+    ) {
+      throw new BadRequestException('The task generation has no supported OpenRouter, Antigravity, Anthropic, or Ollama provider.');
     }
     const reviewerFeedback = input.reviewerFeedback;
     if (reviewerFeedback !== undefined &&
@@ -947,10 +955,12 @@ export class ReferenceSolutionsService {
       let repositoryResults = result.repositories as Array<Record<string, unknown>>;
       let buildStatus = this.aggregateExecutionStatus(repositoryResults, 'build_status');
       let buildRepairAttempts = Number(reference.validation.build_repair_attempts ?? 0);
-      const maxBuildRepairs = Math.max(
-        0,
-        Math.min(3, Number(this.config.get<string>('REFERENCE_BUILD_REPAIR_ATTEMPTS', '3')) || 3),
+      const configuredBuildRepairs = Number(
+        this.config.get<string>('REFERENCE_BUILD_REPAIR_ATTEMPTS', '0'),
       );
+      const maxBuildRepairs = Number.isFinite(configuredBuildRepairs)
+        ? Math.max(0, Math.min(3, configuredBuildRepairs))
+        : 0;
 
       while (
         buildStatus === 'failed'
@@ -1621,7 +1631,6 @@ export class ReferenceSolutionsService {
     const generatedTestFiles = (reference.tests ?? [])
       .map((item) => item?.file_path)
       .filter((item): item is string => typeof item === 'string' && item.length > 0);
-    const allTestFiles = Array.from(new Set([...generatedTestFiles, ...reportTestFiles]));
 
     const repoId = firstEntry?.repositoryId ?? '';
     const appliedRepoDir = repoId
@@ -1640,7 +1649,13 @@ export class ReferenceSolutionsService {
     }
 
     if (!checkoutPath) {
-      return { referenceId, testCases: [], existingFeatures };
+      return {
+        referenceId,
+        testCases: [],
+        newFeatureTestCases: [],
+        regressionTestCases: [],
+        existingFeatures,
+      };
     }
 
     const runs = Array.isArray(reference.validation?.execution_runs)
@@ -1649,13 +1664,33 @@ export class ReferenceSolutionsService {
     const latestRunRepos = runs[0]?.repositories ?? [];
     const runnerCases = parseRunnerTestCases(latestRunRepos);
     const overallStatus = String(reference.validation?.tests ?? 'not_run');
-    const testCases = extractWorkspaceTestCases({
-      checkoutPath,
-      testFiles: allTestFiles,
-      runnerCases,
-      overallStatus,
-    });
-    return { referenceId, status: overallStatus, testCases, existingFeatures };
+    const generatedSet = new Set(generatedTestFiles);
+    const regressionFiles = reportTestFiles.filter((filePath) => !generatedSet.has(filePath));
+    const newFeatureTestCases = generatedTestFiles.length
+      ? extractWorkspaceTestCases({
+        checkoutPath,
+        testFiles: generatedTestFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+    const regressionTestCases = regressionFiles.length
+      ? extractWorkspaceTestCases({
+        checkoutPath,
+        testFiles: regressionFiles,
+        runnerCases,
+        overallStatus,
+      })
+      : [];
+    const testCases = [...newFeatureTestCases, ...regressionTestCases];
+    return {
+      referenceId,
+      status: overallStatus,
+      testCases,
+      newFeatureTestCases,
+      regressionTestCases,
+      existingFeatures,
+    };
   }
 
   private async findReference(referenceId: string) {

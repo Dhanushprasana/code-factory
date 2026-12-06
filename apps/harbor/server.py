@@ -18,6 +18,26 @@ app = FastAPI(title="ForgeBench Harbor Runner", version="0.1.0")
 JOBS_ROOT = Path(os.getenv("HARBOR_JOBS_ROOT", "/workspace/storage/harbor-jobs"))
 
 
+@app.on_event("startup")
+def _mark_stale_jobs_failed_on_startup() -> None:
+    if not JOBS_ROOT.is_dir():
+        return
+    finished_at = datetime.now(timezone.utc).isoformat()
+    for status_path in JOBS_ROOT.glob("*/status.json"):
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("status") in ("running", "queued"):
+            data["status"] = "failed"
+            data["finished_at"] = finished_at
+            data["error"] = "Harbor service restarted while job was in progress."
+            try:
+                status_path.write_text(json.dumps(data), encoding="utf-8")
+            except Exception:
+                pass
+
+
 class RunJobRequest(BaseModel):
     job_id: str = Field(min_length=1, max_length=128)
     job_yaml: str = Field(min_length=1, max_length=100_000)
@@ -98,7 +118,22 @@ def _find_trial_container(trial_name: str) -> str | None:
     return None
 
 
-def _capture_single_trial_diff(trial_dir: Path, baseline_repo: Path | None) -> str:
+def _is_job_running(job_dir: Path) -> bool:
+    status_path = job_dir / "status.json"
+    if not status_path.is_file():
+        return False
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8", errors="replace"))
+        return data.get("status") == "running"
+    except Exception:
+        return False
+
+
+def _capture_single_trial_diff(
+    trial_dir: Path,
+    baseline_repo: Path | None,
+    allow_cp_fallback: bool = True,
+) -> str:
     trial_diff_path = trial_dir / "agent_diff.patch"
     if trial_diff_path.is_file():
         existing = trial_diff_path.read_text(encoding="utf-8", errors="replace")
@@ -106,12 +141,14 @@ def _capture_single_trial_diff(trial_dir: Path, baseline_repo: Path | None) -> s
             return existing
 
     container_name = _find_trial_container(trial_dir.name) or f"{trial_dir.name.lower()}__env-main-1"
+    git_checked = False
     try:
         proc = subprocess.run(
             [
                 "docker", "exec", container_name, "sh", "-c",
                 (
                     "if [ -d /workspace/.git ]; then "
+                    "echo '__GIT_OK__'; "
                     "FIRST=$(git -C /workspace rev-list --max-parents=0 HEAD 2>/dev/null | head -n 1); "
                     "if [ -n \"$FIRST\" ]; then git -C /workspace diff \"$FIRST\"; else git -C /workspace diff; fi; "
                     "fi"
@@ -119,15 +156,19 @@ def _capture_single_trial_diff(trial_dir: Path, baseline_repo: Path | None) -> s
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=10,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            trial_diff_path.write_text(proc.stdout, encoding="utf-8")
-            return proc.stdout
+        if proc.returncode == 0 and "__GIT_OK__" in proc.stdout:
+            git_checked = True
+            diff_output = proc.stdout.replace("__GIT_OK__\n", "", 1).replace("__GIT_OK__", "", 1)
+            if diff_output.strip():
+                trial_diff_path.write_text(diff_output, encoding="utf-8")
+                return diff_output
+            return ""
     except Exception:
         pass
 
-    if baseline_repo is not None:
+    if not git_checked and allow_cp_fallback and baseline_repo is not None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="harbor-diff-"))
         try:
             ws_copy = tmp_dir / "workspace"
@@ -172,6 +213,7 @@ def _capture_all_trial_diffs(job_dir: Path) -> tuple[str, dict[str, str]]:
     runs_dir = job_dir / "runs"
     package_diffs: dict[str, str] = {}
     package_ids = _resolve_package_ids(job_dir)
+    allow_cp_fallback = not _is_job_running(job_dir)
 
     if runs_dir.is_dir():
         for run_dir in sorted(runs_dir.iterdir(), key=lambda p: p.name):
@@ -182,7 +224,11 @@ def _capture_all_trial_diffs(job_dir: Path) -> tuple[str, dict[str, str]]:
                     continue
                 pkg_id = _match_trial_package_id(trial_dir.name, package_ids)
                 baseline_repo = _resolve_package_repo(pkg_id)
-                diff_text = _capture_single_trial_diff(trial_dir, baseline_repo)
+                diff_text = _capture_single_trial_diff(
+                    trial_dir,
+                    baseline_repo,
+                    allow_cp_fallback=allow_cp_fallback,
+                )
                 if diff_text.strip():
                     key = pkg_id or trial_dir.name
                     package_diffs[key] = diff_text
@@ -322,7 +368,7 @@ def get_run_live_logs(job_id: str) -> dict[str, Any]:
             ["docker", "logs", "--tail", "200", container_name],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=3,
         )
         combined = (dlogs.stdout or "") + (dlogs.stderr or "")
         if combined.strip():
@@ -344,7 +390,7 @@ def get_run_live_logs(job_id: str) -> dict[str, Any]:
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=3,
         )
         if probe.returncode == 0 and probe.stdout:
             current_path: str | None = None

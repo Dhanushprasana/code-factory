@@ -798,21 +798,27 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         }
 
     repo_dicts = [repository.model_dump() for repository in request.repositories]
-    requested_target_files = list(dict.fromkeys(request.task.target_files))
-    if not requested_target_files:
-        requested_target_files = list(dict.fromkeys(
+    explicit_target_files = list(dict.fromkeys(request.task.target_files))
+    if explicit_target_files:
+        valid_target_files, target_errors = validate_target_files(explicit_target_files, repo_dicts)
+        if target_errors:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid target_files: {target_errors[0]['message']}",
+            )
+    else:
+        fallback_target_files = list(dict.fromkeys(
             chunk["file_path"]
             for repo_ctx in context["repositories"]
             for chunk in repo_ctx.get("chunks", [])
             if isinstance(chunk.get("file_path"), str)
         ))
-
-    valid_target_files, target_errors = validate_target_files(requested_target_files, repo_dicts)
-    if target_errors:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid target_files: {target_errors[0]['message']}",
-        )
+        valid_target_files, target_errors = validate_target_files(fallback_target_files, repo_dicts)
+        if not valid_target_files and target_errors:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid target_files: {target_errors[0]['message']}",
+            )
 
     loaded_sources, excluded_sources = load_target_sources(repo_dicts, valid_target_files)
     logger.info(
@@ -855,6 +861,7 @@ async def generate_reference_solution(request: ReferenceGenerationRequest) -> di
         + "Preserve all unrelated existing functionality, do not duplicate existing imports, and register new files in application modules when needed. "
         + f"Every repository_id must be selected from {json.dumps(sorted(allowed_repository_ids))}. "
         + "Include public feature, regression, or acceptance test files as text, but do not include hidden tests. "
+        + "CONTRACT RULE FOR `tests`: Every test in `tests` MUST only assert on public APIs, option names, error/issue fields, and behaviors explicitly specified in the task requirements, acceptance criteria, or existing repository exports; NEVER test newly invented private/helper function names or unrequested option keys that are not specified in the task prompt. "
         + "Every entry in `tests` MUST use a NEW test file path that does not already exist in the repository; "
         + "if you need to modify an existing test file, do so in `modifications` and place a new test file in `tests`. "
         + task_prompt

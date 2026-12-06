@@ -51,9 +51,11 @@ apps/backend/src/
     entities/
       repository-analysis.entity.ts
   tasks/
-    tasks.controller.ts
+    tasks.controller.ts             # Task, reference, Harbor package, and Harbor run endpoints
     tasks.module.ts
     tasks.service.ts
+    harbor-package.service.ts       # Finalized Harbor benchmark package export & storage
+    harbor-runner.service.ts        # Harbor run orchestration, artifacts, test-cases, and workspace diffs
     reference-solutions.service.ts
     reference-solutions.processor.ts
     entities/
@@ -390,3 +392,31 @@ When `OPENROUTER_API_KEY` is stored in `apps/backend/.env`, start or recreate th
 The example leaves `GITHUB_TOKEN` blank. Without authentication, GitHub limits public REST API requests by the shared client IP; set a token only in `apps/backend/.env` to authenticate public repository search, branch, and commit requests. Keep the token local and do not commit it. If GitHub rejects configured credentials, the API returns an actionable upstream error instead of a generic 500. Revoke and replace any credential that has been committed or shared. The token is not used to access private repositories; private repository access continues to require the GitHub App allowlist.
 
 For a GitHub App, grant only the read permissions required for repository contents and metadata, and install it only on repositories ForgeBench should access. Keep the private key in the local environment file; do not commit it.
+
+## Harbor Packages, Evaluation & Leaderboard
+
+### Harbor API Endpoints (`TasksController`)
+
+- `GET /api/v1/harbor-packages` — List finalized Harbor benchmark packages (with `projectId`, `projectName`, `taskId`, `title`, and `packageId`).
+- `GET /api/v1/harbor-packages/:packageId` — Retrieve package metadata and manifest details.
+- `GET /api/v1/harbor-packages/:packageId/download` — Download a finalized Harbor package archive.
+- `POST /api/v1/harbor/run` — Start Harbor evaluation runs for selected `agentIds` and `packageIds`.
+- `GET /api/v1/harbor/runs` — List persisted Harbor evaluation runs and live/final statuses (`queued`, `running`, `passed`, `failed`).
+- `GET /api/v1/harbor/runs/:jobId/artifacts` — Return live/completed Harbor execution logs, diff output, and container diagnostics.
+- `GET /api/v1/harbor/runs/:jobId/test-cases` — Return parsed `newFeatureTestCases` and `regressionTestCases` pass/fail results.
+- `GET /api/v1/harbor/runs/:jobId/workspace/{tree,file,diff,file/raw}` — Browse files and diffs in the Harbor run workspace for the in-browser IDE.
+
+### Frontend Routes & Views (`apps/frontend/src/App.tsx`)
+
+| Route | Component / View | Purpose |
+| --- | --- | --- |
+| `/` | `Overview` | Workspace overview |
+| `/projects` | `Projects` | Create projects, link GitHub repos, pin branch/commit SHAs, and clone snapshots |
+| `/analysis`, `/analysis/:analysisId` | `AnalysisPage` | Run static snapshot analysis, view inline **Analysis history**, inspect `RepoAnalysisOverview`, features, file tree, tests, and `RepoModuleMap` |
+| `/tasks/new` | `TaskGeneratorPage` | Select analyzed baselines and OpenRouter/Ollama to generate task drafts |
+| `/tasks`, `/tasks/:taskId` | `TaskLibraryPage` | Review/edit tasks, generate & validate reference solutions, and finalize Harbor packages |
+| `/benchmarks` | `BenchmarksPage` | **Agent evaluation**: select finalized Harbor packages and ready agents, run Harbor evaluations, and inspect run cards with split **Feature tests** and **Regression tests** pass/fail counts |
+| `/benchmarks/harbor-runs/:jobId`, `/leaderboard/runs/:jobId` | `HarborRunDetailsPage` | Inspect **Live Logs** and **Detailed Test Execution & Diff** for a Harbor run |
+| `/leaderboard` | `LeaderboardPage` | Project-scoped execution KPI cards (**Project Tasks**, **Model Executions**, **Execution Pass Rate**, **Top Performing Model**) and **Project -> Tasks -> Model runs** comparison |
+| `/settings` | `SettingsPage` | Configure LLM providers and coding agent profiles |
+| `/ide/{analysis,reference,execution,harbor}/:id` | `IdePage` | In-browser code & diff viewer for analysis snapshots, reference solutions, executions, and Harbor runs |
