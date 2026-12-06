@@ -147,14 +147,18 @@ function parseHarborVerifierSections(
 }
 
 function pickPreferredFilePath(files: Array<{ path: string }>, current?: string): string {
-  if (current && files.some(f => f.path === current)) return current;
-  const preferred =
+  const livePreferred =
     files.find(f => f.path.endsWith('verifier/test-stdout.txt'))
     ?? files.find(f => f.path === 'live/logs/verifier/test-stdout.txt')
     ?? files.find(f => f.path === 'live/logs/agent/antigravity-stream.jsonl')
+    ?? files.find(f => f.path.startsWith('live/logs/agent/'))
     ?? files.find(f => f.path.endsWith('exception.txt'))
-    ?? files.find(f => f.path === 'runner.log')
-    ?? files[0];
+    ?? files.find(f => f.path === 'trial.log' || f.path.endsWith('/trial.log'));
+
+  if (current && current !== 'runner.log' && files.some(f => f.path === current)) {
+    return current;
+  }
+  const preferred = livePreferred ?? files.find(f => f.path === 'runner.log') ?? files[0];
   return preferred?.path ?? '';
 }
 
@@ -170,27 +174,38 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
   const [activePackageId, setActivePackageId] = useState<string>('');
   const [selectedFilePath, setSelectedFilePath] = useState<string>('');
   const logViewerRef = useRef<HTMLDivElement | null>(null);
+  const pollingInFlightRef = useRef(false);
 
   const loadDetails = async (silent = false) => {
     if (!jobId) return;
+    if (silent && pollingInFlightRef.current) return;
+    pollingInFlightRef.current = true;
     if (!silent) setLoading(true);
     setError('');
     try {
-      const [runsRes, artifactsRes] = await Promise.all([
-        fetch(`${apiUrl}/harbor/runs`).then(r => (r.ok ? r.json() : [])),
-        fetch(`${apiUrl}/harbor/runs/${encodeURIComponent(jobId)}/artifacts`).then(async r => {
+      const runsPromise = fetch(`${apiUrl}/harbor/runs`)
+        .then(r => (r.ok ? r.json() : []))
+        .then(runsRes => {
+          const foundRun = Array.isArray(runsRes)
+            ? (runsRes as HarborRunEntry[]).find(item => item.jobId === jobId) ?? null
+            : null;
+          setRun(foundRun);
+          return foundRun;
+        });
+
+      const artifactsPromise = fetch(`${apiUrl}/harbor/runs/${encodeURIComponent(jobId)}/artifacts`)
+        .then(async r => {
           if (!r.ok) {
             const body = await r.json().catch(() => null);
             throw new Error(body?.message ?? `Failed to load Harbor artifacts (${r.status}).`);
           }
           return r.json() as Promise<HarborRunArtifactsResponse>;
-        }),
-      ]);
+        });
 
-      const foundRun = Array.isArray(runsRes)
-        ? (runsRes as HarborRunEntry[]).find(item => item.jobId === jobId) ?? null
-        : null;
-      setRun(foundRun);
+      await runsPromise;
+      if (!silent) setLoading(false);
+
+      const artifactsRes = await artifactsPromise;
       setArtifacts(artifactsRes);
 
       const packageSpaces = artifactsRes.packages ?? [];
@@ -207,6 +222,7 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load Harbor run details.');
     } finally {
+      pollingInFlightRef.current = false;
       if (!silent) setLoading(false);
     }
   };
@@ -344,8 +360,8 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           </div>
           <div className="metric-card">
             <span>Container</span>
-            <strong className="harbor-metric-text" title={artifacts?.containerName || 'Not active'}>
-              {artifacts?.containerName || 'Not active'}
+            <strong className="harbor-metric-text" title={artifacts?.containerName || (!artifacts ? 'Checking…' : 'Not active')}>
+              {artifacts?.containerName || (!artifacts ? 'Checking…' : 'Not active')}
             </strong>
             <small className="harbor-metric-sub" title={run.packageId || 'Adhoc'}>{run.packageId || 'Adhoc'}</small>
           </div>
@@ -481,10 +497,10 @@ export function HarborRunDetailsPage({ apiUrl }: { apiUrl: string }) {
           </div>
         </div>
 
-        {loading && !artifacts ? (
-          <div className="empty-state compact">Loading live logs, test results, and diff…</div>
-        ) : !artifacts ? (
-          <div className="empty-state compact">No artifacts available for this run yet.</div>
+        {!artifacts ? (
+          <div className="empty-state compact">
+            {error ? 'Could not load artifacts for this run.' : 'Loading live logs, test results, and diff…'}
+          </div>
         ) : activeTab === 'logs' || (hasMultiplePackages && activePackageId === JOB_RUNNER_TAB_ID) ? (
           <>
             <div className="diff-file-tabs" style={{ overflowX: 'auto', flexWrap: 'wrap' }}>

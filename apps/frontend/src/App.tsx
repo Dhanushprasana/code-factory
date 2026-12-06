@@ -4323,33 +4323,32 @@ function BenchmarksPage() {
     return () => window.clearInterval(timer);
   }, [harborRuns]);
 
+  const fetchingHarborCountsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     const completedRuns = harborRuns.filter(
-      run => (run.status === 'passed' || run.status === 'failed') && !harborTestCounts[run.jobId],
+      run =>
+        (run.status === 'passed' || run.status === 'failed') &&
+        !harborTestCounts[run.jobId] &&
+        !fetchingHarborCountsRef.current.has(run.jobId),
     );
     if (!completedRuns.length) return;
-    let cancelled = false;
-    Promise.all(
-      completedRuns.map(run =>
-        request<{
-          newFeatureTestCases?: Array<{ result?: string }>;
-          regressionTestCases?: Array<{ result?: string }>;
-        }>(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`)
-          .then(payload => ({ key: run.jobId, counts: summarizeSplitTests(payload) }))
-          .catch(() => null),
-      ),
-    ).then(results => {
-      if (cancelled) return;
-      setHarborTestCounts(prev => {
-        const next = { ...prev };
-        for (const item of results) {
-          if (item) next[item.key] = item.counts;
-        }
-        return next;
-      });
-    });
-    return () => { cancelled = true; };
-  }, [harborRuns]);
+    for (const run of completedRuns) {
+      fetchingHarborCountsRef.current.add(run.jobId);
+      request<{
+        newFeatureTestCases?: Array<{ result?: string }>;
+        regressionTestCases?: Array<{ result?: string }>;
+      }>(`${apiUrl}/harbor/runs/${encodeURIComponent(run.jobId)}/test-cases`)
+        .then(payload => {
+          const counts = summarizeSplitTests(payload);
+          setHarborTestCounts(prev => ({ ...prev, [run.jobId]: counts }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          fetchingHarborCountsRef.current.delete(run.jobId);
+        });
+    }
+  }, [harborRuns, harborTestCounts]);
 
   const executeHarbor = async () => {
     if (selectedHarborAgentIds.length === 0 || selectedHarborPackageIds.length === 0) {

@@ -511,7 +511,10 @@ export class HarborRunnerService {
     if (!gitDiff || selectedPackages.length > 1) {
       try {
         const runnerUrl = this.config.get<string>('HARBOR_RUNNER_URL', 'http://harbor:8020').replace(/\/+$/, '');
-        const res = await undiciRequest(`${runnerUrl}/runs/${jobId}/diff`, { method: 'GET' });
+        const res = await undiciRequest(`${runnerUrl}/runs/${jobId}/diff`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(4000),
+        });
         if (res.statusCode >= 200 && res.statusCode < 300) {
           const body = (await res.body.json()) as {
             git_diff?: string;
@@ -571,7 +574,10 @@ export class HarborRunnerService {
     let livePackageId: string | null = null;
     try {
       const runnerUrl = this.config.get<string>('HARBOR_RUNNER_URL', 'http://harbor:8020').replace(/\/+$/, '');
-      const liveRes = await undiciRequest(`${runnerUrl}/runs/${jobId}/live-logs`, { method: 'GET' });
+      const liveRes = await undiciRequest(`${runnerUrl}/runs/${jobId}/live-logs`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(4000),
+      });
       if (liveRes.statusCode >= 200 && liveRes.statusCode < 300) {
         const liveBody = (await liveRes.body.json()) as {
           container_name?: string | null;

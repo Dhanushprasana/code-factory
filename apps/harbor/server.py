@@ -18,6 +18,26 @@ app = FastAPI(title="ForgeBench Harbor Runner", version="0.1.0")
 JOBS_ROOT = Path(os.getenv("HARBOR_JOBS_ROOT", "/workspace/storage/harbor-jobs"))
 
 
+@app.on_event("startup")
+def _mark_stale_jobs_failed_on_startup() -> None:
+    if not JOBS_ROOT.is_dir():
+        return
+    finished_at = datetime.now(timezone.utc).isoformat()
+    for status_path in JOBS_ROOT.glob("*/status.json"):
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("status") in ("running", "queued"):
+            data["status"] = "failed"
+            data["finished_at"] = finished_at
+            data["error"] = "Harbor service restarted while job was in progress."
+            try:
+                status_path.write_text(json.dumps(data), encoding="utf-8")
+            except Exception:
+                pass
+
+
 class RunJobRequest(BaseModel):
     job_id: str = Field(min_length=1, max_length=128)
     job_yaml: str = Field(min_length=1, max_length=100_000)
@@ -322,7 +342,7 @@ def get_run_live_logs(job_id: str) -> dict[str, Any]:
             ["docker", "logs", "--tail", "200", container_name],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=3,
         )
         combined = (dlogs.stdout or "") + (dlogs.stderr or "")
         if combined.strip():
@@ -344,7 +364,7 @@ def get_run_live_logs(job_id: str) -> dict[str, Any]:
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=3,
         )
         if probe.returncode == 0 and probe.stdout:
             current_path: str | None = None
