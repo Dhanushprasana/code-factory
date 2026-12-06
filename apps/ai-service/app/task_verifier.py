@@ -30,7 +30,7 @@ class TaskVerificationResult(BaseModel):
 
 
 class TaskVerificationRequest(BaseModel):
-    provider: Literal["openrouter", "ollama", "antigravity"] = "openrouter"
+    provider: Literal["openrouter", "ollama", "antigravity", "anthropic"] = "openrouter"
     model: str | None = None
     base_url: str | None = None
     api_key: str | None = None

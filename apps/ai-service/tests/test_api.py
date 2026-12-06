@@ -1653,6 +1653,80 @@ async def test_request_chat_completions_supports_antigravity(monkeypatch):
     assert "reasoning" not in captured["payload"]
 
 
+def test_resolve_provider_settings_supports_anthropic(monkeypatch):
+    from app import task_factory
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.apito.ai/v1")
+
+    api_key, model, base_url = task_factory.resolve_provider_settings("anthropic")
+    assert api_key == "sk-ant-test-key"
+    assert model == "claude-sonnet-5-5"
+    assert base_url == "https://gw.apito.ai/v1"
+
+
+@pytest.mark.anyio
+async def test_request_chat_completions_supports_anthropic(monkeypatch):
+    from app import task_factory
+
+    captured: dict = {}
+
+    class FakeResponse:
+        status_code = 200
+        is_success = True
+
+        def json(self):
+            return {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "structured_response",
+                        "input": {"tasks": []},
+                    }
+                ],
+                "stop_reason": "tool_use",
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers, json):
+            captured.update(url=url, headers=headers, payload=json)
+            return FakeResponse()
+
+    monkeypatch.setattr(task_factory.httpx, "AsyncClient", FakeAsyncClient)
+
+    result = await task_factory._request_chat_completions(
+        "anthropic",
+        "https://gw.apito.ai/v1",
+        "claude-sonnet-5-5",
+        "Return JSON.",
+        1000,
+        "sk-ant-key",
+        {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    )
+
+    assert result == '{"tasks": []}'
+    assert captured["url"] == "https://gw.apito.ai/v1/messages"
+    assert captured["headers"]["x-api-key"] == "sk-ant-key"
+    assert captured["headers"]["anthropic-version"] == "2023-06-01"
+    assert "authorization" not in captured["headers"]
+    assert "temperature" not in captured["payload"]
+    assert "response_format" not in captured["payload"]
+    assert captured["payload"]["tool_choice"] == {"type": "tool", "name": "structured_response"}
+    assert captured["payload"]["tools"][0]["name"] == "structured_response"
+    assert "provider" not in captured["payload"]
+    assert "reasoning" not in captured["payload"]
+
+
 def test_reference_build_repair_endpoint_returns_repaired_patch(monkeypatch, tmp_path):
     source = tmp_path / "src" / "math.ts"
     source.parent.mkdir(parents=True)

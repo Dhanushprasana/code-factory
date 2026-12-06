@@ -12,6 +12,7 @@ const SUPPORTED_PROVIDERS: readonly LlmProviderType[] = [
   'openrouter',
   'antigravity',
   'ollama',
+  'anthropic',
 ];
 
 export interface LlmConfigView {
@@ -242,13 +243,22 @@ export class LlmConfigsService {
 
   private inferDefaultProvider(): LlmProviderType {
     const configured = this.configService.get<string>('ANALYSIS_FEATURE_PROVIDER')?.trim();
-    if (configured === 'openrouter' || configured === 'antigravity' || configured === 'ollama') {
+    if (
+      configured === 'openrouter'
+      || configured === 'antigravity'
+      || configured === 'ollama'
+      || configured === 'anthropic'
+    ) {
       return configured;
     }
     const hasOpenRouter = Boolean(this.envApiKeyForProvider('openrouter'));
     const hasAntigravity = Boolean(this.envApiKeyForProvider('antigravity'));
+    const hasAnthropic = Boolean(this.envApiKeyForProvider('anthropic'));
     if (!hasOpenRouter && hasAntigravity) {
       return 'antigravity';
+    }
+    if (!hasOpenRouter && !hasAntigravity && hasAnthropic) {
+      return 'anthropic';
     }
     return 'openrouter';
   }
@@ -259,6 +269,9 @@ export class LlmConfigsService {
     }
     if (provider === 'antigravity') {
       return this.configService.get<string>('ANTIGRAVITY_MODEL')?.trim() || 'gemini-flash-lite-latest';
+    }
+    if (provider === 'anthropic') {
+      return this.configService.get<string>('ANTHROPIC_MODEL')?.trim() || 'claude-sonnet-5-5';
     }
     return this.configService.get<string>('OLLAMA_MODEL')?.trim() || 'qwen2.5:7b';
   }
@@ -271,6 +284,12 @@ export class LlmConfigsService {
       return (
         this.configService.get<string>('ANTIGRAVITY_BASE_URL')?.trim()
         || 'https://generativelanguage.googleapis.com/v1beta/openai'
+      );
+    }
+    if (provider === 'anthropic') {
+      return (
+        this.configService.get<string>('ANTHROPIC_BASE_URL')?.trim()
+        || 'https://api.anthropic.com/v1'
       );
     }
     return (
@@ -286,6 +305,9 @@ export class LlmConfigsService {
     if (provider === 'antigravity') {
       return 'ANTIGRAVITY_API_KEY / GEMINI_API_KEY';
     }
+    if (provider === 'anthropic') {
+      return 'ANTHROPIC_API_KEY';
+    }
     return null;
   }
 
@@ -299,6 +321,9 @@ export class LlmConfigsService {
         || this.configService.get<string>('GEMINI_API_KEY')?.trim()
         || undefined
       );
+    }
+    if (provider === 'anthropic') {
+      return this.configService.get<string>('ANTHROPIC_API_KEY')?.trim() || undefined;
     }
     return undefined;
   }
@@ -323,7 +348,7 @@ export class LlmConfigsService {
     if (typeof value === 'string' && SUPPORTED_PROVIDERS.includes(value as LlmProviderType)) {
       return value as LlmProviderType;
     }
-    throw new BadRequestException('Provider must be openrouter, antigravity, or ollama.');
+    throw new BadRequestException('Provider must be openrouter, antigravity, anthropic, or ollama.');
   }
 
   private requireNonEmptyString(value: unknown, message: string, maxLength: number): string {

@@ -6,7 +6,7 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 
-export type LlmProviderType = 'openrouter' | 'antigravity' | 'ollama';
+export type LlmProviderType = 'openrouter' | 'antigravity' | 'ollama' | 'anthropic';
 
 @Entity({ name: 'llm_configs' })
 export class LlmConfigEntity {

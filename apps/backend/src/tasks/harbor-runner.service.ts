@@ -191,6 +191,7 @@ export class HarborRunnerService {
       const agentLines = [
         `  - name: ${harborAgent}`,
         `    model_name: ${modelName}`,
+        '    override_setup_timeout_sec: 180',
       ];
       if (isOpenRouter) {
         agentLines.push(

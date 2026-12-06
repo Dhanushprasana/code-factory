@@ -30,7 +30,7 @@ import { TaskEntity } from './entities/task.entity';
 import { TaskGenerationEntity } from './entities/task-generation.entity';
 import { TaskVersionEntity } from './entities/task-version.entity';
 
-type Provider = 'openrouter' | 'ollama' | 'antigravity';
+type Provider = 'openrouter' | 'ollama' | 'antigravity' | 'anthropic';
 type BuildOrTestStatus = 'not_run' | 'passed' | 'failed' | 'blocked' | 'not_configured';
 const execFileAsync = promisify(execFile);
 const MAX_PATCH_REPAIR_CHARS = 30_000;
@@ -125,8 +125,16 @@ export class ReferenceSolutionsService {
       throw new BadRequestException('This task has no task-generation record to select its AI provider.');
     }
     const generation = await this.generations.findOneBy({ id: task.generationId });
-    if (!generation || (generation.provider !== 'openrouter' && generation.provider !== 'ollama' && generation.provider !== 'antigravity')) {
-      throw new BadRequestException('The task generation has no supported OpenRouter, Antigravity, or Ollama provider.');
+    if (
+      !generation
+      || (
+        generation.provider !== 'openrouter'
+        && generation.provider !== 'ollama'
+        && generation.provider !== 'antigravity'
+        && generation.provider !== 'anthropic'
+      )
+    ) {
+      throw new BadRequestException('The task generation has no supported OpenRouter, Antigravity, Anthropic, or Ollama provider.');
     }
     const reviewerFeedback = input.reviewerFeedback;
     if (reviewerFeedback !== undefined &&

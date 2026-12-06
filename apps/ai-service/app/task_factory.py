@@ -105,7 +105,7 @@ class RepositoryContextInput(BaseModel):
     vector_chunks: list[dict[str, Any]] = Field(default_factory=list)
 
 
-TaskProvider = Literal["openrouter", "ollama", "antigravity"]
+TaskProvider = Literal["openrouter", "ollama", "antigravity", "anthropic"]
 
 
 class TaskGenerationRequest(BaseModel):
@@ -452,6 +452,46 @@ def _extract_message_content(
     payload: Any,
     provider: TaskProvider,
 ) -> tuple[str, str | None, bool]:
+    if provider == "anthropic":
+        try:
+            content_blocks = payload["content"]
+            if not isinstance(content_blocks, list):
+                raise TypeError("content must be a list")
+            tool_input = next(
+                (
+                    item.get("input")
+                    for item in content_blocks
+                    if isinstance(item, dict)
+                    and item.get("type") == "tool_use"
+                    and item.get("name") == "structured_response"
+                    and isinstance(item.get("input"), dict)
+                ),
+                None,
+            )
+            if tool_input is not None:
+                text = json.dumps(tool_input, ensure_ascii=False)
+            else:
+                text = "".join(
+                    item.get("text", "")
+                    for item in content_blocks
+                    if isinstance(item, dict) and item.get("type") == "text"
+                )
+            stop_reason = payload.get("stop_reason")
+            finish_reason = (
+                "length"
+                if stop_reason == "max_tokens"
+                else (str(stop_reason) if stop_reason is not None else None)
+            )
+            has_reasoning = any(
+                isinstance(item, dict) and item.get("type") == "thinking"
+                for item in content_blocks
+            )
+            return text, finish_reason, has_reasoning
+        except (KeyError, IndexError, TypeError) as error:
+            raise HTTPException(
+                status_code=502,
+                detail="Anthropic returned an incomplete task response.",
+            ) from error
     try:
         choice = payload["choices"][0]
         message = choice["message"]
@@ -486,52 +526,92 @@ async def _request_chat_completions(
     initial_reasoning: dict[str, Any] | None = None,
 ) -> str:
     headers = {"content-type": "application/json"}
-    provider_label = "Antigravity" if provider == "antigravity" else provider.capitalize()
-    if provider in {"openrouter", "antigravity"}:
+    provider_label = (
+        "Antigravity"
+        if provider == "antigravity"
+        else ("Anthropic" if provider == "anthropic" else provider.capitalize())
+    )
+    if provider in {"openrouter", "antigravity", "anthropic"}:
         if not api_key:
-            key_hint = "ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)" if provider == "antigravity" else "OPENROUTER_API_KEY"
+            key_hint = (
+                "ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)"
+                if provider == "antigravity"
+                else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENROUTER_API_KEY")
+            )
             raise HTTPException(status_code=503, detail=f"{provider_label} requires {key_hint}.")
-        headers["authorization"] = f"Bearer {api_key}"
-        timeout_seconds = min(timeout_seconds, 300.0 if provider == "antigravity" else 180.0)
+        if provider == "anthropic":
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            headers["authorization"] = f"Bearer {api_key}"
+        timeout_seconds = min(
+            timeout_seconds,
+            300.0 if provider in {"antigravity", "anthropic"} else 180.0,
+        )
     async def _post_completion(
         use_schema: bool,
         reasoning_override: dict[str, Any] | None = None,
         prompt_override: str | None = None,
         model_override: str | None = None,
     ) -> httpx.Response:
-        response_format: dict[str, Any] = {"type": "json_object"}
-        if use_schema and response_schema is not None:
-            strict_schema = (
-                _sanitize_strict_schema(response_schema)
-                if provider in {"openrouter", "antigravity"}
-                else response_schema
-            )
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "structured_response",
-                    "strict": True,
-                    "schema": strict_schema,
-                },
+        if provider == "anthropic":
+            message_content = prompt_override or prompt
+            if not use_schema and response_schema is not None:
+                message_content = (
+                    f"{message_content}\n\n"
+                    "Return ONLY a valid JSON object matching this JSON Schema:\n"
+                    f"{json.dumps(_sanitize_strict_schema(response_schema), ensure_ascii=False)}"
+                )
+            request_body: dict[str, Any] = {
+                "model": model_override or model,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": message_content}],
             }
-        request_body: dict[str, Any] = {
-            "model": model_override or model,
-            "max_tokens": max_tokens,
-            "temperature": 0.2,
-            "response_format": response_format,
-            "messages": [{"role": "user", "content": prompt_override or prompt}],
-        }
-        if provider == "openrouter" and use_schema and response_schema is not None:
-            request_body["provider"] = {"require_parameters": True}
-        if provider == "openrouter":
-            request_body["reasoning"] = (
-                reasoning_override if reasoning_override is not None else {"enabled": False}
-            )
+            if use_schema and response_schema is not None:
+                request_body["tools"] = [
+                    {
+                        "name": "structured_response",
+                        "description": "Return the structured JSON response matching the required schema.",
+                        "input_schema": _sanitize_strict_schema(response_schema),
+                    }
+                ]
+                request_body["tool_choice"] = {"type": "tool", "name": "structured_response"}
+            endpoint = f"{base_url.rstrip('/')}/messages"
+        else:
+            response_format: dict[str, Any] = {"type": "json_object"}
+            if use_schema and response_schema is not None:
+                strict_schema = (
+                    _sanitize_strict_schema(response_schema)
+                    if provider in {"openrouter", "antigravity"}
+                    else response_schema
+                )
+                response_format = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "structured_response",
+                        "strict": True,
+                        "schema": strict_schema,
+                    },
+                }
+            request_body = {
+                "model": model_override or model,
+                "max_tokens": max_tokens,
+                "temperature": 0.2,
+                "response_format": response_format,
+                "messages": [{"role": "user", "content": prompt_override or prompt}],
+            }
+            if provider == "openrouter" and use_schema and response_schema is not None:
+                request_body["provider"] = {"require_parameters": True}
+            if provider == "openrouter":
+                request_body["reasoning"] = (
+                    reasoning_override if reasoning_override is not None else {"enabled": False}
+                )
+            endpoint = f"{base_url.rstrip('/')}/chat/completions"
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds, connect=10.0),
         ) as client:
             return await client.post(
-                f"{base_url.rstrip('/')}/chat/completions",
+                endpoint,
                 headers=headers,
                 json=request_body,
             )
@@ -543,7 +623,7 @@ async def _request_chat_completions(
             reasoning_override=initial_reasoning,
         )
         if (
-            provider in {"openrouter", "antigravity"}
+            provider in {"openrouter", "antigravity", "anthropic"}
             and used_schema
             and response.status_code in {400, 422}
         ):
@@ -577,16 +657,18 @@ async def _request_chat_completions(
                 detail=f"{provider_label} task generation timed out.",
             ) from error
     except httpx.RequestError as error:
-        status_code = 502 if provider in {"openrouter", "antigravity"} else 503
+        status_code = 502 if provider in {"openrouter", "antigravity", "anthropic"} else 503
         detail = (
             f"Could not connect to {provider_label} for task generation."
-            if provider in {"openrouter", "antigravity"}
+            if provider in {"openrouter", "antigravity", "anthropic"}
             else "Could not connect to Ollama. Check OLLAMA_BASE_URL and that the server is running."
         )
         raise HTTPException(status_code=status_code, detail=detail) from error
     if response.status_code in {401, 403}:
         if provider == "antigravity":
             auth_detail = "Antigravity rejected the configured API key. Check ANTIGRAVITY_API_KEY (or GEMINI_API_KEY)."
+        elif provider == "anthropic":
+            auth_detail = "Anthropic rejected the configured API key. Check ANTHROPIC_API_KEY."
         elif provider == "openrouter":
             auth_detail = "OpenRouter rejected the configured API key. Check OPENROUTER_API_KEY."
         else:
@@ -614,7 +696,7 @@ async def _request_chat_completions(
             status_code=503,
             detail=(
                 f"{provider_label} rate limit or usage quota reached. Check your {provider_label} account."
-                if provider in {"openrouter", "antigravity"}
+                if provider in {"openrouter", "antigravity", "anthropic"}
                 else "Ollama is busy or rate limited. Retry after the local server is ready."
             ),
         )
@@ -624,7 +706,7 @@ async def _request_chat_completions(
             detail=f"Ollama could not find model '{model}'. Pull it with `ollama pull {model}` and retry.",
         )
     if response.status_code >= 500:
-        status_code = 502 if provider == "openrouter" else 503
+        status_code = 502 if provider in {"openrouter", "anthropic"} else 503
         raise HTTPException(
             status_code=status_code,
             detail=f"{provider.capitalize()} is temporarily unavailable.",
@@ -760,9 +842,22 @@ def resolve_provider_settings(
     model_override: str | None = None,
     base_url_override: str | None = None,
 ) -> tuple[str | None, str, str]:
-    """Return (api_key, model, base_url) for openrouter, antigravity, or ollama."""
+    """Return (api_key, model, base_url) for openrouter, antigravity, anthropic, or ollama."""
     explicit_model = model_override.strip() if isinstance(model_override, str) and model_override.strip() else None
     explicit_base_url = base_url_override.strip() if isinstance(base_url_override, str) and base_url_override.strip() else None
+    if provider == "anthropic":
+        api_key = (api_key_override or os.getenv("ANTHROPIC_API_KEY", "")).strip()
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Anthropic requires ANTHROPIC_API_KEY. Set it in apps/backend/.env "
+                    "and start Docker Compose with --env-file apps/backend/.env."
+                ),
+            )
+        model = explicit_model or _env_setting("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+        base_url = explicit_base_url or _env_setting("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
+        return api_key, model, base_url
     if provider == "openrouter":
         api_key = (api_key_override or os.getenv("OPENROUTER_API_KEY", "")).strip()
         if not api_key:

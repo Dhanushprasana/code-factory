@@ -2066,7 +2066,7 @@ interface Agent {
 type LlmConfig = {
   id: string;
   name: string;
-  provider: 'openrouter' | 'antigravity' | 'ollama';
+  provider: 'openrouter' | 'antigravity' | 'anthropic' | 'ollama';
   model: string;
   baseUrl: string | null;
   isSelected: boolean;
@@ -2484,7 +2484,7 @@ function LlmConfigModal({
 }) {
   const isEdit = Boolean(llm);
   const [name, setName] = useState(llm?.name ?? '');
-  const [provider, setProvider] = useState<'openrouter' | 'antigravity' | 'ollama'>(llm?.provider ?? 'openrouter');
+  const [provider, setProvider] = useState<'openrouter' | 'antigravity' | 'anthropic' | 'ollama'>(llm?.provider ?? 'openrouter');
   const [model, setModel] = useState(llm?.model ?? 'google/gemini-flash-1.5-8b');
   const [baseUrl, setBaseUrl] = useState(llm?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
@@ -2492,7 +2492,7 @@ function LlmConfigModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const handleProviderChange = (nextProvider: 'openrouter' | 'antigravity' | 'ollama') => {
+  const handleProviderChange = (nextProvider: 'openrouter' | 'antigravity' | 'anthropic' | 'ollama') => {
     setProvider(nextProvider);
     if (!isEdit) {
       if (nextProvider === 'openrouter') {
@@ -2501,6 +2501,9 @@ function LlmConfigModal({
       } else if (nextProvider === 'antigravity') {
         setModel('gemini-flash-lite-latest');
         setBaseUrl('https://generativelanguage.googleapis.com/v1beta/openai');
+      } else if (nextProvider === 'anthropic') {
+        setModel('claude-sonnet-5-5');
+        setBaseUrl('https://api.anthropic.com/v1');
       } else {
         setModel('qwen2.5:7b');
         setBaseUrl('http://host.docker.internal:11434/v1');
@@ -2563,10 +2566,11 @@ function LlmConfigModal({
               Provider *
               <select
                 value={provider}
-                onChange={e => handleProviderChange(e.target.value as 'openrouter' | 'antigravity' | 'ollama')}
+                onChange={e => handleProviderChange(e.target.value as 'openrouter' | 'antigravity' | 'anthropic' | 'ollama')}
               >
                 <option value="openrouter">OpenRouter</option>
                 <option value="antigravity">Antigravity (Gemini)</option>
+                <option value="anthropic">Anthropic (Claude)</option>
                 <option value="ollama">Ollama (Local)</option>
               </select>
             </label>
@@ -2590,7 +2594,7 @@ function LlmConfigModal({
           </label>
           {provider !== 'ollama' && (
             <label>
-              API Key (optional — falls back to {provider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'ANTIGRAVITY_API_KEY or GEMINI_API_KEY'} in backend .env)
+              API Key (optional — falls back to {provider === 'openrouter' ? 'OPENROUTER_API_KEY' : provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'ANTIGRAVITY_API_KEY or GEMINI_API_KEY'} in backend .env)
               <input
                 type="password"
                 value={apiKey}
@@ -2826,7 +2830,7 @@ type TaskGeneration = {
   createdAt: string;
 };
 
-type TaskProvider = 'openrouter' | 'antigravity' | 'ollama';
+type TaskProvider = 'openrouter' | 'antigravity' | 'anthropic' | 'ollama';
 
 type TaskCandidate = {
   title: string;

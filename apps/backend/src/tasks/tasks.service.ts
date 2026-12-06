@@ -80,7 +80,7 @@ interface TaskSuggestionResponse {
   context_manifest: Record<string, unknown>;
 }
 
-type TaskProvider = 'openrouter' | 'ollama' | 'antigravity';
+type TaskProvider = 'openrouter' | 'ollama' | 'antigravity' | 'anthropic';
 
 @Injectable()
 export class TasksService {
@@ -286,8 +286,17 @@ export class TasksService {
         this.config.get<string>('ANTIGRAVITY_API_KEY')
         || this.config.get<string>('GEMINI_API_KEY')
       )?.trim();
+      const anthropicApiKey = this.config.get<string>('ANTHROPIC_API_KEY')?.trim();
       const effectiveApiKey = resolvedLlm?.apiKey
-        ?? (effectiveProvider === 'openrouter' ? openRouterApiKey : effectiveProvider === 'antigravity' ? antigravityApiKey : undefined);
+        ?? (
+          effectiveProvider === 'openrouter'
+            ? openRouterApiKey
+            : effectiveProvider === 'antigravity'
+              ? antigravityApiKey
+              : effectiveProvider === 'anthropic'
+                ? anthropicApiKey
+                : undefined
+        );
       if (effectiveProvider !== 'ollama' && effectiveApiKey) {
         headers.authorization = `Bearer ${effectiveApiKey}`;
       }
@@ -533,7 +542,12 @@ export class TasksService {
       : undefined;
     const rawProvider = input.provider;
     let provider: TaskProvider | undefined;
-    if (rawProvider === 'openrouter' || rawProvider === 'ollama' || rawProvider === 'antigravity') {
+    if (
+      rawProvider === 'openrouter'
+      || rawProvider === 'ollama'
+      || rawProvider === 'antigravity'
+      || rawProvider === 'anthropic'
+    ) {
       provider = rawProvider;
     } else if (!llmConfigId) {
       throw new BadRequestException('Choose an LLM configuration or provider for task generation.');
