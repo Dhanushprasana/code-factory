@@ -938,7 +938,7 @@ def _build_task_suggestion_prompt(
         "6. Every task MUST specify `problem_statement`, `existing_behavior`, `proposed_behavior`, `functional_gap`, "
         "`proposed_public_api`, `edge_cases`, `regression_requirements`, `test_scenarios`, `out_of_scope_changes`, "
         "`requirements`, `acceptance_criteria`, `constraints`, `affected_modules`, and `evidence`.\n"
-        "7. `proposed_public_api` must show concrete signatures/examples matching the repository's idioms.\n"
+        "7. `proposed_public_api` must show concrete signatures/examples matching the repository's idioms, and any specific option keys, exported symbol names, or issue fields that tests will assert on MUST be explicitly named in `requirements` or `acceptance_criteria`.\n"
         "8. `evidence` entries must copy repository_id, snapshot_id, commit_sha, file_path, start_line, end_line, and symbol "
         "EXACTLY from supplied `chunks`.\n"
         "9. `affected_modules` must use only the supplied module names/paths.\n"
